@@ -26,6 +26,13 @@ in practice means no arrays and no nested tables — that is why
 `trusted_proxies` is a comma-separated string rather than a TOML list. CI runs
 3.10 specifically to keep that path honest.
 
+## Working on the dashboard
+
+`python3 powermon.py --demo` serves the real dashboard with synthetic data on
+any OS, macOS included, so no Linux box or sensors are needed. The dashboard
+tests (`tests/test_dashboard.py`) run against it and use `node` and Chrome or
+Chromium when present, skipping those steps otherwise.
+
 ## What the tests are for
 
 The daemon reports numbers people use to decide what their electricity costs,

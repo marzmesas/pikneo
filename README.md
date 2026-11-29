@@ -46,6 +46,13 @@
 
 ## Quick start
 
+**Try it without installing.** On any OS with Python 3.10+, `python3 powermon.py --demo`
+starts the dashboard at http://127.0.0.1:8787 (or pass `--port N`) with synthetic data:
+a machine called `demo-server` with one GPU, 30 days of history, about 40 past training
+runs, and a live loop of 90 s idle then 150 s of training. A "DEMO DATA" badge marks it.
+It reads no config, touches no sensors or network, and keeps everything in a temporary
+directory that is deleted on exit.
+
 On the Linux machine you want to measure (Python 3.10+, systemd):
 
 ```sh
@@ -61,6 +68,7 @@ as a systemd user service that survives logout and reboot, links `pwr` into
 |---|---|
 | `--local` | listen on `127.0.0.1` only, no token |
 | `--rapl` | also install the udev rule for [measured CPU power](#measured-cpu-power) (needs sudo) |
+| `--update` | existing install: see [Updating and removing](#updating-and-removing) |
 
 Running it again never touches an existing `config.toml`.
 
@@ -75,6 +83,35 @@ Then:
 
 It works without a GPU (the GPU panels hide themselves) and without readable
 CPU energy counters (CPU power is then estimated).
+
+### Updating and removing
+
+```sh
+~/powermon/install.sh --update      # back up the database, git pull --ff-only, check the config, restart
+~/powermon/uninstall.sh             # stop and remove the service and the pwr link
+```
+
+`--update` stops before changing anything if tracked files have local edits, and
+leaves the old service running if the config fails the new version's checks.
+It keeps the 3 newest database backups (`powermon.db.bak-<date>`).
+`uninstall.sh` deletes no data: it prints what is left (checkout, `config.toml`,
+database, `settings.json`, keys file, the udev rule, lingering) and how to remove
+each. `uninstall.sh --purge` additionally deletes the database with its `-wal`/`-shm`
+files and backups, `settings.json` and the keys file, after listing them; it keeps
+`config.toml` and the checkout.
+
+### Homebrew (terminal client only)
+
+`Formula/pwr.rb` installs just `pwr`. There is no tap yet, so install it from a
+checkout:
+
+```sh
+git clone https://github.com/marzmesas/powermon.git && cd powermon
+brew install --formula ./Formula/pwr.rb
+```
+
+Its checksum is a placeholder until the first tagged release (see the comment in
+the file).
 
 ### Docker
 
@@ -777,10 +814,13 @@ service, and systemd restarts the process if it ever does die.
 | `config.example.toml` | every setting with comments; the installer copies it to `config.toml`, which is not in the repository |
 | `90-rapl-readable.rules` | optional udev rule for measured CPU power |
 | `install.sh` | sets everything up as a systemd user service |
+| `uninstall.sh` | removes the service and the `pwr` link; `--purge` also deletes the data files |
 | `systemd/` | `powermon.service`, the unit installed to `~/.config/systemd/user/` |
 | `Dockerfile` | container image: `python:3.12-slim`, no pip installs |
 | `docker-compose.yml` | one-service compose setup with a data volume, see [Docker](#docker) |
 | `docker-entrypoint.sh` | writes `config.toml` and a token into the volume on the container's first start |
+| `Formula/pwr.rb` | Homebrew formula for the `pwr` client, see [Homebrew](#homebrew-terminal-client-only) |
+| `.github/workflows/` | `ci.yml` (tests, install/update/uninstall on a clean runner, macOS build) and `release.yml` (tagged release: Docker image and unsigned macOS zip) |
 | `dev.py` | serves the local `dashboard.html` against a running powermon and reloads on save, for working on the UI |
 | `macos/` | the macOS menu bar app, see [`macos/README.md`](macos/README.md) |
 | `tests/` | regression tests: `python3 -m unittest discover -s tests`, standard library only |

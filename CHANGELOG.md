@@ -6,6 +6,14 @@ still change shape between minor versions.
 
 ## Unreleased
 
+- **Release engineering.** `install.sh --update` (database backup, fast-forward pull, config check before the restart), `uninstall.sh` (with `--purge`), a CI job that installs, updates and uninstalls on a clean runner, a tag-triggered release workflow (multi-arch Docker image, unsigned macOS zip), and a Homebrew formula for `pwr`.
+
+- **Demo mode.** `python3 powermon.py --demo [--port N]` runs the daemon and
+  dashboard on any OS with synthetic data and nothing written outside a temp
+  directory. `tests/test_dashboard.py` uses it to smoke-test every route, the
+  page script (node) and a headless-Chrome render. `--port` is new for normal
+  runs too.
+
 - **`pwr --host`.** `pwr --host my-server` (or `my-server:PORT`) reads a
   server over ssh, the same as running `pwr` on it. It needs no token and no
   exposed port, works with `-w`, `--json` and `pwr run`, and reuses one ssh
