@@ -33,8 +33,10 @@ import shlex
 import ssl
 import json
 import os
+import random
 import re
 import shutil
+import signal
 import socket
 import urllib.error
 import urllib.request
@@ -2993,17 +2995,21 @@ def prometheus_text(payload: dict) -> str:
 
 
 class Monitor:
-    def __init__(self, cfg: dict, store: Store):
+    def __init__(self, cfg: dict, store: Store, cpu=None, gpu=None, system: dict | None = None):
         self.cfg = cfg
         self.store = store
-        self.cpu = CpuReader(cfg)
-        self.gpu = GpuReader(cfg)
+        # Readers and host facts can be injected: demo mode passes synthetic ones.
+        self.cpu = cpu or CpuReader(cfg)
+        self.gpu = gpu or GpuReader(cfg)
         self.meter = MeterPoller(build_meter(cfg))
         # tariff, alert, thresholds, budget, suspend
         self.apply_settings(cfg, build_policies(cfg, store))
         self.runs = RunTracker(cfg, store)
         self.mac = default_mac()          # once: the route does not change per request
         self.net = NetReader()
+        self.demo = bool(system)
+        self.system = {"mem": read_mem, "disk": self._disk, "net": self.net.sample,
+                       "load": loadavg, "uptime": uptime_s, "host": None, **(system or {})}
         self.latest: dict = {}
         self.recent: list[dict] = []       # in-memory ring for sparklines
         self.started = time.time()
@@ -3078,7 +3084,7 @@ class Monitor:
         act = self.cfg["activity"]
         busy = bool((gpu.get("util") or 0) >= float(act["busy_gpu_util"])
                     or gpu_w >= float(act["busy_gpu_power_w"]))
-        mem = read_mem()
+        mem = self.system["mem"]()
         mem_total = gpu.get("mem_total") or 0.0
         gpu_mem_pct = 100.0 * (gpu.get("mem_used") or 0.0) / mem_total if mem_total else 0.0
 
@@ -3132,7 +3138,7 @@ class Monitor:
         detail["alert"] = self.alert.observe(
             now, total_w if gpu_known else None, busy,
             lambda: f"CPU {util:.0f} %, GPU {row['gpu_util']:.0f} %. {top_cpu_process()}")
-        disk = self._disk()
+        disk = self.system["disk"]()
         for key, value in (("gpu_temp", gpu.get("temp")), ("cpu_temp", row["cpu_temp"]),
                            ("disk", disk["pct"])):
             self.thresholds[key].observe(now, value)
@@ -3144,8 +3150,8 @@ class Monitor:
                        "partial": not gpu_known,
                        "wall_source": wall_source, "meter_w": meter_w,
                        "modelled_w": modelled_w, "residual_w": residual_w,
-                       "gpu": gpu, "mem": mem, "net": self.net.sample(now),
-                       "load": loadavg(), "cpu_freq": self.cpu.freq_mhz(),
+                       "gpu": gpu, "mem": mem, "net": self.system["net"](now),
+                       "load": self.system["load"](), "cpu_freq": self.cpu.freq_mhz(),
                        "disk": disk, "cpu_power_source": self.cpu.source})
         self.latest = detail
         if gpu_known:
@@ -3477,7 +3483,8 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
                  "baseline_w": float(cfg["power"]["baseline_w"]),
                  "psu_efficiency": float(cfg["power"]["psu_efficiency"]),
                  "interval": float(cfg["sampling"]["interval"]),
-                 "host": socket.gethostname(), "uptime_s": uptime_s(),
+                 "host": monitor.system["host"] or socket.gethostname(),
+                 "uptime_s": monitor.system["uptime"](), "demo": monitor.demo,
                  "mac": monitor.mac,
                  "standing_charge_per_day": monitor.tariff.standing,
                  # So a client can tell what it is talking to before relying on
@@ -4248,6 +4255,184 @@ class MqttPublisher:
                 delay = min(delay * 2, 300.0)
 
 
+# --------------------------------------------------------------------------- demo
+#
+# `--demo`: synthetic readers and seeded history, so the daemon and dashboard
+# run on any OS with nothing installed and nothing written outside a temp dir.
+
+DEMO_TOML = """\
+[tariff]
+mode = "flat"
+rate = 0.30
+symbol = "€"
+currency = "EUR"
+[carbon]
+g_per_kwh = 380.0
+[alerts]
+idle_w = 150.0
+[activity]
+run_gap_s = 60.0
+"""   # run_gap_s below the 90 s idle phase, so each live "training" is its own run
+DEMO_WATTS = {False: (32.5, 25.0), True: (75.0, 320.0)}   # (CPU, GPU) idle / training
+DEMO_NAMES = ("python train.py", "python finetune.py")
+
+
+def demo_training(ts: float) -> bool:
+    """The live loop: 90 s idle, then 150 s of training."""
+    return ts % 240 >= 90
+
+
+class DemoCpu:
+    """Stands in for CpuReader."""
+    source, ncpu, packages = "estimated", 16, 1
+
+    def __init__(self, seed: int = 1):
+        self.rng, self._temp = random.Random(seed), 42.0
+
+    def util(self) -> float:
+        return (40.0 if demo_training(time.time()) else 6.0) + self.rng.uniform(-3, 3)
+
+    def power(self, util_pct: float, now: float) -> float:
+        return 25.0 + 1.25 * util_pct
+
+    def temp(self) -> float:
+        self._temp += ((66.0 if demo_training(time.time()) else 42.0) - self._temp) * 0.1
+        return self._temp
+
+    @staticmethod
+    def freq_mhz() -> float:
+        return 3400.0
+
+
+class DemoGpu:
+    """Stands in for GpuReader: one "Demo GPU 24 GB", limit 350 W."""
+    enabled, nvidia, source, name, power_limit, fail_count = True, True, "demo", "Demo GPU 24 GB", 350.0, 0
+
+    def __init__(self, seed: int = 2):
+        self.rng, self._temp = random.Random(seed), 38.0
+
+    def close(self) -> None:
+        pass
+
+    def sample(self) -> dict:
+        train = demo_training(time.time())
+        self._temp += ((74.0 if train else 38.0) - self._temp) * 0.12
+        dev = {"index": 0, "name": self.name, "limit_w": self.power_limit,
+               "power_w": DEMO_WATTS[train][1] + self.rng.uniform(-8, 8),
+               "util": (96.0 if train else 1.0) + self.rng.uniform(0, 3),
+               "mem_used": 21000.0 if train else 400.0, "mem_total": 24576.0,
+               "temp": round(self._temp), "fan": 70.0 if train else 30.0,
+               "clock_mhz": 1900.0 if train else 210.0}
+        out = aggregate_gpus([dev])
+        out.update(present=True, devices=[dev], procs=[
+            {"pid": "4242", "name": DEMO_NAMES[0], "mem_mib": 21000.0}] if train else [])
+        return out
+
+
+def demo_system() -> dict:
+    booted = time.time() - 12 * 86400
+    return {"mem": lambda: {"total_gib": 64.0, "used_gib": 21.0, "pct": 32.8},
+            "disk": lambda: {"used_gib": 640.0, "total_gib": 1862.0, "pct": 34.4},
+            "net": lambda now: {"rx_mbps": 1.4, "tx_mbps": 0.6},
+            "load": lambda: [0.9, 0.8, 0.7], "uptime": lambda: time.time() - booted,
+            "host": "demo-server"}
+
+
+def seed_demo(store: Store, cfg: dict, now: float, seed: int = 7) -> None:
+    """30 days of hourly energy, 40-odd closed runs and 24 h of raw samples, all
+    from one minute-by-minute model so the tables agree with each other."""
+    rng = random.Random(seed)
+    rate, base = float(cfg["tariff"]["rate"]), float(cfg["power"]["baseline_w"])
+    eff = float(cfg["power"]["psu_efficiency"])
+    today = datetime.fromtimestamp(now)
+    runs, days = [], []     # runs: [start, end, name, gpu factor, wh, peak_w, secs]
+    for back in range(30, -1, -1):
+        day = _day_start(today - timedelta(days=back))
+        days.append(day)
+        if back in (9, 21):                       # a couple of days with no training
+            continue
+        for lo, hi in ((5, 9), (14, 19))[:rng.choice((1, 1, 2))]:
+            start = day + rng.randint(lo, hi) * 3600 + rng.randint(0, 3) * 900
+            end = start + rng.randint(4, 16) * 900                  # 1 to 4 h
+            if end < now - 600:
+                runs.append([start, end, rng.choice(DEMO_NAMES), rng.uniform(0.95, 1.05), 0.0, 0.0, 0.0])
+    acc: dict[tuple[int, bool], list[float]] = {}
+    i, end = 0, int(now) // 60 * 60
+    for t in range(int(now - 30 * 86400) // 3600 * 3600, end, 60):
+        while i < len(runs) and runs[i][1] <= t:
+            i += 1
+        run = runs[i] if i < len(runs) and runs[i][0] <= t else None
+        busy = run is not None
+        cpu_w = DEMO_WATTS[busy][0] + rng.uniform(-2, 2)
+        gpu_w = DEMO_WATTS[busy][1] * (run[3] if run else 1.0) + rng.uniform(-2, 2)
+        total = (cpu_w + gpu_w + base) / eff
+        a = acc.setdefault((t // 3600 * 3600, busy), [0.0, 0.0, 0.0, 0.0])
+        for k, v in enumerate((60.0, cpu_w, gpu_w, total)):
+            a[k] += v if k == 0 else v * 60.0   # watt-seconds
+        if run:
+            run[4] += total / 60.0
+            run[5], run[6] = max(run[5], total), run[6] + 60.0
+        if t >= now - 86400:
+            store.add_sample({"ts": float(t), "total_w": total, "cpu_w": cpu_w, "gpu_w": gpu_w,
+                              "other_w": total - cpu_w - gpu_w, "cpu_pct": 40.0 if busy else 6.0,
+                              "ram_pct": 52.0 if busy else 33.0, "gpu_util": 96.0 if busy else 1.0,
+                              "gpu_mem_pct": 85.0 if busy else 2.0, "cpu_temp": 66.0 if busy else 42.0,
+                              "gpu_temp": 74.0 if busy else 38.0, "busy": int(busy)})
+    for (hour, busy), (secs, cpu_ws, gpu_ws, total_ws) in sorted(acc.items()):
+        w = {"total": total_ws / secs, "cpu": cpu_ws / secs, "gpu": gpu_ws / secs}
+        w["other"] = w["total"] - w["cpu"] - w["gpu"]
+        store.add_energy(hour, hour + secs, w, busy, rate)
+    for day in days:
+        store.note_day(day, 0.0)
+    for start, stop, name, _, wh, peak, secs in runs:
+        store.execute("INSERT INTO runs (start_ts, end_ts, updated_ts, wh, cost, peak_w, secs_known,"
+                      " name) VALUES (?,?,?,?,?,?,?,?)",
+                      (start, stop, stop, wh, wh / 1000.0 * rate, peak, secs, name))
+
+
+def build_demo(tmp: Path) -> Monitor:
+    """A demo Monitor over a database in `tmp`, with Handler pointed at it. The
+    config is written into `tmp` so settings changes and resets stay there too."""
+    cfg_path = tmp / "config.toml"
+    cfg_path.write_text(DEMO_TOML, encoding="utf-8")
+    cfg = load_config(cfg_path)
+    store = Store(tmp / "powermon.db")
+    with store.lock:
+        store.db.execute("PRAGMA synchronous=OFF")   # throwaway database
+    seed_demo(store, cfg, time.time())
+    monitor = Monitor(cfg, store, DemoCpu(), DemoGpu(), demo_system())
+    monitor.sample_once()
+    Handler.monitor, Handler.store, Handler.cfg, Handler.cfg_path = monitor, store, cfg, cfg_path
+    Handler.keys, Handler.trusted_proxies, Handler.throttle = [], [], Throttle()
+    Handler.tls, Handler.peers = False, None
+    return monitor
+
+
+def run_demo(port: int) -> int:
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)       # so a kill still removes the temp dir
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        print(f"powermon: cannot listen on 127.0.0.1:{port}: {exc}", file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory(prefix="powermon-demo-") as tmp:
+        monitor = build_demo(Path(tmp))
+        threading.Thread(target=monitor.run, name="sampler", daemon=True).start()
+        print(f"powermon: http://127.0.0.1:{httpd.server_address[1]}  demo data "
+              "(synthetic, kept in a temporary directory)", flush=True)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            monitor.stop()
+            httpd.server_close()
+            monitor.store.db.close()
+    return 0
+
+
 def main() -> int:
     args = sys.argv[1:]
     # A config path may still be given positionally, as before.
@@ -4259,6 +4444,17 @@ def main() -> int:
             index = args.index(flag)
             return args[index + 1] if index + 1 < len(args) else None
         return None
+
+    port_arg = flag_value("--port")
+    if port_arg is not None and not (port_arg.isdigit() and int(port_arg) <= 65535):
+        print("powermon: --port needs a number from 0 to 65535", file=sys.stderr)
+        return 2
+    if "--demo" in flags:
+        # No config file, no keys, no network: only the temp directory and loopback.
+        if flag_value("--host") is not None and not is_loopback(flag_value("--host")):
+            print("powermon: --demo only listens on loopback", file=sys.stderr)
+            return 2
+        return run_demo(int(port_arg) if port_arg is not None else 8787)
 
     cfg_arg = next((p for p in positional if p.endswith(".toml")), None)
     cfg_path = Path(cfg_arg) if cfg_arg else HERE / "config.toml"
@@ -4321,7 +4517,7 @@ def main() -> int:
         publisher = monitor.mqtt = MqttPublisher(
             mqtt_config(cfg), lambda: now_payload(monitor, store, cfg))
         publisher.start()
-    host, port = cfg["server"]["host"], int(cfg["server"]["port"])
+    host, port = cfg["server"]["host"], int(port_arg if port_arg is not None else cfg["server"]["port"])
     httpd = ThreadingHTTPServer((host, port), Handler)
 
     cert = str(cfg["server"].get("tls_cert") or "")

@@ -132,6 +132,7 @@
     padding: 6px 9px; border-radius: var(--r-sm); background: var(--c); color: var(--on-chip);
     white-space: nowrap; transition: background .4s;
   }
+  .chip[hidden] { display: none; }
   .chip.sm { font-size: 10px; padding: 3px 6px; letter-spacing: .1em; vertical-align: 1px; }
   .chip.s-work { --c: var(--gpu); } .chip.s-idle { background: transparent; color: var(--power); box-shadow: inset 0 0 0 1.5px var(--power); }
   .chip.s-alert { --c: var(--warn); } .chip.s-unreach { --c: var(--ink-3); }
@@ -427,6 +428,7 @@
     <h1 class="wordmark">powermon</h1>
   </div>
   <span class="chip" id="state-chip" role="status" aria-label="State: connecting">Connecting</span>
+  <span class="chip sm s-alert" id="demo-badge" title="Synthetic data from powermon --demo" hidden>DEMO DATA</span>
   <span class="host" id="host">-</span>
   <span class="spacer"></span>
   <span class="pill" id="cpu-src" title="How CPU power is obtained"></span>
@@ -1199,6 +1201,7 @@ function renderLive(d) {
   const meta = d.meta || {}, P = d.power || {};
   SYM = meta.symbol || "€";
   NO_TARIFF = meta.mode === "none";
+  $("demo-badge").hidden = !meta.demo;
   $("host").textContent = (meta.host || "-") + " · up " + fmt.dur(meta.uptime_s);
   $("cpu-src").textContent = P.source === "rapl" ? "CPU measured (RAPL)" : "CPU estimated from load";
   $("tariff-pill").textContent = NO_TARIFF || meta.rate == null

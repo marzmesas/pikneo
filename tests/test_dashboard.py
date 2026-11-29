@@ -1,0 +1,167 @@
+"""Dashboard smoke tests, built on `powermon.py --demo`.
+
+Run from the repository root:  python3 -m unittest discover -s tests
+The demo server runs in-process on a free loopback port over a temp directory.
+The syntax check needs node; the render check needs Chrome or Chromium.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import powermon  # noqa: E402
+from powermon import Handler, build_demo  # noqa: E402
+
+MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+CHROME = next((c for c in (shutil.which(n) for n in (
+    "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"))
+    if c), MAC_CHROME if os.path.exists(MAC_CHROME) else None)
+HANDLER_STATE = ("monitor", "store", "cfg", "cfg_path", "keys", "trusted_proxies",
+                 "throttle", "tls", "peers")
+
+
+def get(url: str):
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return r.status, r.headers.get("Content-Type", ""), r.read()
+
+
+class DemoServer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.saved = {k: getattr(Handler, k, None) for k in HANDLER_STATE}
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.tmpdir = Path(cls.tmp.name)
+        cls.monitor = build_demo(cls.tmpdir)
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(5)
+        cls.monitor.store.db.close()
+        cls.tmp.cleanup()
+        for k, v in cls.saved.items():
+            setattr(Handler, k, v)
+
+    def json(self, path):
+        status, ctype, body = get(self.base + path)
+        self.assertEqual(status, 200, path)
+        self.assertIn("application/json", ctype, path)
+        return json.loads(body)
+
+    def test_routes(self):
+        status, ctype, body = get(self.base + "/")
+        self.assertEqual((status, ctype.split(";")[0]), (200, "text/html"))
+        self.assertIn(b"DEMO DATA", body)
+        now = self.json("/api/now")
+        self.assertTrue(now["meta"]["demo"])
+        self.assertEqual(now["meta"]["host"], "demo-server")
+        self.assertEqual(now["gpu"]["name"], "Demo GPU 24 GB")
+        self.assertGreater(now["power"]["total_w"], 50)
+        self.assertGreater(now["totals"]["month"]["kwh"], 0)
+        self.assertGreater(now["totals"]["all"]["cost"], 0)
+        for span, minimum in (("24h", 100), ("7d", 100), ("30d", 20), ("90d", 20)):
+            series = self.json(f"/api/history?range={span}")["series"]
+            self.assertGreater(len(series["t"]), minimum, span)
+            _, ctype, csv_body = get(f"{self.base}/api/history?range={span}&format=csv")
+            self.assertIn("text/csv", ctype)
+            self.assertGreater(len(csv_body.splitlines()), minimum)
+        runs = self.json("/api/runs")["runs"]
+        self.assertGreaterEqual(len(runs), 10)
+        self.assertTrue(all(r["name"] for r in runs))
+        _, ctype, csv_body = get(self.base + "/api/runs?format=csv")
+        self.assertIn("text/csv", ctype)
+        self.assertGreater(len(csv_body.splitlines()), 10)
+        self.assertIn("machines", self.json("/api/peers"))
+        self.assertIn("values", self.json("/api/settings"))
+        self.monitor.sample_once()      # the test runs no sampler thread; take a fresh reading
+        self.assertTrue(self.json("/healthz")["ok"])
+        status, ctype, body = get(self.base + "/metrics")
+        self.assertIn("text/plain", ctype)
+        self.assertIn(b"powermon_", body)
+
+    def test_settings_round_trip_stays_in_temp_dir(self):
+        before = {p.name for p in ROOT.iterdir()}
+        headers = {"Content-Type": "application/json", "X-Powermon-Write": "1"}
+
+        def send(method, path, body=None):
+            req = urllib.request.Request(self.base + path, method=method, headers=headers,
+                                         data=json.dumps(body).encode() if body else None)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read())
+
+        out = send("POST", "/api/settings", {"tariff": {"rate": 0.42}})
+        self.assertEqual(out["values"]["tariff"]["rate"], 0.42)
+        self.assertEqual(self.json("/api/settings")["values"]["tariff"]["rate"], 0.42)
+        self.assertTrue((self.tmpdir / "settings.json").exists())
+        out = send("DELETE", "/api/settings?key=tariff.rate")
+        self.assertEqual(out["values"]["tariff"]["rate"], 0.30)   # the demo's own value
+        self.assertEqual({p.name for p in ROOT.iterdir()} - before, set())
+        for name in ("settings.json", "powermon.db"):
+            self.assertFalse((ROOT / name).exists() and name not in before, name)
+
+    @unittest.skipUnless(CHROME, "no Chrome or Chromium found")
+    def test_page_renders_in_a_browser(self):
+        with tempfile.TemporaryDirectory() as profile:
+            try:
+                out = subprocess.run(
+                    [CHROME, "--headless=new", "--disable-gpu", "--no-sandbox",
+                     f"--user-data-dir={profile}", "--virtual-time-budget=6000",
+                     "--dump-dom", self.base + "/"],
+                    capture_output=True, text=True, timeout=40).stdout
+            except subprocess.TimeoutExpired:
+                out = ""
+        # A browser that cannot render here (no display stack, a hung headless
+        # build) is a fact about this machine, not about the page: skip, so the
+        # suite only fails on what the dashboard itself gets wrong.
+        if "state-chip" not in out:
+            self.skipTest("headless Chrome did not render the page on this machine")
+
+        def inner(ident):
+            m = re.search(rf'id="{ident}"[^>]*>(.*?)</', out, re.S)
+            self.assertIsNotNone(m, f"#{ident} missing")
+            return re.sub(r"<[^>]+>", "", m.group(1)).strip()
+
+        self.assertNotIn("Connecting", inner("state-chip"))
+        self.assertTrue(inner("state-chip"))
+        self.assertRegex(inner("hero-w"), r"\d")
+        self.assertGreaterEqual(out.count('class="srow"'), 3)
+        self.assertIn("€", re.search(r'id="tiles".*?id="idle-call"', out, re.S).group(0))
+        self.assertGreater(len(re.findall(r"<i[ >]", re.search(
+            r'id="daystrip".*?</div>', out, re.S).group(0))), 10)
+        self.assertGreaterEqual(len(re.findall(r"<tr", re.search(
+            r'id="runs".*?id="t4"', out, re.S).group(0))), 5)
+        self.assertRegex(out, r'id="demo-badge"(?![^>]*hidden)')
+        self.assertNotIn("banner error", out)
+
+
+class Script(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_page_script_parses(self):
+        scripts = re.findall(r"<script>(.*?)</script>",
+                             (ROOT / "dashboard.html").read_text(encoding="utf-8"), re.S)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "page.js"
+            path.write_text(max(scripts, key=len), encoding="utf-8")
+            done = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
