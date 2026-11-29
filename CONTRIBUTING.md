@@ -3,12 +3,13 @@
 ## Running the tests
 
 ```sh
-python3 -m unittest discover -s tests        # daemon, ~270 tests, no dependencies
+python3 -m unittest discover -s tests        # daemon, ~640 tests, no dependencies
 cd macos && xcodegen generate && \
   xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon test
 ```
 
-CI runs both on every push and pull request, on Python 3.10 and 3.13.
+CI runs both on every push and pull request, on Python 3.10 and 3.13. The
+daemon suite is expected to pass on Linux and on macOS.
 
 ## The two constraints worth knowing before you start
 
@@ -32,6 +33,20 @@ in practice means no arrays and no nested tables — that is why
 any OS, macOS included, so no Linux box or sensors are needed. The dashboard
 tests (`tests/test_dashboard.py`) run against it and use `node` and Chrome or
 Chromium when present, skipping those steps otherwise.
+
+`docs/api.md` is generated from the daemon's route table, so a test fails when
+it is stale. After changing a route, regenerate it:
+
+```sh
+python3 powermon.py --api-docs > docs/api.md
+```
+
+## Writing tests
+
+A test must not depend on a sampler thread or on wall-clock timing: several
+tests once failed on a second machine for that reason. A test that uses the
+demo server calls `monitor.sample_once()` before asserting on live values,
+instead of waiting for the background sampler to have run.
 
 ## What the tests are for
 

@@ -60,7 +60,7 @@ calibration constants, and the idle-suspend thresholds. Every value is type-
 and range-checked, and the whole resulting configuration is validated before
 it is saved to `settings.json`. Nothing that powermon executes or connects to
 can be changed from the web: `suspend.command`, `tariff.dynamic_url` and its
-headers, `[meter]`, `[peers]`, `[mqtt]`, `[llm]`, `[server]` and `[sampling]`
+headers, `carbon.url` and its headers, `[meter]`, `[peers]`, `[mqtt]`, `[llm]`, `[server]` and `[sampling]`
 are file-only. `server.settings_writable = false` turns web changes off.
 
 **Writes are guarded** against cross-site requests: a write needs the exact
@@ -84,6 +84,7 @@ Each of these happens only when you configure it in `config.toml`:
 | Peer polling | `[peers] hosts` set | each peer's `/api/now`, with its token |
 | Meter reads | `[meter]` set | the meter URL or NUT server |
 | Price fetches | `tariff.mode = "dynamic"` | energy-charts.info, ree.es or `tariff.dynamic_url` |
+| Live carbon intensity | `carbon.source = "energy-charts"` or `"http"` | energy-charts.info or `carbon.url` |
 
 Outbound requests refuse a redirect to another host or from https to http (so
 a token or bearer header is never carried elsewhere), read at most 1 MB, use
@@ -184,4 +185,6 @@ the host's processes.
 - **The Mac app allows plain-HTTP connections to any host** (App Transport
   Security is off), because the server's address is yours to choose and is
   usually a LAN or tailnet address without a certificate. Its token is kept
-  in the Keychain only.
+  in the Keychain only, in an entry keyed by the server's address (scheme,
+  host and port), and the app does not follow a redirect to another address,
+  so the token is never sent anywhere but the address it was set up for.

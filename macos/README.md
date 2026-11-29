@@ -28,7 +28,9 @@ The app starts with no configuration. Open **Settings** (⌘,) from the panel an
 - **Server URL** — `http://<your-server>:8787` over Tailscale, or
   `http://localhost:8787` through an SSH tunnel.
 - **Token** — the `server.token` from the server's `config.toml`. Stored in the
-  Keychain. Not needed for a tunnel, because that arrives as loopback.
+  Keychain under the server's address (scheme, host and port), so it is never
+  offered to another address. Not needed for a tunnel, because that arrives as
+  loopback.
 
 **Test connection** reports which of the three outcomes you got: connected,
 token rejected, or unreachable.
@@ -58,15 +60,38 @@ reliably gets URL opens.
 
 ## What the panel shows
 
+The panel is compact (464 pt wide) and uses the dashboard's palette in light and
+dark.
+
 - Wall watts in the menu bar, with the icon tinted blue while training, yellow
   while an alert is active and red when the server is unreachable.
-- Meters, totals (including **Idle this month**, the cost of leaving the machine
-  on while not training), sparklines and GPU processes.
-- The run in progress: its duration, energy, cost and process name.
+- A state chip, a watts dial with the watts and the cost per hour, and the same
+  one-sentence status line as the dashboard, which includes the run in progress
+  (what it has cost or used, and since when).
+- A **cost line**: today, month, projected and **idle this month** (the cost of
+  leaving the machine on while not training); with no tariff it shows energy.
+  It drops projected, then idle, when the panel is too narrow.
+- One collapsible **Where it goes** card, folded by default and remembered. Its
+  one-line summary shows GPU, CPU and rest watts and the worst warning (a
+  capacity at 75 % or more, or a temperature alert), so folding hides nothing;
+  unfolded it shows the watt bars on the dial's scale plus GPU and CPU
+  temperature, VRAM and RAM.
 - Every active alert, not only the idle-draw one.
 - A notification when the idle-draw alert starts and when it clears, on by
   default; **Notify me about alerts** in Settings turns it off.
 - A **Wake** button when the server is unreachable (see below).
+
+The panel no longer shows sparklines or the GPU process list; the dashboard
+does.
+
+## Where the token goes
+
+The app sends the token only to the exact origin (scheme, host and port) it is
+set up for. It refuses any redirect that leaves that origin, which would carry
+the token along, and reports "The server redirected to another address". The
+Keychain entry is keyed by origin rather than host, and an entry saved by an
+older version under the host is moved over automatically for the configured
+server.
 
 ## Waking a sleeping server
 
@@ -85,15 +110,15 @@ Milestones from the spec, §13:
 |---|---|
 | M1 talks to the server | done — 15 tests over a live payload and six hand-edited variants |
 | M2 menu bar number | done |
-| M3 popover | done — hero, meters, totals, processes |
+| M3 popover | done — dial, status line, cost line, a collapsible "Where it goes" card |
 | M4 settings + Keychain | done |
 | M5 robustness | done — every §5.3 state covered by `PollerTests`, plus unreachable and 401 exercised against the real server |
 | M6 polish | app icon done; light/dark verified by rendered snapshots. Launch at login is implemented but cannot be verified without a signing identity |
 
 ## Tests
 
-`xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon test` — 24 tests,
-about 20 s (the poller tests wait on real timers).
+`xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon test` — 61 tests
+(the poller tests wait on real timers).
 
 - `SnapshotDecodingTests` — the live payload and the six §15 variants.
 - `PowermonClientTests` — 401 mapped before decoding, token sent as a header and
@@ -101,6 +126,12 @@ about 20 s (the poller tests wait on real timers).
 - `PollerTests` — the §5.3 state machine: live, 401, stale after one failure,
   unreachable after a sustained outage, wedged sampler, recovery without a
   relaunch, and immediate retry on a settings change.
+- `OriginSecurityTests` — the token is only used for its own origin: redirects
+  to another scheme, host or port are refused, and the Keychain entry is keyed by
+  origin and migrated from the host.
+- `PairingLinkTests`, `WakeOnLANTests`, `AlertEdgeDetectorTests`, `SpeechTests`
+  — the pairing link rules, the Wake-on-LAN packet, the alert notification edges
+  and the status sentence.
 - `PopoverRenderTests` — renders the panel for five fixtures in both appearances,
   asserts it is not blank, and writes PNGs to a temp directory (the path is
   printed) so the layout can be eyeballed without launching anything.
@@ -119,8 +150,8 @@ The app icon is generated, not hand-drawn: `swift Tools/make-icon.swift`.
   `showSettingsWindow:` reports the action as handled and no window is ever
   created, with the app as either `.accessory` or `.regular`. A hand-rolled
   `NSWindow` did work, but opened on top of the panel it was launched from.
-  `Views/SettingsPanelView.swift` is now a second screen in the same 300 pt
-  panel, reached by the Settings button and left by Back or Escape.
+  `Views/SettingsPanelView.swift` is now a second screen in the same panel
+  (336 pt wide), reached by the Settings button and left by Back or Escape.
   Consequence: ⌘, only works while the panel is open, not globally.
 - **App Sandbox is off.** §10 asks for the sandbox with
   `com.apple.security.network.client`. There is no Developer ID on this machine,

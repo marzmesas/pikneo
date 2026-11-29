@@ -4,66 +4,6 @@ Notable changes per release. Dates are the release date; the project follows
 [semantic versioning](https://semver.org), with 0.x meaning the JSON API may
 still change shape between minor versions.
 
-## Unreleased
-
-- **Live grid carbon intensity.** CO2 is now recorded with the energy, per hour at the intensity in force then (`hourly.co2_g`, `runs.co2_g`), instead of one factor applied at read time, so changing `g_per_kwh` no longer rewrites history; rows from before keep being read at the configured factor. `[carbon] source` is `fixed`, `energy-charts` (live, by country `zone`, from Energy-Charts' `co2eq` series, CC BY 4.0), `http` (any JSON endpoint) or `none`. While a live source has no value, energy is recorded without grams and each period reports `co2_coverage`; the dashboard and digest show "at least" with the share instead of a smaller number presented as complete. `/api/now` gains `meta.co2_source` and `totals.*.co2_coverage`; `meta.co2_g_per_kwh` is the intensity now (null when unknown).
-
-- **Experimental: monitoring an Apple Silicon Mac.** `python3 powermon.py` now runs on macOS (arm64) by hand: CPU and GPU power come from the SoC's IOReport energy counters without root (`power.source` `"ioreport"`, neural engine and DRAM folded into the CPU term, described in `power.source_detail`), GPU load from IOKit, CPU load, memory and uptime from mach and sysctl, network from `netstat`. The wall figure keeps its formula with Mac defaults (6 W baseline, 0.87 efficiency) and an `info` health note that it is an estimate; `power.on_battery` reports a laptop on battery (macOS only). A failed IOReport read makes that interval's total unknown, never smaller. The dashboard hides GPU temperature and memory panels that have no reading instead of showing zeros. Intel Macs are refused with a clear message, and `install.sh` points macOS users at the manual run. Verified on an M1 Pro, macOS 15.7 only.
-
-- **Mac app: the token no longer follows a redirect or another port.** The app refuses any redirect that leaves the exact origin (scheme, host and port) and reports "The server redirected to another address"; the Keychain entry is now keyed by origin rather than host, and an existing entry is moved over automatically for the configured server.
-
-- **Security review before the first public release.** See `SECURITY.md` for the model. Fixed: a web page could read every reading, run and command line through the loopback exemption by DNS rebinding (a keyless loopback request now needs a `Host` that names this machine, else `403`); with TLS on, one client that connected and sent nothing stopped the accept loop for everyone (the handshake now runs in the connection's thread); requests have a 30 s socket timeout and at most 64 run at once; the contract redactor was quadratic on long digit or letter runs (a crafted PDF could hold a CPU for days) and `pdftotext` reads at most 100 pages; a meter or price source sending `NaN` or `Infinity` poisoned the stored totals; responses from configured endpoints are capped at 1 MB and a redirect to another host (which would carry a peer token or meter header along) is refused; run CSV cells starting with `=`, `+`, `-` or `@` are defused; a `?token=` is never logged and a 500 no longer returns the exception; the page sends a hash-based Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy: no-referrer`; the database, keys file, Docker config and update backups are created 0600 (`UMask=0077` in the unit); `pwr` strips terminal control sequences from server text; `uninstall.sh --purge` also removes damaged and pre-restore database copies. Billing: each dynamic price now keeps its own validity, so an hourly day next to a 15-minute day leaves no gap billed at the fallback; a "now"-only `http` price holds two poll intervals rather than an hour; a next-day fetch before publication no longer logs a failure every 30 minutes. `pwr prices` shows hourly rows on a 15-minute market (`--full` for every price). The README no longer says the contract PDF is "never sent anywhere": the browser uploads it to the powermon server, never to the model.
-
-- **First-run setup on the dashboard.** An admin who opens a dashboard that has not been set up sees a dismissible "Finish setting up" panel (price, alerts, accuracy), each step opening Settings on its tab, with a short lead-in on the Price and Alerts tabs while those are untouched. `GET /api/settings` gains `setup` (admin only: `done` and per-step `steps`, decided from `settings.json` and from differences against the built-in defaults) and a new web-editable `ui.setup_done`, set by Dismiss. A "Connect" button gathers the Mac app pairing link, the phone address and the `pwr` commands, backed by `GET /api/pairing` (admin scope; returns only the token the request itself presented, `null` for a credential-less loopback request) and `POST /api/alerts/test` (a plain test notification, once a minute, 409 without a channel).
-
-- **Weekly digest, a versioned API, and install on a phone.** `alerts.digest = "weekly"|"monthly"` (with `digest_weekday` and `digest_hour`, all editable in Settings, Alerts) pushes one summary of the period just ended (energy, cost, idle share, runs, most expensive run, peak, change on the period before, CO2 and coverage when relevant), once per period with the marker kept in the database (new `digest_sent` table, added to existing databases); `GET /api/digest` shows it and `POST /api/digest/test` pushes a test. Every `/api/*`, `/healthz` and `/metrics` response now carries `X-Powermon-Api: 1` (and `/api/now` has `meta.api`); `GET /api` lists every route from one table that a test checks against the handler, and `docs/api.md` is generated from it (`--api-docs`). A web app manifest and icons (`/manifest.webmanifest`, `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`, the only routes served without a token) let a phone add the dashboard to its home screen.
-
-- **Who ran it, and runs you can name.** A run now records the user, container and command line seen most often on the GPU (read from `/proc`, best effort, secrets masked; `activity.record_commands = false` stores no command lines), shown on the live process list and in `/api/runs`, the CSV and the new `GET /api/runs/summary?by=user|container|name`. Runs can be labelled and tagged (`POST /api/runs/<id>`, admin scope; `?tag=` and `?q=` filters), compared side by side on the dashboard, and `pwr run --label --tag` names the run it measured. New nullable `runs` columns are added to existing databases.
-
-- **Calibration helper and a self-tuning idle alert.** Settings gains an Accuracy tab: type what a plug meter shows at idle (and optionally under load) and the daemon fits `power.baseline_w` and `power.psu_efficiency`, refusing readings too close together or implausible and saying why; with a real `[meter]` it tunes them from the meter instead. Both constants (bounded) and a new `power.calibrated` date are editable from the web and apply to the next sample; recorded history is unchanged. New `GET /api/calibration` (30 s averages) and `POST /api/calibration` (computes, saves nothing; admin scope). `alerts.idle_auto` and `alerts.idle_margin_pct` learn the idle alert's limit from the median of fully idle hours (24 needed, last 14 days, hours under an active alert excluded); `/api/now` `alert` gains `threshold_w`, `auto` and `learning`.
-
-- **When to run.** `GET /api/prices` gives the price per kWh over the coming hours as far as it is known (a schedule expanded across weekends, holidays and daylight-saving changes; a day-ahead market up to what it has published, never extrapolated), using the same function that bills. `GET /api/prices/plan` finds the exact cheapest start for a continuous job of given hours and watts. The dashboard gains a "When to run" card when the price varies, and `pwr` gains `pwr prices` and `pwr run --when-cheap`. A day-ahead tariff now fetches tomorrow's prices once published instead of on the first miss after midnight. The demo uses a time-of-use tariff.
-
-- **Privacy statement.** `PRIVACY.md` sets out what is stored and where, every outbound request and the setting that enables it, the contract reader's data path, and how to remove data.
-
-- **Storage, clocks and recovery.** Failed database writes are rolled back whole, held in memory up to `gap_max_s` and written on recovery (`storage_failing` in health); a damaged database is moved aside, never deleted (`database_replaced`); SIGTERM checkpoints and closes the database; durations follow a steady clock, so clock steps neither invent nor drop energy or trip timers; half-hour time zones bucket by local hour; the 24 h history no longer fails on a sample with an unreadable meter. New `--check`, `--backup FILE` and `--restore FILE`.
-
-- **Mac app: pair by link.** The app registers `powermon://pair?url=…&token=…` and, after a Connect/Cancel confirmation (never silent), stores the server and token as Settings does.
-
-- **Release engineering.** `install.sh --update` (database backup, fast-forward pull, config check before the restart), `uninstall.sh` (with `--purge`), a CI job that installs, updates and uninstalls on a clean runner, a tag-triggered release workflow (multi-arch Docker image, unsigned macOS zip), and a Homebrew formula for `pwr`.
-
-- **Demo mode.** `python3 powermon.py --demo [--port N]` runs the daemon and
-  dashboard on any OS with synthetic data and nothing written outside a temp
-  directory. `tests/test_dashboard.py` uses it to smoke-test every route, the
-  page script (node) and a headless-Chrome render. `--port` is new for normal
-  runs too.
-
-- **`pwr --host`.** `pwr --host my-server` (or `my-server:PORT`) reads a
-  server over ssh, the same as running `pwr` on it. It needs no token and no
-  exposed port, works with `-w`, `--json` and `pwr run`, and reuses one ssh
-  connection between refreshes.
-
-- **Price from a contract.** The Settings page can read the price out of a
-  contract PDF. The text is extracted and redacted on the machine
-  (`POST /api/contract/text`, using `pdftotext` or optional `pypdf`). The
-  person reviews it, and only that text goes to an OpenAI-compatible model
-  configured in a new file-only `[llm]` section
-  (`POST /api/contract/analyse`). powermon converts the model's raw figures
-  itself, keeps only figures whose quotes appear in the text, and fills in
-  the form without saving. `GET /api/settings` gains `contract` (admins only).
-  The Docker image now includes poppler-utils.
-- **macOS popover restyled to match the dashboard.** Same palette in light and
-  dark, a state chip, a watts dial, the same one-sentence status line with a
-  one-line cost summary under it (today, month, projected, idle this month),
-  and a collapsible "where it goes" card that starts folded but still shows a
-  one-line summary and any warning.
-  The menu bar icon stays one colour.
-- **`pwr` restyled to match.** A mascot, a state chip, the same spoken
-  sentence, GPU/CPU/REST bars on one shared watt scale, readouts and a one-line
-  cost summary, in the dashboard's colours (24-bit when `COLORTERM` allows,
-  else 256-colour). New `--no-color` and `--color`; `NO_COLOR` and piping give
-  plain text.
-
 ## 0.2.0 (not yet tagged)
 
 ### Cost and price
@@ -72,15 +12,56 @@ still change shape between minor versions.
   by hour range, with a weekend schedule and holidays) and `dynamic` (a market
   price from energy-charts.info for European zones, Spain's PVPC, or any JSON
   endpoint), next to `flat`. `tariff.tax_pct` adds taxes to every price.
+- **Dynamic prices bill without gaps.** Each dynamic price keeps its own
+  validity, so an hourly day next to a 15-minute day leaves no gap billed at
+  the fallback; a "now"-only `http` price holds two poll intervals rather than
+  an hour; a next-day fetch before publication no longer logs a failure every
+  30 minutes.
 - **Cost per training run.** Each busy stretch is recorded as a run with its
   energy, cost, peak and average draw and the process on the card
   (`activity.run_min_s`, `activity.run_gap_s`). New `/api/runs` (JSON or
   `?format=csv`), `run` in `/api/now`, a "Training runs" card on the dashboard,
   and `pwr run -- <command>` to price one command.
+- **Who ran it, and runs you can name.** A run records the user, container and
+  command line seen most often on the GPU (read from `/proc`, best effort,
+  secrets masked; `activity.record_commands = false` stores no command lines).
+  They show on the live process list, in `/api/runs`, the CSV and the new
+  `GET /api/runs/summary?by=user|container|name`. Runs can be labelled and
+  tagged (`POST /api/runs/<id>`, admin scope; `?tag=` and `?q=` filters) and
+  compared side by side on the dashboard, and `pwr run --label --tag` names the
+  run it measured. New nullable `runs` columns are added to existing databases.
 - **Idle cost.** Totals carry `idle_cost`, and the dashboard leads with what
   the month cost while the machine was on and not working.
-- **CO2 beside cost.** `[carbon] g_per_kwh` adds CO2 to totals, runs, the live
-  reading and `/metrics`. At 0, the default, nothing is reported.
+- **When to run.** `GET /api/prices` gives the price per kWh over the coming
+  hours as far as it is known (a schedule expanded across weekends, holidays
+  and daylight-saving changes; a day-ahead market up to what it has published,
+  never extrapolated), using the same function that bills. `GET
+  /api/prices/plan` finds the exact cheapest start for a continuous job of
+  given hours and watts. The dashboard gains a "When to run" card when the
+  price varies, and `pwr` gains `pwr prices` (hourly rows on a 15-minute
+  market, `--full` for every price) and `pwr run --when-cheap`. A day-ahead
+  tariff fetches tomorrow's prices once published instead of on the first miss
+  after midnight.
+- **CO2 beside cost, with a live grid source.** `[carbon] g_per_kwh` adds CO2
+  to totals, runs, the live reading and `/metrics`; at 0, the default, nothing
+  is reported. CO2 is recorded with the energy, per hour at the intensity in
+  force then (`hourly.co2_g`, `runs.co2_g`), so changing `g_per_kwh` no longer
+  rewrites history; rows from before keep being read at the configured factor.
+  `[carbon] source` is `fixed`, `energy-charts` (live, by country `zone`, from
+  Energy-Charts' `co2eq` series, CC BY 4.0), `http` (any JSON endpoint) or
+  `none`. While a live source has no value, energy is recorded without grams
+  and each period reports `co2_coverage`; the dashboard and digest show "at
+  least" with the share instead of a smaller number presented as complete.
+  `/api/now` gains `meta.co2_source` and `totals.*.co2_coverage`;
+  `meta.co2_g_per_kwh` is the intensity now (null when unknown).
+- **Calibration helper.** Settings gains an Accuracy tab: type what a plug
+  meter shows at idle (and optionally under load) and the daemon fits
+  `power.baseline_w` and `power.psu_efficiency`, refusing readings too close
+  together or implausible and saying why; with a real `[meter]` it tunes them
+  from the meter instead. Both constants (bounded) and a new `power.calibrated`
+  date are editable from the web and apply to the next sample; recorded history
+  is unchanged. New `GET /api/calibration` (30 s averages) and
+  `POST /api/calibration` (computes, saves nothing; admin scope).
 - **Fixed:** the since-start cost used the current price for all energy, which
   was wrong under a time-of-day or dynamic tariff.
 
@@ -89,9 +70,20 @@ still change shape between minor versions.
 - **Idle-draw alerts.** `[alerts]` pushes to an ntfy topic when the machine
   stays above `idle_w` with the GPU idle, reminds once, and reports when it
   clears. The message names the process using the most CPU.
+- **A self-tuning idle limit.** `alerts.idle_auto` and `alerts.idle_margin_pct`
+  learn the idle alert's limit from the median of fully idle hours (24 needed,
+  last 14 days, hours under an active alert excluded); `/api/now` `alert` gains
+  `threshold_w`, `auto` and `learning`.
 - **More alerts.** GPU and CPU temperature, disk usage and a monthly budget,
   plus a generic JSON `alerts.webhook_url` beside ntfy. `/api/now` gains
   `alerts[]`, and the dashboard shows active alerts as banners.
+- **Weekly digest.** `alerts.digest = "weekly"|"monthly"` (with
+  `digest_weekday` and `digest_hour`, all editable in Settings, Alerts) pushes
+  one summary of the period just ended (energy, cost, idle share, runs, most
+  expensive run, peak, change on the period before, CO2 and coverage when
+  relevant), once per period with the marker kept in the database (new
+  `digest_sent` table, added to existing databases). `GET /api/digest` shows it
+  and `POST /api/digest/test` pushes a test.
 - **Sleep when idle (opt-in).** `[suspend] after_idle_min` suspends the machine
   once the GPU is idle, the CPU is quiet, no run is open and nobody is logged
   in. A real suspend and wake have not been tested.
@@ -100,13 +92,48 @@ still change shape between minor versions.
 
 - **Installer.** `install.sh` sets up the config, an access token, the systemd
   user service and `pwr` in one command, and prints the URL to connect to.
+- **Update and uninstall.** `install.sh --update` (database backup,
+  fast-forward pull, config check before the restart) and `uninstall.sh` (with
+  `--purge`); `uninstall.sh --purge` also removes damaged and pre-restore
+  database copies. A CI job installs, updates and uninstalls on a clean
+  runner, a tag-triggered release workflow builds a multi-arch Docker image
+  and an unsigned macOS zip, and a Homebrew formula installs `pwr`.
 - **Settings page.** Price, alerts and the sleep timer can be set from the
   dashboard and apply without a restart. Changes are stored in `settings.json`,
   which overrides `config.toml`. New `/api/settings` (GET, POST, DELETE), admin
   scope, limited to a whitelist of keys. A helper works a rate out from a bill.
+- **First-run setup.** An admin who opens a dashboard that has not been set up
+  sees a dismissible "Finish setting up" panel (price, alerts, accuracy), each
+  step opening Settings on its tab, with a short lead-in on the Price and
+  Alerts tabs while those are untouched. `GET /api/settings` gains `setup`
+  (admin only: `done` and per-step `steps`, decided from `settings.json` and
+  from differences against the built-in defaults) and a new web-editable
+  `ui.setup_done`, set by Dismiss.
+- **Connect a device.** A "Connect" button gathers the Mac app pairing link,
+  the phone address and the `pwr` commands, backed by `GET /api/pairing`
+  (admin scope; returns only the token the request itself presented, `null` for
+  a credential-less loopback request) and `POST /api/alerts/test` (a plain test
+  notification, once a minute, 409 without a channel).
+- **Price from a contract.** The Settings page can read the price out of a
+  contract PDF. The text is extracted and redacted on the machine
+  (`POST /api/contract/text`, using `pdftotext` or optional `pypdf`). The
+  person reviews it, and only that text goes to an OpenAI-compatible model
+  configured in a new file-only `[llm]` section
+  (`POST /api/contract/analyse`). powermon converts the model's raw figures
+  itself, keeps only figures whose quotes appear in the text, and fills in
+  the form without saving. `GET /api/settings` gains `contract` (admins only).
 - **Docker.** A `Dockerfile` and `docker-compose.yml`. The entrypoint writes a
   config on first start with a token from `POWERMON_TOKEN` or a generated one.
-  GPU and RAPL passthrough are documented but untested.
+  The image includes poppler-utils for the contract reader. GPU and RAPL
+  passthrough are documented but untested.
+- **Demo mode.** `python3 powermon.py --demo [--port N]` runs the daemon and
+  dashboard on any OS with synthetic data (with a time-of-use tariff) and
+  nothing written outside a temp directory. `tests/test_dashboard.py` uses it
+  to smoke-test every route, the page script (node) and a headless-Chrome
+  render. `--port` is new for normal runs too.
+- **Privacy statement.** `PRIVACY.md` sets out what is stored and where, every
+  outbound request and the setting that enables it, the contract reader's data
+  path, and how to remove data.
 
 ### Integrations
 
@@ -119,23 +146,101 @@ still change shape between minor versions.
   its peers; new `/api/peers` and an "All machines" card on the dashboard.
 - **AMD GPUs.** Cards driven by `amdgpu` are read from sysfs next to any NVIDIA
   cards. Tested against a fake sysfs tree only, not on hardware.
+- **A versioned API.** Every `/api/*`, `/healthz` and `/metrics` response
+  carries `X-Powermon-Api: 1` (and `/api/now` has `meta.api`). `GET /api`
+  lists every route from one table that a test checks against the handler, and
+  `docs/api.md` is generated from it (`--api-docs`).
 
 ### Dashboard
 
 - A 90-day range, meter bars that line up, and no overlapping chart labels.
+- **Install on a phone.** A web app manifest and icons (`/manifest.webmanifest`,
+  `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`, the
+  only routes served without a token) let a phone add the dashboard to its home
+  screen.
 - `dev.py` serves the local `dashboard.html` against a running powermon and
   reloads on save.
+
+### Terminal client
+
+- **`pwr --host`.** `pwr --host my-server` (or `my-server:PORT`) reads a
+  server over ssh, the same as running `pwr` on it. It needs no token and no
+  exposed port, works with `-w`, `--json` and `pwr run`, and reuses one ssh
+  connection between refreshes.
+- **A new look.** A mascot, a state chip, the same spoken sentence as the
+  dashboard, GPU/CPU/REST bars on one shared watt scale, readouts and a
+  one-line cost summary, in the dashboard's colours (24-bit when `COLORTERM`
+  allows, else 256-colour). New `--no-color` and `--color`; `NO_COLOR` and
+  piping give plain text.
 
 ### Menu bar app
 
 - A mascot for an icon, shown in the menu bar and tinted by state.
+- **A popover in the dashboard's style.** The same palette in light and dark,
+  a state chip, a watts dial, the same one-sentence status line (including the
+  run in progress), a one-line cost summary under it (today, month, projected,
+  idle this month), every active alert, and one collapsible "Where it goes"
+  card that starts folded but still shows a one-line summary and any warning.
+  The menu bar icon stays one colour per state.
 - A macOS notification when the server raises its idle alert and when it
   clears, with a setting to turn it off.
 - A Wake button (Wake-on-LAN, same local network only) while the server is
   unreachable. A real wake has not been tested.
-- The popover shows idle cost for the month, the run in progress and every
-  active alert.
-- The Keychain is read once per launch, not once per poll.
+- **Pair by link.** The app registers `powermon://pair?url=…&token=…` and,
+  after a Connect/Cancel confirmation (never silent), stores the server and
+  token as Settings does.
+- **The token stays with its server.** The app refuses any redirect that leaves
+  the exact origin (scheme, host and port) and reports "The server redirected
+  to another address". The Keychain entry is keyed by origin rather than host,
+  and an existing entry is moved over automatically for the configured server.
+  The Keychain is read once per launch, not once per poll.
+
+### Platforms
+
+- **Experimental: monitoring an Apple Silicon Mac.** `python3 powermon.py` runs
+  on macOS (arm64) by hand: CPU and GPU power come from the SoC's IOReport
+  energy counters without root (`power.source` `"ioreport"`, neural engine and
+  DRAM folded into the CPU term, described in `power.source_detail`), GPU load
+  from IOKit, CPU load, memory and uptime from mach and sysctl, network from
+  `netstat`. The wall figure keeps its formula with Mac defaults (6 W baseline,
+  0.87 efficiency) and an `info` health note that it is an estimate;
+  `power.on_battery` reports a laptop on battery (macOS only). A failed IOReport
+  read makes that interval's total unknown, never smaller. The dashboard hides
+  GPU temperature and memory panels that have no reading instead of showing
+  zeros. Intel Macs are refused with a clear message, and `install.sh` points
+  macOS users at the manual run. Verified on an M1 Pro, macOS 15.7 only.
+
+### Robustness and security
+
+- **Storage, clocks and recovery.** Failed database writes are rolled back
+  whole, held in memory up to `gap_max_s` and written on recovery
+  (`storage_failing` in health); a damaged database is moved aside, never
+  deleted (`database_replaced`); SIGTERM checkpoints and closes the database.
+  New `--check`, `--backup FILE` and `--restore FILE`.
+- **Clocks and time zones.** Durations follow a steady clock, so clock steps
+  neither invent nor drop energy or trip timers; half-hour time zones bucket by
+  local hour.
+- **Fixed:** the 24 h history failed on a sample with an unreadable meter.
+- **Security review before the first public release.** See `SECURITY.md` for
+  the model. Fixed: a web page could read every reading, run and command line
+  through the loopback exemption by DNS rebinding (a keyless loopback request
+  now needs a `Host` that names this machine, else `403`); with TLS on, one
+  client that connected and sent nothing stopped the accept loop for everyone
+  (the handshake now runs in the connection's thread); requests have a 30 s
+  socket timeout and at most 64 run at once; the contract redactor was
+  quadratic on long digit or letter runs (a crafted PDF could hold a CPU for
+  days) and `pdftotext` reads at most 100 pages; a meter or price source
+  sending `NaN` or `Infinity` poisoned the stored totals; responses from
+  configured endpoints are capped at 1 MB and a redirect to another host (which
+  would carry a peer token or meter header along) is refused; run CSV cells
+  starting with `=`, `+`, `-` or `@` are defused; a `?token=` is never logged
+  and a 500 no longer returns the exception; the page sends a hash-based
+  Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and
+  `Referrer-Policy: no-referrer`; the database, keys file, Docker config and
+  update backups are created 0600 (`UMask=0077` in the unit); `pwr` strips
+  terminal control sequences from server text.
+- **Fixed:** the README said the contract PDF is "never sent anywhere"; the
+  browser uploads it to the powermon server, and never to the model.
 
 ## 0.1.0 — 2026-09-07
 

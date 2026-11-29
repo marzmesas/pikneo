@@ -31,12 +31,12 @@ Logs, the journal and stderr:
 Browser:
 
 - After you open a `?token=` link, the dashboard sets a cookie, `powermon_token` (HttpOnly, one year).
-- The dashboard uses one browser storage key, `localStorage["powermon-theme"]`, for the colour theme. Nothing else is stored in the browser.
+- The dashboard uses two browser storage keys: `localStorage["powermon-theme"]` for the colour theme, and `localStorage["powermon-plan"]` for the job length and power last entered in the "When to run" card. Nothing else is stored in the browser.
 
 macOS menu bar app:
 
 - The server URL, display options and each server's Mac address (kept for Wake-on-LAN) are in UserDefaults.
-- The access token is in the Keychain, service `com.marzmesas.powermon`.
+- The access token is in the Keychain, service `com.marzmesas.powermon`, one entry per server address (scheme, host and port).
 
 Other machines and PDFs:
 
@@ -79,7 +79,7 @@ What this does not remove:
 - No telemetry, analytics, crash reporting, update check or "phone home". The code makes outbound requests only in the places listed above, and none of them report on powermon itself.
 - No accounts. powermon does not ask for a name, an e-mail address or a sign-in.
 - The dashboard page loads nothing from other hosts. It has no external scripts, stylesheets, fonts or images. The only other `http://` and `https://` strings in it are XML namespaces and example text (a form placeholder and a configuration snippet).
-- No third-party cookies and no browser storage beyond the two items listed above.
+- No third-party cookies and no browser storage beyond the items listed above.
 
 ## Access to your data
 
@@ -104,7 +104,7 @@ It keeps `config.toml` (which holds the token and any API key) and the checkout.
 
 Things the uninstall does not reach:
 
-- The macOS app's UserDefaults and Keychain item. Remove the app and delete the Keychain entry `com.marzmesas.powermon` by hand.
+- The macOS app's UserDefaults and Keychain items. Remove the app and delete the Keychain entries `com.marzmesas.powermon` by hand.
 - Data already sent to ntfy, a webhook, an MQTT broker, a peer, or a model provider. powermon cannot delete it there.
 - Docker: the `powermon-data` volume stays until you run `docker volume rm`.
 
