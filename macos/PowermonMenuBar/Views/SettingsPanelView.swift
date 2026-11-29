@@ -37,6 +37,7 @@ struct SettingsPanelView: View {
             if !urlDraft.isEmpty, parsedURL == nil {
                 note("Needs a full http:// URL with a host.", color: Palette.crit)
             }
+            note("Or open the Connect link from the server's dashboard.", color: Palette.ink3)
 
             field("Token") {
                 HStack(spacing: 4) {
@@ -88,6 +89,12 @@ struct SettingsPanelView: View {
             }
         }
         .onAppear {
+            urlDraft = settings.serverURLString
+            tokenDraft = settings.token ?? ""
+        }
+        // A pairing link changes settings behind the drafts; pick that up so
+        // leaving the panel does not write the old values back.
+        .onReceive(NotificationCenter.default.publisher(for: .powermonSettingsChanged)) { _ in
             urlDraft = settings.serverURLString
             tokenDraft = settings.token ?? ""
         }
@@ -186,12 +193,7 @@ struct SettingsPanelView: View {
     }
 
     private func commit() {
-        if settings.serverURLString != urlDraft {
-            settings.serverURLString = urlDraft
-        }
-        if (settings.token ?? "") != tokenDraft {
-            settings.token = tokenDraft
-        }
+        settings.save(urlString: urlDraft, token: tokenDraft)
     }
 
     private func test() {

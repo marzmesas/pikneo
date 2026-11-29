@@ -33,6 +33,25 @@ The app starts with no configuration. Open **Settings** (⌘,) from the panel an
 **Test connection** reports which of the three outcomes you got: connected,
 token rejected, or unreachable.
 
+## Pairing by link
+
+The server's dashboard can offer a link of the form
+
+    powermon://pair?url=<percent-encoded server URL>&token=<percent-encoded token>
+
+`token` is optional; other parameters are ignored. The URL must be `http` or
+`https` with a host, no credentials and no fragment (a trailing slash is
+dropped); the token is at most 256 characters with no whitespace or control
+characters. Anything else is refused with an alert and changes nothing.
+
+A valid link is never applied silently: the app shows the server in full, whether
+a token is included (never the token) and, if it is already set up for another
+server, which one it will replace. **Cancel** is the default button; only
+**Connect** saves the URL and Keychain token, the same way Settings does, and
+polls at once. Links are received by an `NSApplicationDelegate`
+(`Services/PairingLink.swift`), since a menu-bar-only app has no scene that
+reliably gets URL opens.
+
 ## What the panel shows
 
 - Wall watts in the menu bar, with the icon tinted blue while training, yellow

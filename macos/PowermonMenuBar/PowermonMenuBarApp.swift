@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct PowermonMenuBarApp: App {
+    @NSApplicationDelegateAdaptor(PairingAppDelegate.self) private var delegate
     @StateObject private var settings = AppSettings.shared
     @StateObject private var poller = Poller()
 

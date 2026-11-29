@@ -53,6 +53,14 @@ final class AppSettings: ObservableObject {
             : defaults.double(forKey: "refreshInterval")
     }
 
+    /// The one save path, shared by the Settings panel and pairing links. URL
+    /// first: the token is stored under the host of the current URL. A nil token
+    /// leaves the stored one alone.
+    func save(urlString: String, token newToken: String?) {
+        if serverURLString != urlString { serverURLString = urlString }
+        if let newToken, (token ?? "") != newToken { token = newToken }
+    }
+
     var serverURL: URL? {
         let trimmed = serverURLString.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty,

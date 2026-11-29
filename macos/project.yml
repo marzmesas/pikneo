@@ -45,6 +45,9 @@ targets:
         LSMinimumSystemVersion: "13.0"
         # No Dock icon, no main window — menu bar only.
         LSUIElement: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.marzmesas.powermon
+            CFBundleURLSchemes: [powermon]
         # The server is plain HTTP and its address is user-supplied: a tailnet
         # 100.x, a MagicDNS name, a LAN IP or localhost. Those cannot be
         # enumerated as ATS exception domains ahead of time. See design doc §11.
