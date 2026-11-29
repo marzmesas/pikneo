@@ -33,6 +33,7 @@ import shlex
 import ssl
 import json
 import os
+import pwd
 import random
 import re
 import shutil
@@ -79,7 +80,9 @@ DEFAULTS = {
               "nut_host": "127.0.0.1", "nut_port": 3493, "nut_ups": "ups",
               "nut_var": "ups.realpower"},
     "activity": {"busy_gpu_util": 15.0, "busy_gpu_power_w": 80.0,
-                 "run_min_s": 60.0, "run_gap_s": 120.0},
+                 "run_min_s": 60.0, "run_gap_s": 120.0,
+                 # False: command lines are neither stored nor shown.
+                 "record_commands": True},
     # idle_w = 0 turns alerting off: a sensible threshold depends on the box.
     # The same goes for every other limit below: 0 = off.
     "alerts": {"idle_w": 0.0, "after_min": 10.0, "remind_min": 60.0, "ntfy_url": "",
@@ -815,6 +818,149 @@ class AmdSysfs:
         return devices
 
 
+# --------------------------------------------------------------------------- attribution
+#
+# Who started a GPU job, and in what. Everything comes from /proc (and, for a
+# container's name, a file Docker keeps), never from a daemon socket or a
+# binary. Each field is best effort: a process may exit between the driver
+# listing it and our read, or /proc may hide other users' processes, and an
+# unreadable field is None -- an unknown, not an empty string.
+
+CMD_MAX = 120
+_SECRET_FLAGS = {"--token", "--password", "--passwd", "--api-key", "--api_key", "--key"}
+_SECRET_WORDS = ("TOKEN", "SECRET", "PASSWORD", "KEY")
+_CONTAINER_SEGMENT = re.compile(
+    r"^(?:(?:docker|libpod|cri-containerd|crio|containerd)-)?([0-9a-f]{64})(?:\.scope)?$")
+
+
+def container_id(cgroup_text: str) -> str | None:
+    """The full container id in a /proc/<pid>/cgroup, or None for a process that
+    is not in one. Covers v1 (`.../docker/<id>`, `/kubepods/.../<id>`) and v2
+    (`docker-<id>.scope`, `libpod-<id>.scope`, `cri-containerd-<id>.scope`).
+    The outermost match wins: that is the container as the host sees it."""
+    for line in cgroup_text.splitlines():
+        for segment in line.split(":", 2)[-1].split("/"):
+            match = _CONTAINER_SEGMENT.match(segment)
+            if match:
+                return match.group(1)
+    return None
+
+
+def mask_cmdline(raw: bytes) -> str | None:
+    """A display string for a NUL-separated command line: secrets masked,
+    control characters dropped, at most CMD_MAX characters. The masking is
+    always on; it is the part that must never depend on a setting."""
+    args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+    out, mask_next = [], False
+    for arg in args:
+        if mask_next:
+            out.append("***")
+            mask_next = False
+            continue
+        key, eq, _ = arg.partition("=")
+        if eq and (key.lower() in _SECRET_FLAGS
+                   or any(w in key.upper() for w in _SECRET_WORDS)):
+            out.append(f"{key}=***")
+        else:
+            out.append(arg)
+            mask_next = arg.lower() in _SECRET_FLAGS
+    text = "".join(c if c.isprintable() else " " for c in " ".join(out)).strip()
+    if not text:
+        return None
+    return text if len(text) <= CMD_MAX else text[:CMD_MAX - 1] + "\u2026"
+
+
+def _read_proc(path: Path, binary: bool = False):
+    try:
+        return path.read_bytes() if binary else path.read_text(errors="replace")
+    except OSError:
+        return None
+
+
+def proc_start(pid, proc: Path = Path("/proc")) -> int | None:
+    """Field 22 of /proc/<pid>/stat (start time in ticks since boot). With the
+    pid it names one process for good: pids are reused, this pair is not."""
+    text = _read_proc(proc / str(pid) / "stat")
+    if text is None:
+        return None
+    try:
+        # comm (field 2) may hold spaces and parentheses: count from the last ")".
+        return int(text[text.rindex(")") + 1:].split()[19])
+    except (ValueError, IndexError):
+        return None
+
+
+def proc_user(pid, proc: Path = Path("/proc")) -> str | None:
+    text = _read_proc(proc / str(pid) / "status")
+    for line in (text or "").splitlines():
+        if line.startswith("Uid:"):
+            try:
+                uid = int(line.split()[1])
+            except (ValueError, IndexError):
+                return None
+            try:
+                return pwd.getpwuid(uid).pw_name
+            except KeyError:
+                return str(uid)
+    return None
+
+
+def container_label(cid: str, docker_root: Path = Path("/var/lib/docker/containers")) -> str:
+    """Docker's own name for the container when its config is readable (it
+    usually is not, for an unprivileged user); otherwise the 12-character id."""
+    text = _read_proc(docker_root / cid / "config.v2.json")
+    try:
+        name = str(json.loads(text).get("Name") or "").lstrip("/") if text else ""
+    except (ValueError, AttributeError):
+        name = ""
+    return name[:64] if name and name.isprintable() else cid[:12]
+
+
+def resolve_process(pid, proc: Path = Path("/proc"),
+                    docker_root: Path = Path("/var/lib/docker/containers")) -> dict:
+    """{"user", "container", "cmd"} for one pid; each None when unreadable."""
+    cid = container_id(_read_proc(proc / str(pid) / "cgroup") or "")
+    raw = _read_proc(proc / str(pid) / "cmdline", binary=True)
+    return {"user": proc_user(pid, proc),
+            "container": container_label(cid, docker_root) if cid else None,
+            "cmd": mask_cmdline(raw) if raw else None}
+
+
+class Attribution:
+    """resolve_process with a memory, so a long job is read once and not every
+    sample. Keyed by (pid, start time): a reused pid is a different process."""
+    MAX = 256
+
+    def __init__(self, record_commands: bool = True, proc: Path = Path("/proc"),
+                 docker_root: Path = Path("/var/lib/docker/containers")):
+        self.record_commands, self.proc, self.docker_root = record_commands, proc, docker_root
+        self.cache: dict[tuple, dict] = {}
+
+    def annotate(self, procs: list[dict]) -> list[dict]:
+        """The same process dicts with user, container and cmd added."""
+        seen, out = set(), []
+        for p in procs:
+            try:
+                pid = int(p["pid"])
+            except (KeyError, TypeError, ValueError):
+                out.append({**p, "user": None, "container": None, "cmd": None})
+                continue
+            start = proc_start(pid, self.proc)
+            key = (pid, start)
+            seen.add(key)
+            info = self.cache.get(key) if start is not None else None
+            if info is None:
+                info = resolve_process(pid, self.proc, self.docker_root)
+                if start is not None:      # a vanished process is retried, not remembered
+                    self.cache[key] = info
+            out.append({**p, **info, **({} if self.record_commands else {"cmd": None})})
+        for key in [k for k in self.cache if k not in seen]:
+            del self.cache[key]
+        while len(self.cache) > self.MAX:
+            del self.cache[next(iter(self.cache))]
+        return out
+
+
 class GpuReader:
     """GPU sampling across every installed device.
 
@@ -843,6 +989,7 @@ class GpuReader:
         self.name = None
         self.power_limit = 350.0
         self.devices: list[dict] = []      # identity per device, by index
+        self.attribution = Attribution(bool(cfg.get("activity", {}).get("record_commands", True)))
         self.fail_count = 0
         self._identify_countdown = 0
         if self.nvidia:
@@ -927,7 +1074,8 @@ class GpuReader:
             device["limit_w"] = meta["limit_w"] if meta else self.power_limit
             devices.append(device)
         sample = aggregate_gpus(devices)
-        sample.update({"present": True, "procs": self.nvml.processes(), "devices": devices})
+        sample.update({"present": True, "procs": self.attribution.annotate(self.nvml.processes()),
+                       "devices": devices})
         return sample
 
     def sample(self) -> dict:
@@ -993,7 +1141,8 @@ class GpuReader:
                               "name": Path(parts[1]).name[:40],
                               "mem_mib": _num(parts[2])})
         sample = aggregate_gpus(devices)
-        sample.update({"present": True, "procs": procs, "devices": devices})
+        sample.update({"present": True, "procs": self.attribution.annotate(procs),
+                       "devices": devices})
         return sample
 
 
@@ -1261,7 +1410,9 @@ CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   start_ts REAL NOT NULL, end_ts REAL, updated_ts REAL NOT NULL,
   wh REAL NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, peak_w REAL,
-  secs_known REAL NOT NULL DEFAULT 0, name TEXT
+  secs_known REAL NOT NULL DEFAULT 0, name TEXT,
+  -- Who and in what, seen most often; label and tags are set by hand.
+  user TEXT, container TEXT, cmd TEXT, label TEXT, tags TEXT
 );
 CREATE TABLE IF NOT EXISTS budget_alert (
   -- At most one row: the calendar month ("YYYY-MM") the budget alert last fired in.
@@ -1369,6 +1520,10 @@ class Store:
             # different figure retroactively would be its own falsehood.
             self.db.execute(
                 "ALTER TABLE hourly ADD COLUMN secs_missing REAL NOT NULL DEFAULT 0")
+        have = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}
+        for col in ("user", "container", "cmd", "label", "tags"):
+            if col not in have:      # old rows stay NULL: who ran them was never recorded
+                self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
 
     def add_sample(self, s: dict) -> None:
         # OR REPLACE: after the clock steps back, a timestamp can recur.
@@ -2054,6 +2209,7 @@ class RunTracker:
         self.min_s = float(act["run_min_s"])
         self.gap_s = float(act["run_gap_s"])
         self.store = store
+        self.record_commands = bool(act.get("record_commands", True))
         # A crash or restart leaves a row open; its last update is the last
         # moment we know the run was alive.
         store.execute("UPDATE runs SET end_ts=updated_ts WHERE end_ts IS NULL")
@@ -2085,7 +2241,8 @@ class RunTracker:
         if r is None:
             r = self._run = {"start": prev if prev is not None else now, "wh": 0.0,
                              "cost": 0.0, "peak": None, "secs": 0.0,
-                             "gap": [0.0, 0.0, 0.0], "names": {}}
+                             "gap": [0.0, 0.0, 0.0],
+                             "names": {}, "users": {}, "containers": {}, "cmds": {}}
         # Busy again: the pause was part of the run after all.
         r["wh"] += r["gap"][0]; r["cost"] += r["gap"][1]; r["secs"] += r["gap"][2]
         r["gap"] = [0.0, 0.0, 0.0]
@@ -2093,9 +2250,14 @@ class RunTracker:
         if wh is not None:
             r["wh"] += wh; r["cost"] += cost; r["secs"] += now - prev
             r["peak"] = total_w if r["peak"] is None else max(r["peak"], total_w)
-        for name in {p.get("name") for p in procs if p.get("name")}:
-            if name in r["names"] or len(r["names"]) < self.MAX_NAMES:
-                r["names"][name] = r["names"].get(name, 0) + 1
+        for field, tally in (("name", "names"), ("user", "users"), ("container", "containers"),
+                             ("cmd", "cmds")):
+            if field == "cmd" and not self.record_commands:
+                continue
+            counts = r[tally]
+            for value in {p.get(field) for p in procs if p.get(field)}:
+                if value in counts or len(counts) < self.MAX_NAMES:
+                    counts[value] = counts.get(value, 0) + 1
         if self._id is None:
             if now - r["start"] >= self.min_s:
                 self._id = self.store.execute(
@@ -2104,18 +2266,22 @@ class RunTracker:
         elif now - self._flushed >= self.FLUSH_S:
             self._write(None, now)
 
+    def _top(self, tally: str) -> str | None:
+        counts = self._run[tally]
+        return max(counts, key=counts.get) if counts else None   # first seen wins a tie
+
     def _name(self) -> str | None:
-        names = self._run["names"]
-        return max(names, key=names.get) if names else None   # first seen wins a tie
+        return self._top("names")
 
     def _write(self, end: float | None, now: float | None = None) -> None:
         r = self._run
         self._flushed = now if now is not None else end
         self.store.execute(
             "UPDATE runs SET start_ts=?, end_ts=?, updated_ts=?, wh=?, cost=?, peak_w=?,"
-            " secs_known=?, name=? WHERE id=?",
+            " secs_known=?, name=?, user=?, container=?, cmd=? WHERE id=?",
             (r["start"], end, self._flushed, r["wh"], r["cost"], r["peak"], r["secs"],
-             self._name(), self._id))
+             self._name(), self._top("users"), self._top("containers"), self._top("cmds"),
+             self._id))
 
     def shift(self, step: float) -> None:
         """Follow a wall-clock step (see shift_clock); the open run keeps its real length."""
@@ -2132,8 +2298,9 @@ class RunTracker:
             return None
         return shape_run({"id": self._id, "start_ts": r["start"], "end_ts": None,
                           "wh": r["wh"], "cost": r["cost"], "peak_w": r["peak"],
-                          "secs_known": r["secs"], "name": self._name()}, time.time(),
-                         g_per_kwh)
+                          "secs_known": r["secs"], "name": self._name(),
+                          "user": self._top("users"), "container": self._top("containers"),
+                          "cmd": self._top("cmds")}, time.time(), g_per_kwh)
 
 
 def default_mac(route: Path = Path("/proc/net/route"),
@@ -3166,12 +3333,22 @@ def _co2_kg(kwh: float, g_per_kwh: float | None) -> float | None:
 
 
 RUN_FIELDS = ["id", "start", "end", "seconds", "kwh", "cost", "co2_kg", "peak_w", "avg_w",
-              "name", "running"]
+              "name", "user", "container", "cmd", "label", "tags", "running"]
 
 
-def shape_run(row, now: float, g_per_kwh: float | None = None) -> dict:
+def _col(row, key):
+    """row[key], or None for a row (a dict built before the column existed)
+    that lacks it."""
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
+
+
+def shape_run(row, now: float, g_per_kwh: float | None = None, cmds: bool = True) -> dict:
     end = row["end_ts"]
     known = row["secs_known"]
+    tags = _col(row, "tags")
     return {"id": row["id"], "start": row["start_ts"], "end": end,
             "seconds": (end if end is not None else now) - row["start_ts"],
             "kwh": row["wh"] / 1000.0, "cost": row["cost"],
@@ -3180,14 +3357,30 @@ def shape_run(row, now: float, g_per_kwh: float | None = None) -> dict:
             # Over the time we could measure, so unreadable intervals do not
             # drag the average down.
             "avg_w": row["wh"] * 3600.0 / known if known > 0 else None,
-            "name": row["name"], "running": end is None}
+            "name": row["name"], "user": _col(row, "user"), "container": _col(row, "container"),
+            # With record_commands off a line stored earlier is not shown either.
+            "cmd": _col(row, "cmd") if cmds else None,
+            "label": _col(row, "label"), "tags": tags.split(",") if tags else [],
+            "running": end is None}
 
 
 def runs_list(store: Store, limit: int = 50, now: float | None = None,
-              g_per_kwh: float | None = None) -> list[dict]:
+              g_per_kwh: float | None = None, cmds: bool = True,
+              tag: str | None = None, q: str | None = None) -> list[dict]:
     now = time.time() if now is None else now
-    rows = store.query("SELECT * FROM runs ORDER BY start_ts DESC, id DESC LIMIT ?", (limit,))
-    return [shape_run(r, now, g_per_kwh) for r in rows]
+    filtered = bool(tag or q)
+    # A filter applies before the limit, or the newest N rows could hide a match.
+    rows = store.query("SELECT * FROM runs ORDER BY start_ts DESC, id DESC"
+                       + ("" if filtered else " LIMIT ?"), () if filtered else (limit,))
+    runs = [shape_run(r, now, g_per_kwh, cmds) for r in rows]
+    if tag:
+        runs = [r for r in runs if tag.lower() in r["tags"]]
+    if q:
+        needle = q.lower()
+        runs = [r for r in runs if needle in " ".join(
+            str(r[k]) for k in ("label", "name", "cmd", "user") if r[k]).lower()
+            + " " + ",".join(r["tags"])]
+    return runs[:limit]
 
 
 def runs_csv(runs: list[dict]) -> str:
@@ -3195,8 +3388,86 @@ def runs_csv(runs: list[dict]) -> str:
     w = csv.writer(out)
     w.writerow(RUN_FIELDS)
     for r in runs:
-        w.writerow(["" if r[k] is None else r[k] for k in RUN_FIELDS])
+        w.writerow(["" if r[k] is None else ",".join(r[k]) if k == "tags" else r[k]
+                    for k in RUN_FIELDS])
     return out.getvalue()
+
+
+SUMMARY_BY = ("user", "container", "name")
+
+
+def runs_summary(store: Store, days: int, by: str, now: float | None = None,
+                 cmds: bool = True) -> dict:
+    """Energy, cost, run count and hours per `by` over the last `days` days.
+    Runs with no value for it are their own row, key null: not attributed is
+    not the same as nobody."""
+    now = time.time() if now is None else now
+    rows = store.query("SELECT * FROM runs WHERE start_ts >= ?", (now - days * 86400.0,))
+    groups: dict = {}
+    for run in (shape_run(r, now, None, cmds) for r in rows):
+        g = groups.setdefault(run[by], {"key": run[by], "runs": 0, "kwh": 0.0, "cost": 0.0,
+                                        "hours": 0.0})
+        g["runs"] += 1
+        g["kwh"] += run["kwh"]
+        g["cost"] += run["cost"]
+        g["hours"] += run["seconds"] / 3600.0
+    ordered = sorted(groups.values(), key=lambda g: -g["cost"])
+    return {"by": by, "days": days, "rows": ordered,
+            "total": {k: sum(g[k] for g in ordered) for k in ("runs", "kwh", "cost", "hours")}}
+
+
+TAG_OK = re.compile(r"[A-Za-z0-9_.\-]{1,24}")
+
+
+def parse_run_edit(body: bytes) -> dict:
+    """{"label": str|None, "tags": str|None} for the keys given; ValueError with
+    a message fit for a 400. An empty string clears. Tags come back lower-case,
+    de-duplicated, comma-separated."""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("the body must be JSON") from None
+    if not isinstance(data, dict) or not data:
+        raise ValueError('expected {"label": "...", "tags": "a, b"}')
+    unknown = sorted(set(data) - {"label", "tags"})
+    if unknown:
+        raise ValueError(f"unknown key: {', '.join(map(str, unknown))}")
+    out: dict = {}
+    if "label" in data:
+        label = data["label"]
+        if not isinstance(label, str):
+            raise ValueError("label must be text")
+        label = label.strip()
+        if len(label) > 80:
+            raise ValueError("label must be at most 80 characters")
+        if not label.isprintable():
+            raise ValueError("label must be one line of printable characters")
+        out["label"] = label or None
+    if "tags" in data:
+        tags = data["tags"]
+        if not isinstance(tags, str):
+            raise ValueError("tags must be comma-separated text")
+        seen: list[str] = []
+        for tag in (t.strip() for t in tags.split(",")):
+            if not tag:
+                continue
+            if not TAG_OK.fullmatch(tag):
+                raise ValueError(f"tag {tag[:30]!r}: up to 24 letters, digits, - _ .")
+            if tag.lower() not in seen:
+                seen.append(tag.lower())
+        if len(seen) > 8:
+            raise ValueError("at most 8 tags")
+        out["tags"] = ",".join(seen) or None
+    return out
+
+
+def edit_run(store: Store, run_id: int, changes: dict) -> dict | None:
+    """Apply label/tags to a run and return it, or None for an unknown id."""
+    if not store.query("SELECT 1 FROM runs WHERE id=?", (run_id,)):
+        return None
+    sets = ", ".join(f"{k}=?" for k in changes)
+    store.execute(f"UPDATE runs SET {sets} WHERE id=?", (*changes.values(), run_id))
+    return store.query("SELECT * FROM runs WHERE id=?", (run_id,))[0]
 
 
 HISTORY_COLUMNS = ("total", "gpu", "cpu", "other", "kwh", "cost", "gpu_temp", "cpu_temp", "busy_frac")
@@ -4484,13 +4755,29 @@ class Handler(BaseHTTPRequestHandler):
                                        f'attachment; filename="powermon-history-{span}.csv"')])
                 else:
                     self._json({"range": span, "series": series})
+            elif path == "/api/runs/summary":
+                q = parse_qs(route.query)
+                by = (q.get("by") or ["user"])[0]
+                try:
+                    if by not in SUMMARY_BY:
+                        raise ValueError(f"by must be one of {', '.join(SUMMARY_BY)}")
+                    days = query_number(q, "days", 1, 365, 30)
+                    if days != int(days):
+                        raise ValueError("days must be a whole number")
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, 400)
+                else:
+                    self._json(runs_summary(self.store, int(days), by, cmds=self._cmds()))
             elif path == "/api/runs":
                 q = parse_qs(route.query)
                 try:
                     limit = max(1, min(1000, int((q.get("limit") or ["50"])[0])))
                 except ValueError:
                     limit = 50
-                runs = runs_list(self.store, limit, g_per_kwh=carbon_factor(self.cfg))
+                tag = (q.get("tag") or [""])[0].strip()
+                text = (q.get("q") or [""])[0].strip()
+                runs = runs_list(self.store, limit, g_per_kwh=carbon_factor(self.cfg),
+                                 cmds=self._cmds(), tag=tag, q=text)
                 if (q.get("format") or [""])[0] == "csv":
                     self._send(200, runs_csv(runs).encode(), "text/csv; charset=utf-8",
                                extra=[("Content-Disposition",
@@ -4531,6 +4818,9 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
+    def _cmds(self) -> bool:
+        return bool(self.cfg["activity"].get("record_commands", True))
+
     def _settings_admin(self) -> bool:
         """May this request see secrets and change settings? Call after _check_token."""
         if self.matched_key is not None:
@@ -4544,6 +4834,7 @@ class Handler(BaseHTTPRequestHandler):
     # at the operator's expense, so they pass every guard a settings write does.
     WRITE_ROUTES = {"/api/settings": ("application/json", SETTINGS_BODY_MAX),
                     "/api/calibration": ("application/json", SETTINGS_BODY_MAX),
+                    "/api/runs/<id>": ("application/json", 1024),
                     "/api/contract/text": ("application/pdf", CONTRACT_PDF_MAX),
                     "/api/contract/analyse": ("application/json", CONTRACT_BODY_MAX)}
 
@@ -4557,6 +4848,9 @@ class Handler(BaseHTTPRequestHandler):
             allowed, _ = self._check_token(route)
             if not allowed:
                 return self._json({"error": "unauthorised: token required"}, 401)
+            run_id = re.fullmatch(r"/api/runs/(\d{1,12})", path)
+            if run_id:
+                path = "/api/runs/<id>"
             if path not in self.WRITE_ROUTES:
                 return self._json({"error": "not found"}, 404)
             if path != "/api/settings" and self.command != "POST":
@@ -4574,6 +4868,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": refusal[1]}, refusal[0])
             if not self._settings_admin():
                 return self._json({"error": "changing settings needs an admin key"}, 403)
+            if path == "/api/runs/<id>":
+                changes = parse_run_edit(self.rfile.read(int(self.headers["Content-Length"])))
+                row = edit_run(self.store, int(run_id.group(1)), changes)
+                if row is None:
+                    return self._json({"error": "no such run"}, 404)
+                print(f"powermon: run {run_id.group(1)} edited by {client}: "
+                      + ", ".join(changes), file=sys.stderr, flush=True)
+                return self._json(shape_run(row, time.time(), carbon_factor(self.cfg),
+                                            self._cmds()))
             if path == "/api/calibration":   # computes only: nothing is saved
                 return self._json(calibration_proposal(
                     self.cfg, self.rfile.read(int(self.headers["Content-Length"]))))
@@ -4966,6 +5269,12 @@ run_gap_s = 60.0
 # on weekends too, so any outlook from any moment has a price that varies.
 DEMO_WATTS = {False: (32.5, 25.0), True: (75.0, 320.0)}   # (CPU, GPU) idle / training
 DEMO_NAMES = ("python train.py", "python finetune.py")
+# name -> (user, command line); every third run of the first also ran in a container.
+DEMO_JOBS = {"python train.py": ("ana", "python train.py --config resnet50.yaml"),
+             "python finetune.py": ("ben", "python finetune.py --lr 3e-5")}
+DEMO_CONTAINER = "trainer-7f3a"
+DEMO_LABELS = ((1, "resnet baseline", "vision,lr-sweep"), (3, "lr 3e-5 retry", "nlp,lr-sweep"),
+               (6, "final eval run", "vision"))
 
 
 def demo_training(ts: float) -> bool:
@@ -4999,8 +5308,8 @@ class DemoGpu:
     """Stands in for GpuReader: one "Demo GPU 24 GB", limit 350 W."""
     enabled, nvidia, source, name, power_limit, fail_count = True, True, "demo", "Demo GPU 24 GB", 350.0, 0
 
-    def __init__(self, seed: int = 2):
-        self.rng, self._temp = random.Random(seed), 38.0
+    def __init__(self, seed: int = 2, record_commands: bool = True):
+        self.rng, self._temp, self.record_commands = random.Random(seed), 38.0, record_commands
 
     def close(self) -> None:
         pass
@@ -5016,7 +5325,9 @@ class DemoGpu:
                "clock_mhz": 1900.0 if train else 210.0}
         out = aggregate_gpus([dev])
         out.update(present=True, devices=[dev], procs=[
-            {"pid": "4242", "name": DEMO_NAMES[0], "mem_mib": 21000.0}] if train else [])
+            {"pid": "4242", "name": DEMO_NAMES[0], "mem_mib": 21000.0, "user": "ana",
+             "container": DEMO_CONTAINER,
+             "cmd": DEMO_JOBS[DEMO_NAMES[0]][1] if self.record_commands else None}] if train else [])
         return out
 
 
@@ -5077,10 +5388,16 @@ def seed_demo(store: Store, cfg: dict, now: float, seed: int = 7) -> None:
         store.add_energy(hour, hour + secs, w, busy, tariff.rate_at(hour))
     for day in days:
         store.note_day(day, 0.0)
-    for start, stop, name, _, wh, peak, secs, cost in runs:
+    # Counted from the newest run, so the labelled ones have energy on record.
+    labels = {len(runs) - 1 - n: (label, tags) for n, label, tags in DEMO_LABELS}
+    for n, (start, stop, name, _, wh, peak, secs, cost) in enumerate(runs):
+        user, cmd = DEMO_JOBS[name]
+        container = DEMO_CONTAINER if name == DEMO_NAMES[0] and n % 3 == 0 else None
+        label, tags = labels.get(n, (None, None))
         store.execute("INSERT INTO runs (start_ts, end_ts, updated_ts, wh, cost, peak_w, secs_known,"
-                      " name) VALUES (?,?,?,?,?,?,?,?)",
-                      (start, stop, stop, wh, cost, peak, secs, name))
+                      " name, user, container, cmd, label, tags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (start, stop, stop, wh, cost, peak, secs, name, user, container, cmd,
+                       label, tags))
 
 
 def build_demo(tmp: Path) -> Monitor:
@@ -5093,7 +5410,8 @@ def build_demo(tmp: Path) -> Monitor:
     with store.lock:
         store.db.execute("PRAGMA synchronous=OFF")   # throwaway database
     seed_demo(store, cfg, time.time())
-    monitor = Monitor(cfg, store, DemoCpu(), DemoGpu(), demo_system())
+    monitor = Monitor(cfg, store, DemoCpu(),
+                      DemoGpu(record_commands=cfg["activity"]["record_commands"]), demo_system())
     monitor.sample_once()
     Handler.monitor, Handler.store, Handler.cfg, Handler.cfg_path = monitor, store, cfg, cfg_path
     Handler.keys, Handler.trusted_proxies, Handler.throttle = [], [], Throttle()

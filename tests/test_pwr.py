@@ -251,3 +251,65 @@ class SshHostTests(unittest.TestCase):
         self.assertIn("not answering", str(stopped.exception))
         with self.assertRaises(pwr.SshError):
             pwr.fetch_ssh("box", lambda cmd, **kw: self.Done(0, "motd banner, not json"))
+
+
+class RunLabelTests(unittest.TestCase):
+    """`pwr run --label`: find the daemon's run for the window, and the ssh POST."""
+
+    RUNS = [{"id": 3, "start": 5000.0, "end": None},
+            {"id": 2, "start": 1000.0, "end": 2000.0},
+            {"id": 1, "start": 100.0, "end": 400.0}]
+
+    def test_the_run_with_the_most_overlap_wins(self):
+        self.assertEqual(pwr.best_overlap(self.RUNS, 1500, 1900)["id"], 2)
+        self.assertEqual(pwr.best_overlap(self.RUNS, 300, 1100)["id"], 2)     # 100 s vs 100 s: first listed...
+        self.assertEqual(pwr.best_overlap(self.RUNS, 350, 1700)["id"], 2)     # 700 s vs 50 s
+        self.assertEqual(pwr.best_overlap(self.RUNS, 4000, 6000)["id"], 3)    # still open: counts to the end
+        self.assertEqual(pwr.best_overlap(self.RUNS, 1900, 5100)["id"], 3)    # 100 s vs 100 s, 3 listed first
+
+    def test_no_overlap_is_none(self):
+        self.assertIsNone(pwr.best_overlap(self.RUNS, 2500, 4000))
+        self.assertIsNone(pwr.best_overlap(self.RUNS, 400, 1000))             # touching is not overlapping
+        self.assertIsNone(pwr.best_overlap([], 0, 10))
+
+    def test_no_overlap_says_so_in_one_line_and_does_not_fail(self):
+        import contextlib
+        import io
+        args = type("A", (), {"host": None, "url": "http://x", "token": None, "label": "l", "tag": []})()
+        posted = []
+        orig = (pwr.read, pwr.write)
+        pwr.read = lambda a, path="/api/now": {"runs": self.RUNS}
+        pwr.write = lambda a, path, body: posted.append((path, body))
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                pwr.label_run(args, 2500, 4000)
+                self.assertEqual(posted, [])
+                self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
+                args.tag = ["a", "b"]
+                pwr.label_run(args, 1500, 1900)
+        finally:
+            pwr.read, pwr.write = orig
+        self.assertEqual(posted, [("/api/runs/2", {"label": "l", "tags": "a,b"})])
+
+    def test_the_body_goes_over_stdin_never_into_the_command(self):
+        seen = {}
+        def run(cmd, **kw):
+            seen["cmd"], seen["kw"] = cmd, kw
+            return SshHostTests.Done(0, '{"id": 2}')
+        body = {"label": "x'; rm -rf ~ #", "tags": "a"}
+        self.assertEqual(pwr.fetch_ssh("me@box:8799", run, "/api/runs/2", body), {"id": 2})
+        self.assertEqual(json.loads(seen["kw"]["input"]), body)
+        self.assertNotIn("rm -rf", " ".join(seen["cmd"]))
+        self.assertNotIn("label", " ".join(seen["cmd"]))
+        self.assertIn("sys.stdin", seen["cmd"][-1])
+        self.assertIn("X-Powermon-Write", seen["cmd"][-1])
+        self.assertIn("127.0.0.1:8799/api/runs/2", seen["cmd"][-1])
+        # and a plain read is unchanged: no stdin, the original script
+        pwr.fetch_ssh("box", run)
+        self.assertNotIn("input", seen["kw"])
+        self.assertEqual(seen["cmd"], pwr.ssh_command("box"))
+
+    def test_plain_run_options_are_unchanged(self):
+        opts = pwr.run_options(["--label", "a b", "--tag", "x", "--tag", "y"])
+        self.assertEqual((opts.label, opts.tag, opts.when_cheap), ("a b", ["x", "y"], False))

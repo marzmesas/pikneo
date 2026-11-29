@@ -126,7 +126,9 @@ class NvmlSamplingTests(unittest.TestCase):
         procs = [{"pid": "3478", "name": "VLLM::EngineCore", "mem_mib": 21830.0}]
         sample = GpuReader(CFG, nvml=FakeNvml(devices=[reading()], procs=procs)).sample()
 
-        self.assertEqual(sample["procs"], procs)
+        # Attribution adds user/container/cmd (None here: no such pid).
+        self.assertEqual([{k: p[k] for k in procs[0]} for p in sample["procs"]], procs)
+        self.assertEqual(set(sample["procs"][0]) - set(procs[0]), {"user", "container", "cmd"})
 
     def test_no_processes_is_an_empty_list_not_a_failure(self):
         sample = GpuReader(CFG, nvml=FakeNvml(devices=[reading()], procs=[])).sample()

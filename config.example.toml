@@ -155,6 +155,9 @@ busy_gpu_power_w = 80      # watts
 run_min_s = 60             # seconds
 # ...and ends once idle has held this long, so a pause between epochs does not split it.
 run_gap_s = 120            # seconds
+# Store and show each GPU process's command line (secrets are always masked).
+# false: none is stored or returned; the user and container are still recorded.
+record_commands = true
 
 [alerts]
 # Notifies when the box draws real power while the GPU is idle — a stuck

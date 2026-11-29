@@ -10,7 +10,7 @@ Paths are relative to the checkout (`~/powermon` after the default install).
 
 | What | Where | Notes |
 |---|---|---|
-| Power and cost history | `powermon.db` (SQLite) | `samples`: a reading every 2 s (watts, CPU and RAM use, GPU load, temperatures), kept for `sampling.raw_retention_days` (7). `hourly`: energy and cost per hour, kept indefinitely. `days`: standing charge per day. `runs`: start and end, energy, cost, peak watts, and the name of the GPU process seen most often in the run. |
+| Power and cost history | `powermon.db` (SQLite) | `samples`: a reading every 2 s (watts, CPU and RAM use, GPU load, temperatures), kept for `sampling.raw_retention_days` (7). `hourly`: energy and cost per hour, kept indefinitely. `days`: standing charge per day. `runs`: start and end, energy, cost, peak watts, and the name of the GPU process seen most often in the run, with the user, container and command line (secrets masked; not stored when `activity.record_commands = false`) and any label or tags you add. |
 | Settings and access token | `config.toml` | Every setting and the access token, plus any secret you type: `llm.api_key`, `mqtt.password`, peer tokens, `meter.http_headers`, `tariff.dynamic_headers`. Plain text. |
 | Dashboard changes | `settings.json` | Written with mode 0600. |
 | Named access keys | `server.keys_file` (default `powermon-keys.json`) | SHA-256 hashes only. The tokens themselves are never stored. |

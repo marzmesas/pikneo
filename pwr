@@ -124,6 +124,17 @@ def fetch(url: str, token: str | None = None, path: str = "/api/now") -> dict:
         return json.load(resp)
 
 
+def post(url: str, token: str | None, path: str, body: dict) -> dict:
+    """POST a JSON body: the two headers are what the server's write guard asks for."""
+    request = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "X-Powermon-Write": "1"})
+    if token:
+        request.add_header("X-Powermon-Token", token)
+    with urllib.request.urlopen(request, timeout=8) as resp:
+        return json.load(resp)
+
+
 class SshError(Exception):
     """--host failed; the text is ready to show."""
 
@@ -133,7 +144,14 @@ REMOTE = ("import sys,urllib.request;sys.stdout.write(urllib.request.urlopen("
           "'http://127.0.0.1:%d%s',timeout=8).read().decode())")
 
 
-def ssh_command(target: str, path: str = "/api/now") -> list:
+# The POST twin: the JSON body arrives on stdin, so it is never part of any command line.
+REMOTE_POST = ("import sys,urllib.request;sys.stdout.write(urllib.request.urlopen("
+               "urllib.request.Request('http://127.0.0.1:%d%s',data=sys.stdin.buffer.read(),"
+               "headers={'Content-Type':'application/json','X-Powermon-Write':'1'}),"
+               "timeout=8).read().decode())")
+
+
+def ssh_command(target: str, path: str = "/api/now", write: bool = False) -> list:
     """The ssh invocation for `--host target` or `--host target:port`."""
     host, _, port = target.rpartition(":")
     if not (host and port.isdigit()):
@@ -142,12 +160,15 @@ def ssh_command(target: str, path: str = "/api/now") -> list:
             # One connection reused across refreshes, so -w is not a login every 2 s.
             "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
             "-o", "ControlPath=" + os.path.expanduser("~/.ssh/pwr-%C"),
-            "--", host, "python3 -c " + shlex.quote(REMOTE % (int(port), path))]
+            "--", host, "python3 -c " + shlex.quote((REMOTE_POST if write else REMOTE) % (int(port), path))]
 
 
-def fetch_ssh(target: str, run=subprocess.run, path: str = "/api/now") -> dict:
+def fetch_ssh(target: str, run=subprocess.run, path: str = "/api/now",
+              body: dict | None = None) -> dict:
+    extra = {} if body is None else {"input": json.dumps(body)}
     try:
-        done = run(ssh_command(target, path), capture_output=True, text=True, timeout=25)
+        done = run(ssh_command(target, path, body is not None), capture_output=True,
+                   text=True, timeout=25, **extra)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SshError(f"pwr: could not run ssh to {target} ({exc})") from None
     if done.returncode == 255:      # ssh's own failures: unknown host, refused, no key
@@ -164,6 +185,11 @@ def fetch_ssh(target: str, run=subprocess.run, path: str = "/api/now") -> dict:
 
 def read(args, path: str = "/api/now") -> dict:
     return fetch_ssh(args.host, path=path) if args.host else fetch(args.url, args.token, path)
+
+
+def write(args, path: str, body: dict) -> dict:
+    return (fetch_ssh(args.host, path=path, body=body) if args.host
+            else post(args.url, args.token, path, body))
 
 
 MASCOT = (("money", " ϟ "), ("mint", "(◉)"), ("mint", " ‿ "))  # the Watcher: bolt, one eye, smile
@@ -585,12 +611,47 @@ def run_options(argv: list) -> argparse.Namespace:
             return value
         return parse
     ap = argparse.ArgumentParser(prog="pwr run", description="wait for the cheapest time, then run")
-    ap.add_argument("--when-cheap", action="store_true", required=True)
+    ap.add_argument("--when-cheap", action="store_true")
+    ap.add_argument("--label", help="name the run this command produced")
+    ap.add_argument("--tag", action="append", default=[], help="tag it (repeatable)")
     ap.add_argument("--hours", type=bounded(0.25, 72), help="how long the job runs (default: typical)")
     ap.add_argument("--watts", type=bounded(10, 20000), help="its draw at the wall (default: typical)")
     ap.add_argument("--within", type=bounded(0.25, 72), help="finish within N hours")
     ap.add_argument("--max-wait", type=bounded(0, 72), default=24.0, help="never wait longer (h)")
     return ap.parse_args(argv)
+
+
+def best_overlap(runs: list, t0: float, t1: float) -> dict | None:
+    """The recorded run sharing the most time with [t0, t1], or None. A run
+    still open counts up to t1."""
+    best, best_s = None, 0.0
+    for r in runs:
+        s = min(t1 if r.get("end") is None else r["end"], t1) - max(r["start"], t0)
+        if s > best_s:
+            best, best_s = r, s
+    return best
+
+
+def label_run(args, t0: float, t1: float) -> None:
+    """Name the daemon's run that overlaps the command's window; one line either way."""
+    try:
+        run = best_overlap(read(args, "/api/runs?limit=20").get("runs") or [], t0, t1)
+        if run is None:
+            print("pwr: no recorded run overlaps this command (too short, or the GPU was "
+                  "not used); nothing labelled", file=sys.stderr)
+            return
+        body = {}
+        if args.label:
+            body["label"] = args.label
+        if args.tag:
+            body["tags"] = ",".join(args.tag)
+        write(args, f"/api/runs/{int(run['id'])}", body)
+        print(f"pwr: labelled run #{run['id']}", file=sys.stderr)
+    except urllib.error.HTTPError as exc:
+        why = "needs an admin token (--token)" if exc.code in (401, 403) else f"HTTP {exc.code}"
+        print(f"pwr: could not label the run: {why}", file=sys.stderr)
+    except (OSError, ValueError, AttributeError, KeyError, SshError) as exc:
+        print(f"pwr: could not label the run ({exc})", file=sys.stderr)
 
 
 def run_command(args) -> int:
@@ -610,7 +671,8 @@ def run_command(args) -> int:
         return 127
     except KeyboardInterrupt:
         code = 130
-    secs = time.time() - t0
+    t1 = time.time()
+    secs = t1 - t0
     after = snapshot() if before else None
     h, m, s = int(secs // 3600), int(secs % 3600 // 60), secs % 60
     took = f"{h}h {m}m {s:.0f}s" if h else (f"{m}m {s:.0f}s" if m else f"{s:.1f}s")
@@ -621,6 +683,8 @@ def run_command(args) -> int:
     else:
         print(f"pwr: {took}; cost could not be measured (powermon unreachable)",
               file=sys.stderr)
+    if getattr(args, "label", None) or getattr(args, "tag", None):
+        label_run(args, t0, t1)
     return code
 
 
@@ -641,16 +705,19 @@ def main() -> int:
                          "'prices': the price outlook")
     args = ap.parse_args()
     rest = args.command[1:]
-    if args.command[:1] == ["run"] and "--" in rest and "--when-cheap" in rest[:rest.index("--")]:
+    flags = ("--when-cheap", "--label", "--tag")
+    if args.command[:1] == ["run"] and "--" in rest and any(
+            a.split("=")[0] in flags for a in rest[:rest.index("--")]):
         vars(args).update(vars(run_options(rest[:rest.index("--")])))
         args.command = rest[rest.index("--") + 1:]
         if not args.command:
             ap.error("run needs a command, e.g.  pwr run --when-cheap -- python train.py")
-        try:
-            wait_until_cheap(args)
-        except KeyboardInterrupt:
-            print("\npwr: interrupted while waiting; the command was not run.", file=sys.stderr)
-            return 130
+        if args.when_cheap:
+            try:
+                wait_until_cheap(args)
+            except KeyboardInterrupt:
+                print("\npwr: interrupted while waiting; the command was not run.", file=sys.stderr)
+                return 130
         return run_command(args)
     if args.command[:1] == ["prices"]:
         args = ap.parse_args(rest, namespace=args)   # options may follow the word, too

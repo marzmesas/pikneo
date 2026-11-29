@@ -325,10 +325,37 @@ A run is a continuous busy stretch (see `[activity]`): it starts once the GPU
 has been busy for `run_min_s`, so a blip is not a run, and ends once it has been
 idle for `run_gap_s`, so a pause between epochs does not split it. Each run
 records its start, end, energy, cost at the price in force at the time, peak
-and average draw, and the GPU process seen most often. Intervals where the GPU
+and average draw, and the GPU process, user, container and command line seen
+most often. Intervals where the GPU
 could not be read add no energy. The dashboard lists the latest runs, and
 `/api/runs?format=csv` exports them. A run still open when the daemon stops is
 closed at its last recorded update.
+
+**Who and what.** For each GPU compute process the daemon reads `/proc` (never a
+daemon socket, never `docker`): the owning user, the container (a Docker,
+containerd, podman or Kubernetes id from the cgroup), and the command line, with
+values after `--token`, `--password`, `--api-key`, `--key` and `KEY=value`
+arguments whose key contains TOKEN, SECRET, PASSWORD or KEY masked, cut to 120
+characters. Each field is blank when it cannot be read: the process may have
+exited, or `/proc` may hide other users' processes (`hidepid`). A container is
+shown by its short id (12 characters); its name appears only when the daemon can
+read Docker's `/var/lib/docker/containers/<id>/config.v2.json`, which usually
+needs privileges. Command lines are stored in the database unless
+`activity.record_commands = false`, which stores and returns none; the masking is
+always on. `/api/runs/summary` groups the last N days by user, container or
+process, and the dashboard shows it for 30 days.
+
+**Names and tags.** A run can be labelled and tagged while it runs or afterwards,
+from the dashboard ("label…" on a row, admin only) or
+`POST /api/runs/<id>` with `{"label": "resnet baseline", "tags": "vision, lr-sweep"}`
+(label up to 80 characters; up to 8 tags of letters, digits, `-_.`, each up to
+24; an empty string clears). History is never deleted from here. Filter with the
+box or tag chips above the table (`/api/runs?tag=` and `?q=`), and tick two or
+three runs to compare duration, energy, cost, draw and cost per hour against the
+first. `pwr run --label "baseline" --tag vision -- python train.py` labels the
+daemon's run that overlaps the command's time the most, or says that none does.
+It needs an admin token when the server is remote; over `--host` the request goes
+to the server's loopback.
 
 To price a single command, whether or not the GPU is involved:
 
@@ -732,7 +759,9 @@ prefers. On a host with no GPU and no readable RAPL, every term is modelled.
 | Endpoint | Returns |
 |---|---|
 | `GET /api/now` | current sample, period totals, 3-minute sparklines, metadata. `gpu.*` is the host aggregate across every card; `gpu.devices[]` carries each one separately |
-| `GET /api/runs?limit=50` (`&format=csv` for CSV) | training runs, newest first: `id`, `start`, `end` (null while running), `seconds`, `kwh`, `cost`, `peak_w`, `avg_w`, `name`, `running`. `/api/now` also carries the open one as `run` |
+| `GET /api/runs?limit=50` (`&format=csv` for CSV; `&tag=x`, `&q=text` filter) | training runs, newest first: `id`, `start`, `end` (null while running), `seconds`, `kwh`, `cost`, `peak_w`, `avg_w`, `name`, `user`, `container`, `cmd`, `label`, `tags` (list), `running`. `/api/now` also carries the open one as `run`, and `gpu.procs[]` gains `user`, `container`, `cmd` |
+| `GET /api/runs/summary?days=30&by=user` | energy, cost, run count and hours per `user`, `container` or `name` over `days` (1 to 365), by cost, with a `total`; runs without a value form a row with `key: null` |
+| `POST /api/runs/<id>` | `{"label": "...", "tags": "a, b"}` (either key): admin scope and the settings write guards; returns the run; 404 for an unknown id |
 | `GET /api/prices?hours=36` (1-72) | the price per kWh over the coming hours, as far as it is known: `mode`, `varies`, `currency`, `symbol`, `now`, `known_until` (where a day-ahead series ends; null for a schedule), `current_rate`, `fallback` (true while a dynamic source is unreachable: then no segments), `segments[]` of `{start, end, rate}` (contiguous, merged, rates exactly as billed), `min`, `max`, `source`, and `typical` (`{hours, watts, runs}` from the median of the last 20 closed runs of at least 10 minutes, or null with fewer than 3) |
 | `GET /api/prices/plan?hours=H&watts=W[&within=N][&deadline=TS]` | the cheapest start for a continuous job of H hours (0.25-72) at W watts (10-20000) inside the known outlook: `start_now`, `best` and `worst` as `{start, end, cost}`, `saving`, `saving_pct`, `kwh`, `until`, `energy_only: true`. When no plan makes sense, `reason` says why: `flat`, `outlook_too_short`, `window_too_short` (the `within`/`deadline` limit) or `no_tariff`. A bad parameter is a 400 with an `error` message |
 | `GET /api/peers` | this machine first, then each configured peer: `name`, `self`, `ok`, `error`, `age_s`, `url`, `total_w`, `cost_per_h`, `busy`, `today_cost`, `month_cost`, `month_kwh`, `symbol` (null while a peer has never answered); `total` sums the reachable ones, with `mixed_currency` and null cost sums when currencies differ |

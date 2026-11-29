@@ -320,7 +320,42 @@
   tr.total td { font-weight: 700; border-bottom: 0; border-top: 1px solid var(--rule-strong); }
   td.wrap { white-space: normal; }
   .empty { font-size: var(--fs-sm); color: var(--ink-3); margin-top: 6px; }
-  .two { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; }
+  /* training runs card: labels, tags, compare */
+  .runs-by { display: flex; gap: 4px; flex-wrap: wrap; }
+  .runs-tools { display: flex; gap: 6px 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  .runs-tools input[type=search], .rt-edit input {
+    font: 12.5px/1.3 var(--mono); color: var(--ink); background: var(--panel-2);
+    border: 1px solid var(--rule-strong); border-radius: var(--r-sm); padding: 6px 8px;
+    min-width: 0; -webkit-appearance: none; appearance: none;
+  }
+  .runs-tools input[type=search] { flex: 1 1 160px; max-width: 260px; }
+  .runs-tools input:focus-visible, .rt-edit input:focus-visible { outline: 2px solid var(--power); outline-offset: 0; border-color: var(--power); }
+  .tagrow { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+  .tag { font: 600 10.5px/1 var(--mono); letter-spacing: .04em; text-transform: none; padding: 3px 6px;
+         border-radius: var(--r-sm); background: var(--panel-2); color: var(--ink-2);
+         box-shadow: inset 0 0 0 1px var(--rule-strong); border: 0; }
+  button.tag[aria-pressed="true"] { background: var(--ink-2); color: var(--on-chip); }
+  td.rt { white-space: normal; min-width: 150px; max-width: 320px; text-align: left; }
+  .rt-title { font-weight: 700; overflow-wrap: anywhere; }
+  .rt-sub { font: 11px/1.5 var(--mono); color: var(--ink-3); overflow-wrap: anywhere; }
+  .rt-sub .tag { margin-right: 3px; }
+  .rt-act { margin-top: 3px; display: flex; gap: 8px; }
+  button.link { border: 0; background: none; padding: 2px 0; font-size: 10.5px; text-decoration: underline;
+                text-underline-offset: 3px; color: var(--ink-3); letter-spacing: .06em; }
+  button.link:hover { color: var(--ink); }
+  .rt-edit { display: grid; gap: 4px; }
+  .rt-err { color: var(--crit); font: 11px/1.4 var(--mono); }
+  tr.rt-more td { white-space: normal; background: var(--panel-2); text-align: left; padding: 8px 10px; }
+  tr.rt-more dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; }
+  tr.rt-more dt { color: var(--ink-3); } tr.rt-more dd { margin: 0; overflow-wrap: anywhere; }
+  td.pick, th.pick { width: 1%; padding-right: 6px; }
+  td.pick input { accent-color: var(--power); margin: 0; }
+  #run-compare { max-height: none; border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 4px 10px; }
+  .cmp-diff { font-size: 11px; color: var(--ink-3); }
+  td.money .cmp-diff { color: var(--money); }
+  .faint { color: var(--ink-3); }
+  .ptext { display: inline-block; max-width: 30ch; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+  .two { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; }
 
   footer { margin-top: 10px; font: var(--fs-xs)/1.7 var(--mono); color: var(--ink-3); max-width: 110ch; }
 
@@ -421,7 +456,7 @@
   @media (max-width: 860px) {
     .hero-grid { grid-template-columns: 1fr; }
     .dial-col { max-width: 420px; width: 100%; margin: 0 auto; }
-    .two { grid-template-columns: 1fr; }
+    .two { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 560px) {
     body { padding: 12px 12px 40px; }
@@ -829,10 +864,22 @@ model = "model-id"</pre>
     <div class="chart-head">
       <h2 class="title" id="t5">Training runs</h2>
       <span class="spacer"></span>
+      <div class="runs-by" role="group" aria-label="Show runs, or group the last 30 days">
+        <button data-by="runs" aria-pressed="true">Runs</button>
+        <button data-by="user" aria-pressed="false">By user</button>
+        <button data-by="container" aria-pressed="false">By container</button>
+        <button data-by="name" aria-pressed="false">By process</button>
+      </div>
       <a class="lbl" href="api/runs?format=csv">CSV</a>
     </div>
+    <div class="runs-tools" id="runs-tools">
+      <input type="search" id="runs-q" placeholder="filter runs" maxlength="60" aria-label="Filter runs by text">
+      <span class="tagrow" id="runs-tags"></span>
+    </div>
+    <div class="table-scroll hidden" id="run-compare"></div>
     <div id="runs-empty" class="empty">No runs recorded yet.</div>
     <div class="table-scroll hidden" id="runs"></div>
+    <div class="table-scroll hidden" id="runs-sum"></div>
   </section>
 
   <section class="panel" aria-labelledby="t4">
@@ -1337,8 +1384,13 @@ function renderProcs(d) {
   if (!g.present) { p.textContent = "No NVIDIA GPU detected."; return; }
   if (!g.procs || !g.procs.length) { p.textContent = "No compute processes."; return; }
   p.className = "table-scroll";
-  tableInto(p, ["Process", "PID", "GPU memory"],
-    g.procs.map((pr) => [pr.name, pr.pid, fmt.n1((pr.mem_mib || 0) / 1024) + " GiB"]));
+  // cmd is untrusted text: textContent only, the full string in the tooltip.
+  tableInto(p, ["Process", "User", "Container", "PID", "GPU memory"],
+    g.procs.map((pr) => {
+      const t = hel("span", "ptext", null, pr.cmd || pr.name);
+      if (pr.cmd) t.title = pr.cmd;
+      return [t, pr.user, pr.container, pr.pid, fmt.n1((pr.mem_mib || 0) / 1024) + " GiB"];
+    }));
 }
 
 /* ---------------------------------------------------------------- charts */
@@ -1376,12 +1428,13 @@ function drawRunBands(svg, S, W, H, plotW, plotH) {
     el("line", { x1: x0.toFixed(1), x2: x1.toFixed(1), y1: PAD.t + 1, y2: PAD.t + 1, class: "runedge" }, g);
     const room = x1 - x0 - 10;
     if (room >= 36) {
-      let label = (r.running ? "RUN · RUNNING" : "RUN") + (r.name ? " · " + r.name : "");
+      const nm = r.label || r.name;
+      let label = (r.running ? "RUN · RUNNING" : "RUN") + (nm ? " · " + nm : "");
       const fit = Math.floor(room / 6.4);
       if (label.length > fit) label = label.slice(0, Math.max(3, fit - 1)) + "…";
       const t = text(g, (x0 + 5).toFixed(1), PAD.t + 14, label, "runlabel");
       const title = el("title", {}, t);
-      title.textContent = `Run ${r.name || ""}: ${fmt.dayTime(r.start)}, ${fmt.dur(r.seconds)}, ${fmt.kwh(r.kwh)} kWh`;
+      title.textContent = `Run ${nm || ""}: ${fmt.dayTime(r.start)}, ${fmt.dur(r.seconds)}, ${fmt.kwh(r.kwh)} kWh`;
     }
   });
 }
@@ -1970,31 +2023,246 @@ async function tickHistory() {
   document.querySelectorAll(".plot").forEach((c) => c.classList.remove("loading"));
 }
 
+const RF = { q: "", tag: "", by: "runs", sel: [], editing: null, open: new Set() };
+let CAN_EDIT = false;   // from api/settings.editable: unknown or read-only hides the rename control
+let RUN_VIEW = [];      // what the table shows: RUNS, or the server-filtered subset
+const runTitle = (r) => r.label || r.cmd || r.name || "run #" + r.id;
+const runById = (id) => RUN_VIEW.find((r) => r.id === id) || RUNS.find((r) => r.id === id);
+
 async function tickRuns() {
   try {
     const r = await fetch("api/runs?limit=50", { cache: "no-store" });
     if (!r.ok) throw new Error("http");
-    renderRuns((await r.json()).runs || []);
+    RUNS = (await r.json()).runs || [];
+    if (SERIES) renderHistory(SERIES);    // the bands on the power chart
+    await loadRunView();
   } catch (e) { /* hold previous render; tickNow owns the banner */ }
 }
 
-function renderRuns(runs) {
-  RUNS = runs;
-  if (SERIES) renderHistory(SERIES);    // the bands on the power chart
+async function loadRunView() {
+  RUN_VIEW = RUNS;
+  if (RF.q || RF.tag) {
+    const p = new URLSearchParams({ limit: "50" });
+    if (RF.q) p.set("q", RF.q);
+    if (RF.tag) p.set("tag", RF.tag);
+    const r = await fetch("api/runs?" + p, { cache: "no-store" });
+    if (r.ok) RUN_VIEW = (await r.json()).runs || [];
+  }
+  renderRuns();
+}
+
+function renderTagChips() {
+  const box = $("runs-tags");
+  box.textContent = "";
+  const tags = [...new Set(RUNS.flatMap((r) => r.tags || []))].sort();
+  tags.forEach((t) => {
+    const b = hel("button", "tag", box, t);
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(RF.tag === t));
+    b.addEventListener("click", () => { RF.tag = RF.tag === t ? "" : t; loadRunView().catch(() => {}); });
+  });
+}
+
+function editRun(r, cell) {
+  RF.editing = r.id;
+  cell.textContent = "";
+  const form = hel("form", "rt-edit", cell);
+  const lab = hel("input", null, form);
+  lab.type = "text"; lab.maxLength = 80; lab.value = r.label || "";
+  lab.placeholder = "label"; lab.setAttribute("aria-label", "Run label");
+  const tg = hel("input", null, form);
+  tg.type = "text"; tg.value = (r.tags || []).join(", ");
+  tg.placeholder = "tags, comma separated"; tg.setAttribute("aria-label", "Run tags");
+  hel("div", "rt-sub", form, "Enter saves, Esc cancels");
+  const err = hel("div", "rt-err", form);
+  err.setAttribute("role", "alert");
+  const stop = () => { RF.editing = null; renderRuns(); };
+  form.addEventListener("keydown", (e) => { if (e.key === "Escape") stop(); });
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    err.textContent = "";
+    try {
+      const resp = await fetch("api/runs/" + r.id, {
+        method: "POST", cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" },
+        body: JSON.stringify({ label: lab.value, tags: tg.value }),
+      });
+      const j = await resp.json().catch(() => ({}));
+      if (resp.status === 403) CAN_EDIT = false;
+      if (!resp.ok) { err.textContent = j.error || `The server returned HTTP ${resp.status}.`; return; }
+      [RUNS, RUN_VIEW].forEach((list) => { const i = list.findIndex((x) => x.id === r.id); if (i >= 0) list[i] = j; });
+      RF.editing = null;
+      if (SERIES) renderHistory(SERIES);
+      loadRunView().catch(renderRuns);
+    } catch (x) { err.textContent = "Cannot reach powermon."; }
+  });
+  lab.focus();
+}
+
+function runTitleCell(r, tr) {
+  const td = hel("td", "rt", tr);
+  const draw = () => {
+    td.textContent = "";
+    const t = hel("div", "rt-title", td, runTitle(r));
+    if (r.running) { t.append(" "); hel("span", "chip sm s-work", t, "running"); }
+    const who = [r.user, r.container].filter(Boolean).join(" · ");
+    const sub = hel("div", "rt-sub", td, who);
+    (r.tags || []).forEach((tag) => hel("span", "tag", sub, tag));
+    const act = hel("div", "rt-act", td);
+    if (CAN_EDIT) {
+      const b = hel("button", "link", act, "label…");
+      b.type = "button";
+      b.setAttribute("aria-label", "Rename run " + runTitle(r));
+      b.addEventListener("click", () => editRun(r, td));
+    }
+    const m = hel("button", "link", act, "details");
+    m.type = "button";
+    m.setAttribute("aria-expanded", String(RF.open.has(r.id)));
+    m.addEventListener("click", () => {
+      if (RF.open.has(r.id)) RF.open.delete(r.id); else RF.open.add(r.id);
+      renderRuns();
+    });
+  };
+  draw();
+}
+
+function runDetails(r, tr) {
+  const td = hel("td", null, tr);
+  td.colSpan = 6;
+  const dl = hel("dl", null, td);
+  const per = r.seconds > 0 && r.cost != null ? r.cost / (r.seconds / 3600) : null;
+  [["Process", r.name], ["Command", r.cmd], ["Average", r.avg_w == null ? null : fmt.w(r.avg_w) + " W"],
+   ["Peak", r.peak_w == null ? null : fmt.w(r.peak_w) + " W"],
+   ["Cost per hour", NO_TARIFF || per == null ? null : cash(per)],
+   ["CO2", r.co2_kg == null ? null : fmt.n1(r.co2_kg) + " kg"]].forEach(([k, v]) => {
+    hel("dt", null, dl, k);
+    hel("dd", null, dl, v == null || v === "" ? "-" : v);
+  });
+}
+
+function syncPicks() {
+  document.querySelectorAll("#runs input.pick").forEach((c) => {
+    c.disabled = !c.checked && RF.sel.length >= 3;
+  });
+  renderCompare();
+}
+
+const CMP = [
+  ["Duration", (r) => r.seconds, (v) => fmt.dur(v), false],
+  ["Energy", (r) => r.kwh, (v) => fmt.kwh(v) + " kWh", false],
+  ["Cost", (r) => r.cost, (v) => cash(v), true],
+  ["Average", (r) => r.avg_w, (v) => fmt.w(v) + " W", false],
+  ["Peak", (r) => r.peak_w, (v) => fmt.w(v) + " W", false],
+  ["Cost per hour", (r) => r.seconds > 0 && r.cost != null ? r.cost / (r.seconds / 3600) : null,
+    (v) => cash(v) + "/h", true],
+];
+
+function renderCompare() {
+  const box = $("run-compare");
+  const runs = RF.sel.map(runById).filter(Boolean);
+  box.classList.toggle("hidden", runs.length < 2);
+  box.textContent = "";
+  if (runs.length < 2) return;
+  const tbl = hel("table", null, box);
+  const htr = hel("tr", null, hel("thead", null, tbl));
+  hel("th", null, htr, "Compare");
+  runs.forEach((r, i) => hel("th", null, htr, (i ? "" : "baseline: ") + runTitle(r).slice(0, 40)));
+  const tb = hel("tbody", null, tbl);
+  CMP.forEach(([name, get, show, isMoney]) => {
+    if (isMoney && NO_TARIFF) return;
+    const tr = hel("tr", null, tb);
+    hel("td", null, tr, name);
+    const v0 = get(runs[0]);
+    runs.forEach((r, i) => {
+      const v = get(r);
+      const td = hel("td", isMoney ? "money" : null, tr, v == null ? "-" : show(v));
+      if (i && v != null && v0 != null) {
+        const d = v - v0;
+        const pct = v0 > 0 ? ` (${d >= 0 ? "+" : "-"}${Math.abs(d / v0 * 100).toFixed(0)} %)` : "";
+        hel("div", "cmp-diff", td, (d >= 0 ? "+" : "-") + show(Math.abs(d)) + pct);
+      }
+    });
+  });
+}
+
+function renderRuns() {
+  if (RF.editing != null) return;       // do not pull the input out from under a typist
+  const grouped = RF.by !== "runs";
+  $("runs-tools").classList.toggle("hidden", grouped);
+  document.querySelectorAll(".runs-by button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.by === RF.by)));
+  if (grouped) {
+    $("runs-empty").classList.add("hidden"); $("runs").classList.add("hidden");
+    $("run-compare").classList.add("hidden");
+    return renderRunSummary();
+  }
+  $("runs-sum").classList.add("hidden");
+  renderTagChips();
+  const runs = RUN_VIEW;
+  const filtered = !!(RF.q || RF.tag);
+  $("runs-empty").textContent = filtered ? "No run matches." : "No runs recorded yet.";
   $("runs-empty").classList.toggle("hidden", runs.length > 0);
   const box = $("runs");
   box.classList.toggle("hidden", runs.length === 0);
   box.textContent = "";
-  if (!runs.length) return;
-  tableInto(box, ["Started", "Duration", "Energy", "Cost", "Average", "Process"],
-    runs.map((r) => {
-      const start = document.createDocumentFragment();
-      start.append(fmt.dayTime(r.start));
-      if (r.running) { start.append(" "); hel("span", "chip sm s-work", start, "running"); }
-      return [start, fmt.dur(r.seconds), fmt.kwh(r.kwh) + " kWh",
-              NO_TARIFF ? "-" : cash(r.cost), fmt.w(r.avg_w) + " W", r.name || "-"];
-    }), { money: NO_TARIFF ? [] : [3] });
+  RF.sel = RF.sel.filter((id) => runById(id));
+  if (!runs.length) { renderCompare(); return; }
+  const tbl = hel("table", null, box);
+  const htr = hel("tr", null, hel("thead", null, tbl));
+  ["", "Run", "Started", "Duration", "Energy", "Cost"].forEach((h, i) => {
+    const th = hel("th", i ? null : "pick", htr, h);
+    if (!i) th.setAttribute("aria-label", "Pick up to three runs to compare");
+    if (i === 1) th.style.textAlign = "left";
+  });
+  const tb = hel("tbody", null, tbl);
+  runs.forEach((r) => {
+    const tr = hel("tr", null, tb);
+    const pick = hel("td", "pick", tr);
+    const c = hel("input", "pick", pick);
+    c.type = "checkbox"; c.checked = RF.sel.includes(r.id);
+    c.setAttribute("aria-label", "Compare " + runTitle(r));
+    c.addEventListener("change", () => {
+      RF.sel = RF.sel.filter((id) => id !== r.id);
+      if (c.checked) RF.sel.push(r.id);
+      syncPicks();
+    });
+    runTitleCell(r, tr);
+    hel("td", null, tr, fmt.dayTime(r.start));
+    hel("td", null, tr, fmt.dur(r.seconds));
+    hel("td", null, tr, fmt.kwh(r.kwh) + " kWh");
+    hel("td", "money", tr, NO_TARIFF ? "-" : cash(r.cost));
+    if (RF.open.has(r.id)) runDetails(r, hel("tr", "rt-more", tb));
+  });
+  syncPicks();
 }
+
+async function renderRunSummary() {
+  const box = $("runs-sum");
+  const by = RF.by;
+  box.classList.remove("hidden");
+  try {
+    const r = await fetch(`api/runs/summary?days=30&by=${by}`, { cache: "no-store" });
+    if (RF.by !== by) return;           // the switch moved on while this was in flight
+    box.textContent = "";
+    if (!r.ok) { hel("div", "empty", box, "This server cannot group runs yet."); return; }
+    const d = await r.json();
+    if (!d.rows.length) { hel("div", "empty", box, "No runs in the last 30 days."); return; }
+    const head = { user: "User", container: "Container", name: "Process" }[by];
+    const row = (g, label) => [label, g.runs, fmt.n1(g.hours) + " h", fmt.kwh(g.kwh) + " kWh", NO_TARIFF ? "-" : cash(g.cost)];
+    const rows = d.rows.map((g) => row(g, g.key == null ? { v: "not recorded", cls: "faint" } : g.key));
+    rows.push(row(d.total, "Total (30 days)"));
+    tableInto(box, [head, "Runs", "Hours", "Energy", "Cost"], rows,
+      { money: NO_TARIFF ? [] : [4], rowCls: (i) => i === rows.length - 1 ? "total" : null });
+  } catch (e) { /* hold previous render */ }
+}
+
+$("runs-q").addEventListener("input", (() => {
+  let t;
+  return (e) => { clearTimeout(t); t = setTimeout(() => { RF.q = e.target.value.trim(); loadRunView().catch(() => {}); }, 250); };
+})());
+document.querySelectorAll(".runs-by button").forEach((b) => b.addEventListener("click", () => {
+  RF.by = b.dataset.by;
+  renderRuns();
+}));
 
 async function tickPeers() {
   try {
@@ -2056,7 +2324,11 @@ function noteIdleThreshold(p) {
 async function peekSettings() {
   try {
     const r = await fetch("api/settings", { cache: "no-store" });
-    if (r.ok) noteIdleThreshold(await r.json());
+    if (r.ok) {
+      const p = await r.json();
+      noteIdleThreshold(p);
+      if (p.editable !== CAN_EDIT) { CAN_EDIT = !!p.editable; renderRuns(); }
+    }
   } catch (e) { /* the dial just goes without the marker */ }
 }
 

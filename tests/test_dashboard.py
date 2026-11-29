@@ -93,6 +93,14 @@ class DemoServer(unittest.TestCase):
         _, ctype, csv_body = get(self.base + "/api/runs?format=csv")
         self.assertIn("text/csv", ctype)
         self.assertGreater(len(csv_body.splitlines()), 10)
+        self.assertTrue({"user", "container", "cmd", "label", "tags"} <= set(runs[0]))
+        self.assertTrue(any(r["label"] for r in runs) and any(r["tags"] for r in runs))
+        self.assertTrue(any(r["user"] == "ana" and r["container"] for r in runs))
+        self.assertIn(b"container", csv_body.splitlines()[0])
+        summary = self.json("/api/runs/summary?days=30&by=user")
+        self.assertGreater(summary["total"]["runs"], 5)
+        self.monitor.sample_once()
+        self.assertTrue(all("cmd" in p for p in self.json("/api/now")["gpu"]["procs"]))
         self.assertIn("machines", self.json("/api/peers"))
         self.assertIn("values", self.json("/api/settings"))
         self.monitor.sample_once()      # the test runs no sampler thread; take a fresh reading
@@ -163,6 +171,9 @@ class DemoServer(unittest.TestCase):
             r'id="daystrip".*?</div>', out, re.S).group(0))), 10)
         self.assertGreaterEqual(len(re.findall(r"<tr", re.search(
             r'id="runs".*?id="t4"', out, re.S).group(0))), 5)
+        runs_html = re.search(r'id="runs".*?id="t4"', out, re.S).group(0)
+        self.assertIn("resnet baseline", runs_html)           # a label, as the row's title
+        self.assertIn('class="tag"', runs_html)               # and a tag chip
         self.assertRegex(out, r'id="demo-badge"(?![^>]*hidden)')
         # The demo's tariff varies by time of day, so "When to run" is shown and says something.
         self.assertRegex(out, r'<section class="panel" id="plan-card"')
