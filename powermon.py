@@ -98,6 +98,8 @@ DEFAULTS = {
     "suspend": {"after_idle_min": 0.0, "command": "systemctl suspend",
                 "max_cpu_pct": 20.0, "skip_if_logged_in": True},
     "peers": {"hosts": "", "poll_s": 15.0, "timeout": 4.0},
+    # setup_done: the first-run panel on the dashboard was finished or dismissed.
+    "ui": {"setup_done": False},
     # Empty host = off. Not editable from the dashboard: it holds a credential and
     # names a host to connect to.
     "mqtt": {"host": "", "port": 1883, "username": "", "password": "", "tls": False,
@@ -2463,6 +2465,7 @@ EDITABLE = {
                "digest": ("off", "weekly", "monthly"), "digest_weekday": IntRange(0, 6),
                "digest_hour": IntRange(0, 23)},
     "suspend": {"after_idle_min": float, "max_cpu_pct": float, "skip_if_logged_in": bool},
+    "ui": {"setup_done": bool},
 }
 # An ntfy topic URL is the whole credential for that topic; a webhook URL often is too.
 SECRET_SETTINGS = ("alerts.ntfy_url", "alerts.webhook_url")
@@ -2639,7 +2642,34 @@ def change_settings(cfg: dict, cfg_path: Path, store, changes: dict | None = Non
     return new, policies, touched
 
 
-def settings_payload(cfg: dict, cfg_path: Path, admin: bool) -> dict:
+def setup_status(cfg: dict, overrides: dict, cpu_source: str | None = None) -> dict:
+    """Has the operator evidently dealt with each first-run step?
+
+    A step counts as done when something differs from the untouched defaults,
+    whether it was set in config.toml or from the dashboard. `done` is the
+    explicit ui.setup_done flag (finished or dismissed, so it never nags twice)
+    or all three steps already being done (a file-configured install never sees
+    the panel). `cpu_source` is None when unknown, which is never "measured".
+    """
+    tariff = cfg["tariff"]
+    price = bool(overrides.get("tariff")) or any(
+        tariff.get(k) != DEFAULTS["tariff"][k] for k in EDITABLE["tariff"])
+    a = cfg["alerts"]
+    alerts = bool(str(a.get("ntfy_url") or "").strip() or str(a.get("webhook_url") or "").strip()
+                  or a.get("idle_auto")
+                  or any(float(a.get(k) or 0) > 0 for k in
+                         ("idle_w", "gpu_temp_c", "cpu_temp_c", "disk_pct", "month_budget")))
+    p = cfg["power"]
+    accuracy = bool(build_meter(cfg) is not None or p.get("calibrated")
+                    or (cpu_source == "rapl"
+                        and (p["baseline_w"] != DEFAULTS["power"]["baseline_w"]
+                             or p["psu_efficiency"] != DEFAULTS["power"]["psu_efficiency"])))
+    steps = {"price": price, "alerts": alerts, "accuracy": accuracy}
+    return {"done": bool(cfg.get("ui", {}).get("setup_done")) or all(steps.values()),
+            "steps": steps}
+
+
+def settings_payload(cfg: dict, cfg_path: Path, admin: bool, monitor=None) -> dict:
     values = {section: {key: cfg[section].get(key) for key in keys}
               for section, keys in EDITABLE.items()}
     redacted = []
@@ -2654,7 +2684,9 @@ def settings_payload(cfg: dict, cfg_path: Path, admin: bool) -> dict:
             "editable": admin and bool(cfg["server"].get("settings_writable", True)),
             "redacted": redacted,
             # Which model would see a contract: only the people who could send one ask.
-            "contract": contract_status(cfg) if admin else None}
+            "contract": contract_status(cfg) if admin else None,
+            "setup": setup_status(cfg, overrides, getattr(getattr(monitor, "cpu", None),
+                                                          "source", None)) if admin else None}
 
 
 def this_host_names() -> set[str]:
@@ -4332,6 +4364,30 @@ def digest_test(monitor: "Monitor", now: float, steady: float) -> tuple[int, dic
     return 200, {"sent": True, "title": content["title"]}
 
 
+ALERT_TEST = {"last": None}     # steady-clock time of the last test push
+ALERT_TEST_LOCK = threading.Lock()
+
+
+def alert_test(monitor: "Monitor", steady: float) -> tuple[int, dict]:
+    """POST /api/alerts/test: one plain notification down every configured
+    channel, so the first-run flow can prove the topic URL works. Once a minute.
+    Returns (status, body)."""
+    notifier = monitor.alert._notifier
+    if monitor.demo:
+        return 409, {"error": "demo mode never sends notifications"}
+    if not (notifier.ntfy or notifier.webhook):
+        return 409, {"error": "set an ntfy topic URL or a webhook URL first"}
+    with ALERT_TEST_LOCK:
+        last = ALERT_TEST["last"]
+        if last is not None and 0 <= steady - last < 60.0:
+            return 429, {"error": "a test notification was sent a moment ago; wait a minute"}
+        ALERT_TEST["last"] = steady
+    notifier.push("test", "test notification",
+                  "If you can read this, alerts from this machine will reach you.",
+                  "default", "white_check_mark")
+    return 200, {"sent": True}
+
+
 def history(store: Store, monitor: Monitor, span: str) -> dict:
     """Time series for the chart. 24h reads raw samples; longer spans read hourly."""
     now = time.time()
@@ -4897,6 +4953,8 @@ ROUTES = [
     _route("GET", "/api/calibration", "read", "30-second averages used to fit the baseline and PSU efficiency."),
     _route("GET", "/api/settings", "read",
            "The settings the dashboard can change. Secret URLs are blanked unless the key is admin."),
+    _route("GET", "/api/pairing", "admin",
+           "The credential this request presented, so the dashboard can show a pairing link for the Mac app. Never any other token."),
     _route("GET", "/api/digest", "read", "The digest for the last completed week or month, as it would be pushed.",
            [_p("period", "string", "week or month. Default: the configured digest period, else week.")]),
     _route("GET", "/healthz", "read", "Is the sampler running and every meter readable. The same verdict as /api/now health."),
@@ -4919,6 +4977,8 @@ ROUTES = [
            [_p("body", "application/pdf", "The PDF, up to 10 MB.", True)], write=True),
     _route("POST", "/api/contract/analyse", "admin", "Ask the configured language model to read prices out of contract text.",
            [_p("body", "json", '{"text": "..."}', True)], write=True),
+    _route("POST", "/api/alerts/test", "admin", "Push a plain test notification to every configured channel, at most once a minute. 409 when none is set.",
+           [_BODY], write=True),
     _route("POST", "/api/digest/test", "admin", "Push the current digest marked (test), at most once a minute. The schedule is untouched.",
            [_BODY], write=True),
 ]
@@ -5157,6 +5217,7 @@ class Handler(BaseHTTPRequestHandler):
     def _check_token(self, route) -> tuple[bool, bool]:
         """Returns (authorised, token_came_from_query)."""
         self.matched_key = None
+        self.presented = None
         from_query = False
         supplied = None
         values = parse_qs(route.query).get("token")
@@ -5178,6 +5239,7 @@ class Handler(BaseHTTPRequestHandler):
                   "X-Powermon-Token header, or open the page once to set the cookie.",
                   file=sys.stderr, flush=True)
 
+        self.presented = supplied
         client = self._client()
         allowed, key = authorize(
             client=client,
@@ -5319,7 +5381,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/calibration":
                 self._json(calibration_payload(self.monitor, self.cfg, time.time()))
             elif path == "/api/settings":
-                self._json(settings_payload(self.cfg, self.cfg_path, self._settings_admin()))
+                self._json(settings_payload(self.cfg, self.cfg_path, self._settings_admin(),
+                                            self.monitor))
+            elif path == "/api/pairing":
+                self._pairing()
             elif path == "/healthz":
                 # Same verdict as /api/now's health block, so a probe and the
                 # dashboard can never disagree about whether this host is well.
@@ -5335,6 +5400,29 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+
+    def _pairing(self) -> None:
+        """GET /api/pairing: hand the caller back the credential it already holds.
+
+        The dashboard's cookie is HttpOnly, so the page cannot read the token it
+        is authenticated with, yet a pairing link for the Mac app needs one. The
+        rule that cannot leak: return only the token this very request presented
+        (header or cookie), and only when it matches an admin key. The response
+        then tells the caller nothing it did not already send; there is no path
+        from "no credential" or "a read key" to somebody else's token, and a
+        second admin key can never see the first one's. A loopback request that
+        presented nothing (no key is needed there) gets {"token": null}: the
+        link then carries only the address. A read key, or a keyless request
+        whose Host does not name this machine (DNS rebinding), is refused.
+        """
+        key = match_key(self.presented, self.keys)
+        if key is not None:
+            if key["scope"] != "admin":
+                return self._json({"error": "pairing needs an admin key"}, 403)
+            return self._json({"url_hint": None, "token": self.presented, "scope": "admin"})
+        if not self._settings_admin():
+            return self._json({"error": "pairing needs an admin key"}, 403)
+        return self._json({"url_hint": None, "token": None, "scope": "admin"})
 
     def _cmds(self) -> bool:
         return bool(self.cfg["activity"].get("record_commands", True))
@@ -5355,7 +5443,8 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/runs/<id>": ("application/json", 1024),
                     "/api/contract/text": ("application/pdf", CONTRACT_PDF_MAX),
                     "/api/contract/analyse": ("application/json", CONTRACT_BODY_MAX),
-                    "/api/digest/test": ("application/json", 1024)}
+                    "/api/digest/test": ("application/json", 1024),
+                    "/api/alerts/test": ("application/json", 1024)}
 
     def do_POST(self) -> None:
         """POST /api/settings saves changes; DELETE /api/settings?key=s.k drops one.
@@ -5402,6 +5491,13 @@ class Handler(BaseHTTPRequestHandler):
                 if code == 200:
                     print(f"powermon: test digest sent, asked by {client}", file=sys.stderr, flush=True)
                 return self._json(body, code)
+            if path == "/api/alerts/test":
+                self.rfile.read(int(self.headers["Content-Length"]))
+                code, body = alert_test(self.monitor, steady_clock())
+                if code == 200:
+                    print(f"powermon: test notification sent, asked by {client}",
+                          file=sys.stderr, flush=True)
+                return self._json(body, code)
             if path == "/api/calibration":   # computes only: nothing is saved
                 return self._json(calibration_proposal(
                     self.cfg, self.rfile.read(int(self.headers["Content-Length"]))))
@@ -5420,7 +5516,7 @@ class Handler(BaseHTTPRequestHandler):
             # Key names only: a value may be a secret URL.
             print(f"powermon: settings {'reset' if reset else 'changed'} by {client}: "
                   + ", ".join(touched), file=sys.stderr, flush=True)
-            self._json(settings_payload(self.cfg, self.cfg_path, True))
+            self._json(settings_payload(self.cfg, self.cfg_path, True, self.monitor))
         except ValueError as exc:
             self._json({"error": str(exc)}, 400)
         except BrokenPipeError:

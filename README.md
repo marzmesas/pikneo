@@ -76,10 +76,16 @@ Then:
 
 1. **Open the dashboard** at <http://localhost:8787>, or at the URL the
    installer printed from another device.
-2. **Set your [electricity price](#electricity-price)** under **Settings** in
-   the dashboard header (or in `config.toml`).
-3. **Optionally** turn on [alerts](#alerts) and install the
-   [menu bar app](macos/README.md).
+2. **Follow "Finish setting up"**, the panel at the top of a new dashboard. Its
+   three steps each open Settings on the right tab: the
+   [electricity price](#electricity-price) (until then costs use a placeholder
+   of 0.15 per kWh), an [alert](#alerts) (the suggested one learns what idle
+   costs and pushes to an ntfy topic, with a test button), and
+   [accuracy](#how-accurate-is-it). **Dismiss** hides it for good; so does
+   finishing all three, or configuring everything in `config.toml`.
+3. **Connect your other devices** with **Connect** in the header: a pairing link
+   for the [menu bar app](macos/README.md), the address to open on a phone, and
+   the `pwr` commands.
 
 It works without a GPU (the GPU panels hide themselves) and without readable
 CPU energy counters (CPU power is then estimated).
@@ -138,6 +144,14 @@ GPU and RAPL passthrough are documented but untested on real hardware.
 | **`pwr`** | terminal readout in the dashboard's colours: `pwr` (snapshot), `pwr -w` (live), `pwr --json`, `pwr run -- <command>` ([prices one command](#training-runs)). `--no-color` (or `NO_COLOR`, or piping) gives plain text; `--color` forces colour for `less -R`. For a remote instance set `POWERMON_TOKEN` or pass `--token`. `pwr --host my-server` reads a server over ssh, as if `pwr` had been run on it: no token and no open port needed |
 | **On your phone** | the dashboard is a web app: open it in the phone's browser and choose *Add to Home Screen* (Safari: Share, then Add to Home Screen; Chrome: menu, Install app). It opens full screen with the powermon icon. The manifest and icons are served without a token, since a browser may fetch them without the cookie; everything else still needs one. There is no offline mode: it needs the daemon to be reachable, as the dashboard does |
 | **macOS menu bar app** | wall watts in the menu bar, and a panel with meters, totals, the run in progress, active alerts and GPU processes. See [`macos/`](macos/README.md) |
+
+**Connect a device.** The **Connect** button in the dashboard header (admin
+access only) gathers what each client needs: a `powermon://pair` link that the
+menu bar app asks you to confirm, the dashboard address to open on a phone
+(from another machine it is that machine's network address; `localhost` will
+not do), and the two `pwr` commands. The token shown there is the one the page
+itself is signed in with, read back from `GET /api/pairing`, which never returns
+any other credential; it is kept in that dialog only while it is open.
 
 Plain-text output of `pwr --no-color`:
 

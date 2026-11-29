@@ -33,6 +33,10 @@ The app starts with no configuration. Open **Settings** (⌘,) from the panel an
 **Test connection** reports which of the three outcomes you got: connected,
 token rejected, or unreachable.
 
+Instead of typing them, open the dashboard and press **Connect** in its header
+(admin access): **Open in the Powermon app** hands both values over as a
+pairing link, described below. The app asks you to confirm.
+
 ## Pairing by link
 
 The server's dashboard can offer a link of the form

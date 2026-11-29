@@ -238,3 +238,8 @@ month_budget = 0           # this month's cost so far, in the tariff currency; o
 # "think" at length before answering, which is slow and can use up the whole
 # reply; on NVIDIA's endpoint this turns that off:
 # extra_body = '{"chat_template_kwargs": {"enable_thinking": false}}'
+
+# The dashboard's first-run panel ("Finish setting up"). It sets this itself
+# when it is finished or dismissed; true here keeps it away from the start.
+# [ui]
+# setup_done = false

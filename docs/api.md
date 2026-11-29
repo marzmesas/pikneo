@@ -50,6 +50,7 @@ fields they do not know. A breaking change bumps the API number.
 | GET | [`/api/peers`](#get-apipeers) | read | This machine and the peers it polls, with a combined total. |
 | GET | [`/api/calibration`](#get-apicalibration) | read | 30-second averages used to fit the baseline and PSU efficiency. |
 | GET | [`/api/settings`](#get-apisettings) | read | The settings the dashboard can change. Secret URLs are blanked unless the key is admin. |
+| GET | [`/api/pairing`](#get-apipairing) | admin | The credential this request presented, so the dashboard can show a pairing link for the Mac app. Never any other token. |
 | GET | [`/api/digest`](#get-apidigest) | read | The digest for the last completed week or month, as it would be pushed. |
 | GET | [`/healthz`](#get-healthz) | read | Is the sampler running and every meter readable. The same verdict as /api/now health. |
 | GET | [`/metrics`](#get-metrics) | read | Current readings in the Prometheus text format. |
@@ -64,6 +65,7 @@ fields they do not know. A breaking change bumps the API number.
 | POST | [`/api/runs/<id>`](#post-apirunsid) | admin | Label or tag one run. |
 | POST | [`/api/contract/text`](#post-apicontracttext) | admin | Extract and redact the text of a contract PDF. Nothing is stored. |
 | POST | [`/api/contract/analyse`](#post-apicontractanalyse) | admin | Ask the configured language model to read prices out of contract text. |
+| POST | [`/api/alerts/test`](#post-apialertstest) | admin | Push a plain test notification to every configured channel, at most once a minute. 409 when none is set. |
 | POST | [`/api/digest/test`](#post-apidigesttest) | admin | Push the current digest marked (test), at most once a minute. The schedule is untouched. |
 
 ## `GET /`
@@ -457,6 +459,12 @@ The settings the dashboard can change. Secret URLs are blanked unless the key is
 
 Scope: **read**.
 
+## `GET /api/pairing`
+
+The credential this request presented, so the dashboard can show a pairing link for the Mac app. Never any other token.
+
+Scope: **admin**.
+
 ## `GET /api/digest`
 
 The digest for the last completed week or month, as it would be pushed.
@@ -630,6 +638,16 @@ Scope: **admin**. Write route: needs the write headers.
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `body` | json | yes | {"text": "..."} |
+
+## `POST /api/alerts/test`
+
+Push a plain test notification to every configured channel, at most once a minute. 409 when none is set.
+
+Scope: **admin**. Write route: needs the write headers.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `body` | json | yes | A JSON object. |
 
 ## `POST /api/digest/test`
 

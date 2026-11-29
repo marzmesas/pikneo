@@ -180,6 +180,13 @@ class DemoServer(unittest.TestCase):
         self.assertRegex(out, r'<section class="panel" id="plan-card"')
         self.assertRegex(inner("plan-say"), r"\w")
         self.assertIn("pwr run --when-cheap", inner("plan-cmd"))
+        # First run: the demo's constants are guesses, so the setup panel shows, and says
+        # that changes there are temporary. The Connect button shows for the admin.
+        self.assertRegex(out, r'id="setup"(?![^>]*hidden)[^>]*>')
+        self.assertIn("Finish setting up", out)
+        self.assertRegex(out, r'id="setup-demo"(?![^>]*hidden)')
+        self.assertRegex(out, r'id="connect-btn"(?![^>]*hidden)')
+        self.assertEqual(out.count('class="setup-state'), 3)
         self.assertNotIn("banner error", out)
 
 

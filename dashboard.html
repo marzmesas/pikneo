@@ -372,16 +372,16 @@
   footer { margin-top: 10px; font: var(--fs-xs)/1.7 var(--mono); color: var(--ink-3); max-width: 110ch; }
 
   /* ================================================================ settings dialog */
-  dialog#settings {
+  dialog#settings, dialog#connect {
     width: min(640px, calc(100vw - 24px)); max-height: calc(100vh - 32px); padding: 0;
     color: var(--ink); background: var(--panel);
     border: 1px solid var(--rule-strong); border-radius: var(--r); box-shadow: 0 16px 48px rgba(0,0,0,.35);
   }
-  dialog#settings::backdrop { background: rgba(4, 10, 8, .55); }
+  dialog#settings::backdrop, dialog#connect::backdrop { background: rgba(4, 10, 8, .55); }
   #set-form { padding: 18px 20px 16px; }
   .dlg-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
   .dlg-head svg { width: 26px; height: 26px; }
-  #set-form h2 { font: 700 15px/1 var(--mono); letter-spacing: .02em; margin: 0; }
+  #set-form h2, .con h2 { font: 700 15px/1 var(--mono); letter-spacing: .02em; margin: 0; }
   .tabs { display: flex; gap: 0; border-bottom: 1px solid var(--rule-strong); margin-bottom: 16px; }
   .tabs [role="tab"] {
     border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none;
@@ -464,6 +464,41 @@
   .plan-cmd code { flex: 1 1 260px; font: var(--fs-sm)/1.45 var(--mono); color: var(--ink); overflow-wrap: anywhere;
                    background: var(--panel-2); border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 6px 9px; }
 
+  /* ================================================================ first-run setup */
+  .btn { text-decoration: none; display: inline-block; }
+  .btn.primary { background: var(--power); border-color: var(--power); color: var(--on-chip); }
+  .linkish { border: 0; background: none; padding: 0; font: inherit; letter-spacing: 0; text-transform: none;
+             color: var(--ink-2); text-decoration: underline; text-underline-offset: 3px; }
+  .linkish:hover { color: var(--ink); }
+  .setup[hidden] { display: none; }
+  .setup { border-left: 3px solid var(--power); }
+  .setup .panel-head { margin-bottom: 10px; }
+  .setup-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  .setup-list li { display: grid; grid-template-columns: 4.5em minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; }
+  .setup-state { font: 700 var(--fs-xs)/1.3 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--warn); }
+  .setup-state.done { color: var(--power); }
+  .setup-why { font-size: var(--fs-sm); color: var(--ink-2); min-width: 0; }
+  .setup-why b { color: var(--ink); margin-right: 6px; }
+  #setup-err { margin: 8px 0 0; color: var(--crit); }
+  #setup-err:empty { display: none; }
+  .lead { border: 1px solid var(--rule); border-left: 3px solid var(--power); background: var(--panel-2);
+          border-radius: var(--r-sm); padding: 10px 12px; margin: 0 0 14px; }
+  .lead[hidden] { display: none; }
+  .lead p { margin: 0 0 8px; }
+  .lead-title { font: 600 var(--fs-sm)/1.3 var(--sans); color: var(--ink); }
+  .lead-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; }
+  .lead .hint:last-child { margin-bottom: 0; }
+  .con { padding: 18px 20px 16px; }
+  .con h3 { font: 600 var(--fs-xs)/1.3 var(--mono); letter-spacing: .12em; text-transform: uppercase;
+            color: var(--ink-3); margin: 18px 0 8px; }
+  .con p { margin: 0 0 8px; }
+  .cv { margin: 0 0 10px; }
+  .cv > label { display: block; font-size: var(--fs-sm); color: var(--ink-2); font-weight: 500; margin-bottom: 4px; }
+  .cv-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .cv-row input { flex: 1 1 220px; min-width: 0; font: 13px/1.3 var(--mono); color: var(--ink); background: var(--panel-2);
+                  border: 1px solid var(--rule-strong); border-radius: var(--r-sm); padding: 8px 10px; }
+  @media (max-width: 560px) { .setup-list li { grid-template-columns: minmax(0, 1fr); } }
+
   /* ================================================================ widths */
   @media (max-width: 860px) {
     .hero-grid { grid-template-columns: 1fr; }
@@ -505,6 +540,7 @@
   <span class="spacer"></span>
   <span class="pill" id="cpu-src" title="How CPU power is obtained"></span>
   <span class="pill" id="tariff-pill"></span>
+  <button id="connect-btn" aria-haspopup="dialog" hidden>Connect</button>
   <button id="settings-btn" aria-haspopup="dialog">Settings</button>
   <button id="theme-btn" title="Switch light / dark">Theme</button>
 </header>
@@ -526,6 +562,15 @@
   <fieldset id="set-fields">
     <fieldset class="pane" id="pane-price" role="tabpanel" aria-labelledby="tab-price">
       <legend class="sr-only">Electricity price</legend>
+      <div class="lead" id="price-lead" hidden>
+        <p class="lead-title">How is your electricity priced?</p>
+        <div class="lead-row">
+          <button type="button" data-mode-pick="flat">One price all day</button>
+          <button type="button" data-mode-pick="tou">Different prices by time of day</button>
+          <button type="button" data-mode-pick="dynamic">The price follows the market</button>
+        </div>
+        <p class="hint">Not sure? <button type="button" class="linkish" id="lead-bill">Work it out from a bill</button><span id="lead-contract-wrap" hidden>, or <button type="button" class="linkish" id="lead-contract">read it from a contract PDF</button></span>.</p>
+      </div>
       <div class="fields">
         <div class="field"><span class="lrow"><label for="f-mode">Pricing</label></span>
           <select id="f-mode" data-key="tariff.mode">
@@ -563,7 +608,7 @@ model = "model-id"</pre>
           <ul id="ct-warn"></ul>
           <ul id="ct-evidence" aria-label="Where each figure came from"></ul>
         </details>
-        <details class="bill" data-modes="flat tou dynamic">
+        <details class="bill" id="bill" data-modes="flat tou dynamic">
           <summary>Work it out from a bill</summary>
           <div class="fields">
             <div class="field"><span class="lrow"><label for="bill-kwh">kWh used in the period</label></span>
@@ -613,6 +658,15 @@ model = "model-id"</pre>
     <fieldset class="pane" id="pane-alerts" role="tabpanel" aria-labelledby="tab-alerts" hidden>
       <legend class="sr-only">Alerts</legend>
       <p class="hint pane-intro">Empty or 0 turns each one off.</p>
+      <div class="lead" id="alerts-lead" hidden>
+        <p class="lead-title">Recommended first alert</p>
+        <p class="hint">Let powermon learn what the machine draws when it does nothing, and tell you when it draws more. It needs somewhere to send the message: an ntfy topic URL (the ntfy app on a phone subscribes to a topic).</p>
+        <div class="lead-row">
+          <button type="button" class="primary" id="lead-idle">Learn the idle level, then paste a topic URL</button>
+          <button type="button" id="lead-test">Send a test notification</button>
+        </div>
+        <p class="hint" id="lead-test-out" aria-live="polite">Paste the URL below and press Save first: the test goes to the saved address.</p>
+      </div>
       <div class="fields">
         <div class="field check"><input id="f-idleauto" type="checkbox" data-key="alerts.idle_auto">
           <span class="lrow"><label for="f-idleauto">Learn the idle level automatically</label></span></div>
@@ -724,8 +778,31 @@ model = "model-id"</pre>
 </form>
 </dialog>
 
+<!-- Connect a device. The token, when there is one, lives only in this block
+     while it is open: it is built on open and emptied on close. -->
+<dialog id="connect" aria-labelledby="con-title">
+  <div class="con">
+    <div class="dlg-head"><h2 id="con-title">Connect a device</h2><span class="spacer"></span>
+      <button type="button" id="con-close">Close</button></div>
+    <div id="con-body"></div>
+  </div>
+</dialog>
+
 <!-- anything that makes the numbers below less than the whole truth -->
 <div id="banners" role="status" aria-live="polite"></div>
+
+<!-- First run: admins only, until finished or dismissed (ui.setup_done). -->
+<section class="panel setup" id="setup" aria-labelledby="setup-title" hidden>
+  <div class="panel-head">
+    <h2 class="title" id="setup-title">Finish setting up</h2>
+    <span class="chip sm s-alert" id="setup-demo" hidden>Demo: changes here are temporary</span>
+    <span class="spacer"></span>
+    <button type="button" id="setup-connect" aria-haspopup="dialog">Connect a device</button>
+    <button type="button" class="linkish" id="setup-dismiss">Dismiss</button>
+  </div>
+  <ul class="setup-list" id="setup-list"></ul>
+  <p class="note" id="setup-err" role="alert"></p>
+</section>
 
 <!-- the hero: one meter, where the watts go, and one sentence -->
 <section class="panel hero" aria-labelledby="hero-label">
@@ -1382,6 +1459,7 @@ function renderLive(d) {
   SYM = meta.symbol || "€";
   NO_TARIFF = meta.mode === "none";
   $("demo-badge").hidden = !meta.demo;
+  $("setup-demo").hidden = !meta.demo;
   $("host").textContent = (meta.host || "-") + " · up " + fmt.dur(meta.uptime_s);
   $("cpu-src").textContent = P.source === "rapl" ? "CPU measured (RAPL)" : "CPU estimated from load";
   $("tariff-pill").textContent = NO_TARIFF || meta.rate == null
@@ -2361,6 +2439,7 @@ async function peekSettings() {
     if (r.ok) {
       const p = await r.json();
       noteIdleThreshold(p);
+      renderSetup(p);
       if (p.editable !== CAN_EDIT) { CAN_EDIT = !!p.editable; renderRuns(); }
     }
   } catch (e) { /* the dial just goes without the marker */ }
@@ -2434,6 +2513,8 @@ function fillSettings(p) {
     ? "Read-only: this key cannot change settings (it needs admin scope)."
     : "Read-only: changing settings from the web is turned off on the server."));
   contractSetup(p.contract);
+  showLeads(p);
+  renderSetup(p);
   noteIdleThreshold(p);
 }
 
@@ -2479,7 +2560,7 @@ tabs.forEach((t, i) => {
   });
 });
 
-$("settings-btn").addEventListener("click", async () => {
+async function openSettings(tabId) {
   $("set-err").textContent = "";
   try {
     const r = await fetch("api/settings", { cache: "no-store" });
@@ -2495,8 +2576,11 @@ $("settings-btn").addEventListener("click", async () => {
     return;
   }
   calReset();
+  if (tabId) selectTab($(tabId));
   dlg.showModal();
-});
+  if (tabId) $(tabId).focus();
+}
+$("settings-btn").addEventListener("click", () => openSettings());
 $("set-cancel").addEventListener("click", () => dlg.close());
 $("f-mode").addEventListener("change", showMode);
 $("f-idleauto").addEventListener("change", showIdleAuto);
@@ -2527,7 +2611,7 @@ $("set-form").addEventListener("submit", async (ev) => {
   });
   // Only what changed: the server checks it against the whole resulting config.
   if (!Object.keys(body).length) { dlg.close(); return; }
-  if (await writeSettings("POST", body)) dlg.close();
+  if (await writeSettings("POST", body)) { dlg.close(); persistSetup(); }
 });
 $("bill-fill").addEventListener("click", () => {
   const kwh = parseFloat($("bill-kwh").value), charge = parseFloat($("bill-charge").value);
@@ -2544,6 +2628,196 @@ $("bill-fill").addEventListener("click", () => {
   $("bill-out").textContent = done.length ? "Filled in " + done.join(" and ") + ". Save to apply."
     : "Enter the kWh and the charge for them.";
 });
+
+/* ---------------------------------------------------------------- first-run setup
+   Shown to an admin until ui.setup_done is set (Dismiss, or all three steps
+   done). The server decides what counts as done; this only displays it. An
+   older daemon sends no `setup`, which means no panel at all. */
+let SETUP_SHOWN = false;
+const SETUP_STEPS = [
+  { key: "price", tab: "tab-price", label: "Price", button: "Set the price",
+    todo: (p) => `Costs are calculated at a placeholder price of ${SYM}${+Number(p.values.tariff.rate).toFixed(4)} per kWh.`,
+    done: "The price has been set." },
+  { key: "alerts", tab: "tab-alerts", label: "Alerts", button: "Set up an alert",
+    todo: () => "No alert is set: nothing will tell you if the machine burns power doing nothing.",
+    done: "An alert is set." },
+  { key: "accuracy", tab: "tab-accuracy", label: "Accuracy", button: "Improve accuracy",
+    todo: () => NOW && NOW.power && NOW.power.source === "rapl"
+      ? "The wall figure uses default constants for the baseline and PSU efficiency."
+      : "CPU power is estimated (±20 W) and the wall figure uses default constants.",
+    done: "The wall figure is measured or calibrated." },
+];
+function renderSetup(p) {
+  const s = p && p.setup;
+  $("connect-btn").hidden = !(p && (p.setup || p.contract));
+  const show = !!(s && !s.done && p.editable);
+  $("setup").hidden = !show;
+  if (!show) return;
+  SETUP_SHOWN = true;
+  const ul = $("setup-list");
+  if (!ul.children.length) SETUP_STEPS.forEach((st) => {
+    const li = hel("li", null, ul);
+    li.dataset.step = st.key;
+    hel("span", "setup-state", li);
+    const why = hel("span", "setup-why", li);
+    hel("b", null, why, st.label);
+    hel("span", null, why);
+    const b = hel("button", null, li);
+    b.type = "button";
+    b.addEventListener("click", () => openSettings(st.tab));
+  });
+  SETUP_STEPS.forEach((st) => {
+    const li = ul.querySelector(`[data-step="${st.key}"]`), ok = !!s.steps[st.key];
+    const chip = li.querySelector(".setup-state");
+    chip.textContent = ok ? "Done" : "To do";
+    chip.classList.toggle("done", ok);
+    li.querySelector(".setup-why span").textContent = ok ? st.done : st.todo(p);
+    const b = li.querySelector("button");
+    b.textContent = ok ? "Review" : st.button;
+    b.setAttribute("aria-label", `${ok ? "Review" : st.button} (${st.label})`);
+  });
+}
+/* Finishing all three also records it, so undoing one later does not bring the panel back. */
+function persistSetup() {
+  const s = SETTINGS && SETTINGS.setup;
+  if (SETUP_SHOWN && s && Object.values(s.steps).every(Boolean) && !SETTINGS.values.ui.setup_done)
+    writeSettings("POST", { ui: { setup_done: true } });
+}
+$("setup-dismiss").addEventListener("click", async () => {
+  const ok = await writeSettings("POST", { ui: { setup_done: true } });
+  $("setup-err").textContent = ok ? "" : ($("set-err").textContent || "Could not save that.");
+  if (ok) $("settings-btn").focus();
+});
+$("setup-connect").addEventListener("click", () => openConnect());
+$("connect-btn").addEventListener("click", () => openConnect());
+
+/* Lead-ins at the top of the Price and Alerts tabs: shown while that step is not done. */
+function showLeads(p) {
+  const st = p.setup && p.setup.steps;
+  $("price-lead").hidden = !(st && !st.price && p.editable);
+  $("alerts-lead").hidden = !(st && !st.alerts && p.editable);
+  $("lead-contract-wrap").hidden = !(p.contract && p.contract.llm);
+}
+document.querySelectorAll("[data-mode-pick]").forEach((b) => b.addEventListener("click", () => {
+  const mode = b.dataset.modePick;
+  $("f-mode").value = mode;
+  showMode();
+  $({ flat: "f-rate", tou: "f-tou-wd", dynamic: "f-src" }[mode]).focus();
+}));
+$("lead-bill").addEventListener("click", () => {
+  if ($("f-mode").value === "none") { $("f-mode").value = "flat"; showMode(); }
+  $("bill").open = true;
+  $("bill-kwh").focus();
+});
+$("lead-contract").addEventListener("click", () => {
+  $("contract").open = true;
+  ($("ct-file").disabled ? $("ct-text") : $("ct-file")).focus();
+});
+$("lead-idle").addEventListener("click", () => {
+  $("f-idleauto").checked = true;
+  showIdleAuto();
+  $("f-ntfy").focus();
+});
+$("lead-test").addEventListener("click", async () => {
+  const out = $("lead-test-out");
+  const unsaved = ["alerts.ntfy_url", "alerts.webhook_url"].some((k) =>
+    inputValue(document.querySelector(`#set-form [data-key="${k}"]`)) !== savedValue(k));
+  if (unsaved) { out.textContent = "Press Save first: the test goes to the saved address."; return; }
+  out.textContent = "Sending…";
+  try {
+    // Same two headers as a settings write: they force a CORS preflight.
+    const r = await fetch("api/alerts/test", { method: "POST", cache: "no-store", body: "{}",
+      headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" } });
+    const p = await r.json().catch(() => ({}));
+    out.textContent = r.ok ? "Sent. It should arrive in a moment."
+      : (p.error || `The server returned HTTP ${r.status}.`);
+  } catch (e) { out.textContent = "Cannot reach powermon."; }
+});
+
+/* ---------------------------------------------------------------- connect a device
+   The token comes from GET api/pairing, which only echoes back the credential
+   this very page authenticated with (the cookie is HttpOnly, so the page
+   cannot read it). It is never put in a URL of this page, in storage or in a
+   log: it is written into this dialog's DOM when it opens and removed when it
+   closes. A 404 (older daemon) or any failure leaves the manual instructions. */
+const conDlg = $("connect");
+const CON_LOCAL = /^(localhost|127(\.\d+){3}|\[::1\])$/i;
+function conBase() {
+  return location.origin + location.pathname.replace(/[^/]*$/, "").replace(/\/+$/, "");
+}
+function conSection(parent, title) {
+  const sec = hel("section", null, parent);
+  hel("h3", null, sec, title);
+  return sec;
+}
+function conRow(parent, label, value, id) {
+  const wrap = hel("div", "cv", parent);
+  hel("label", null, wrap, label).htmlFor = id;
+  const row = hel("div", "cv-row", wrap);
+  const input = hel("input", null, row);
+  input.id = id; input.type = "text"; input.readOnly = true; input.value = value; input.spellcheck = false;
+  const btn = hel("button", null, row, "Copy");
+  btn.type = "button";
+  btn.setAttribute("aria-label", `Copy ${label}`);
+  const note = hel("span", "hint", row);
+  note.setAttribute("aria-live", "polite");
+  btn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(input.value);
+      note.textContent = "Copied.";
+    } catch (e) {
+      input.focus(); input.select();   // no clipboard here (plain http, or refused): select it instead
+      note.textContent = "Selected: press Ctrl+C or Cmd+C.";
+    }
+  });
+}
+async function openConnect() {
+  if (conDlg.open) return;
+  let token = null, paired = false;
+  try {
+    const r = await fetch("api/pairing", { cache: "no-store" });
+    if (r.ok) {
+      const j = await r.json();
+      token = typeof j.token === "string" && j.token ? j.token : null;
+      paired = true;
+    }
+  } catch (e) { /* manual instructions only */ }
+  if (conDlg.open) return;
+  const body = $("con-body");
+  body.textContent = "";
+  const base = conBase(), meta = (NOW && NOW.meta) || {};
+  const local = CON_LOCAL.test(location.hostname);
+  const elsewhere = `${location.protocol}//<machine address>${location.port ? ":" + location.port : ""}${base.slice(location.origin.length)}`;
+
+  const mac = conSection(body, "The Mac app");
+  if (paired) {
+    const a = hel("a", "btn primary", mac, "Open in the Powermon app");
+    a.href = `powermon://pair?url=${encodeURIComponent(base)}` + (token ? `&token=${encodeURIComponent(token)}` : "");
+    hel("p", "hint", mac, "The app will ask you to confirm.").style.marginTop = "8px";
+  } else {
+    hel("p", "hint", mac, "Enter these in the app's Settings.");
+  }
+  conRow(mac, "Server URL", local ? elsewhere : base, "con-url");
+  if (token) conRow(mac, "Token", token, "con-token");
+  else hel("p", "hint", mac, paired
+    ? "This page was opened without a token (local access), so the link carries the address only. A device elsewhere needs a key."
+    : "The token is server.token in config.toml, or a key made with powermon.py --add-key NAME.");
+
+  const ph = conSection(body, "A phone");
+  hel("p", "hint", ph, local
+    ? `This page was opened on the machine itself, so its address will not work from a phone. Use the machine's network address instead${meta.host ? ` (it calls itself ${meta.host})` : ""}.`
+    : "Open this address in the phone's browser, then choose Add to Home Screen (Safari: Share; Chrome: menu, Install app). A device that is not this machine needs a key to open it.");
+  conRow(ph, "Dashboard address", local ? elsewhere + "/" : base + "/", "con-phone");
+
+  const tm = conSection(body, "The terminal");
+  hel("p", "hint", tm, "Over ssh: no token and no open port.");
+  conRow(tm, "Command over ssh", `pwr --host ${meta.host || "<host>"}`, "con-ssh");
+  hel("p", "hint", tm, "Over the network:");
+  conRow(tm, "Command over the network", `POWERMON_TOKEN=${token || "<token>"} pwr --url ${local ? elsewhere : base}`, "con-net");
+  conDlg.showModal();
+}
+conDlg.addEventListener("close", () => { $("con-body").textContent = ""; });
+$("con-close").addEventListener("click", () => conDlg.close());
 
 /* Accuracy. The page only captures readings and shows the proposal; the
    arithmetic is the server's (POST api/calibration computes, saves nothing),
