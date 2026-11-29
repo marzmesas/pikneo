@@ -13,6 +13,12 @@ RestartSec=5
 Nice=10
 IOSchedulingClass=idle
 MemoryMax=256M
+# Files the daemon creates (database, settings.json, keys) are owner-only.
+UMask=0077
+# Further sandboxing (NoNewPrivileges, ProtectSystem, PrivateTmp, ...) is left
+# out on purpose: in a user unit most of it needs unprivileged user namespaces,
+# which some distributions restrict, and NoNewPrivileges breaks a
+# suspend.command that uses sudo. See SECURITY.md for what to add if yours allow it.
 
 [Install]
 WantedBy=default.target

@@ -270,11 +270,14 @@ The Settings page (Price tab, "Read it from your contract") can fill in the
 price from your electricity contract, using a language model you configure.
 It works in three steps, and each one stops so you can check it:
 
-1. **Text, on this machine.** You pick the PDF. powermon pulls the text out
-   locally (`pdftotext` from poppler-utils, or the `pypdf` module if that is
-   installed instead), removes what it recognises as personal data, and
-   shows you the result. The PDF is not stored and is never sent anywhere. A
-   scanned PDF has no text to pull out: paste the price section instead.
+1. **Text, on the powermon machine.** You pick the PDF. The browser uploads it
+   to the powermon server (when the dashboard is open on another device, it
+   crosses your network, in plain HTTP unless you set up TLS). powermon pulls
+   the text out there (`pdftotext` from poppler-utils, or the `pypdf` module if
+   that is installed instead), removes what it recognises as personal data,
+   and shows you the result. The PDF is not stored, and never goes to the
+   model or anywhere else. A scanned PDF has no text to pull out: paste the
+   price section instead.
 2. **Analysis, by your model.** When you press Analyse, the text in the box,
    exactly as you left it after any edits, is sent to the endpoint in `[llm]`.
    Nothing else is sent. The model is asked for the figures as written, each
@@ -402,6 +405,7 @@ same whenever you start. With a flat tariff the card is not shown.
 
 ```sh
 pwr prices                                   # the outlook, cheapest and dearest marked
+pwr prices --full                            # every 15-minute price, not hourly rows
 pwr run --when-cheap -- python train.py      # wait for the cheapest start, then run
 pwr run --when-cheap --hours 6 --watts 450 --within 24 --max-wait 12 -- make
 ```
@@ -534,7 +538,12 @@ powermon listens on `127.0.0.1` only and you use an SSH tunnel instead.
 so `pwr` keeps working unconfigured. Every other client must present it, as
 `?token=…`, an `X-Powermon-Token` header, or the `powermon_token` cookie. Open
 the URL with `?token=…` once and the cookie is set for a year. Listening beyond
-loopback without a token is refused at startup.
+loopback without a token is refused at startup. The loopback exemption holds
+only when the address in the browser names this machine (`127.0.0.1`,
+`localhost`, an IP address or its host name): under any other name, such as
+your own domain pointed at `127.0.0.1`, a token is needed there too. That is
+what stops a web page from reaching the dashboard by DNS rebinding.
+[SECURITY.md](SECURITY.md) sets out the whole model.
 
 The token travels over **plain HTTP**: fine on a tailnet or a trusted LAN, not
 something to expose to the internet.
@@ -1000,6 +1009,7 @@ service, and systemd restarts the process if it ever does die.
 | `CHANGELOG.md` | what changed per release |
 | `CONTRIBUTING.md` | how to run the tests, and the two constraints to know first |
 | `PRIVACY.md` | what the software stores and what can leave the machine |
+| `SECURITY.md` | the security model, deployment advice, and how to report a vulnerability |
 | `LICENSE` | MIT |
 
 </details>
@@ -1009,4 +1019,5 @@ service, and systemd restarts the process if it ever does die.
 [MIT](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for running the tests
 and [CHANGELOG.md](CHANGELOG.md) for what changed.
 
-See [PRIVACY.md](PRIVACY.md) for what the software stores and what can leave the machine.
+See [PRIVACY.md](PRIVACY.md) for what the software stores and what can leave the machine,
+and [SECURITY.md](SECURITY.md) for the security model and how to report a vulnerability.

@@ -1153,10 +1153,42 @@ class GpuReader:
 
 
 def _num(text: str) -> float | None:
+    """A finite number, or None. float() also accepts "nan" and "inf", and a
+    meter or price source that sent one would poison every total it reached."""
     try:
-        return float(text)
+        value = float(text)
     except (TypeError, ValueError):
         return None
+    return value if math.isfinite(value) else None
+
+
+# --------------------------------------------------------------------------- outbound requests
+#
+# Every request the daemon makes to a URL from the configuration goes through
+# _open(): a redirect may not change host (urllib would carry the token or
+# bearer header along to wherever it points) or downgrade https to http, and
+# a body is read only up to a cap, so a hostile endpoint cannot exhaust memory.
+
+RESPONSE_MAX = 1_000_000
+
+
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urlparse(req.full_url), urlparse(newurl)
+        if new.hostname != old.hostname or (old.scheme == "https" and new.scheme != "https"):
+            return None     # urllib then raises the HTTPError for the redirect itself
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(request, timeout: float):
+    return urllib.request.build_opener(_SameHostRedirect).open(request, timeout=timeout)
+
+
+def read_capped(response, cap: int = RESPONSE_MAX) -> bytes:
+    data = response.read(cap + 1)
+    if len(data) > cap:
+        raise ValueError(f"response larger than {cap} bytes")
+    return data
 
 
 # --------------------------------------------------------------------------- wall meters
@@ -1213,13 +1245,13 @@ class HttpMeter:
             name, sep, value = part.partition(":")
             if sep and name.strip():
                 self.headers[name.strip()] = value.strip()
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _open
 
     def read(self) -> float | None:
         request = urllib.request.Request(self.url, headers=self.headers)
         try:
             with self._opener(request, timeout=self.timeout) as response:
-                payload = json.loads(response.read().decode("utf-8", "replace"))
+                payload = json.loads(read_capped(response).decode("utf-8", "replace"))
         except Exception:
             # Any transport or parse failure is an unknown reading, not a fault
             # worth killing the sampler over.
@@ -1458,6 +1490,17 @@ class Store:
             self._open()
 
     def _open(self) -> None:
+        # Owner-only: runs hold user names and command lines. SQLite gives the
+        # -wal and -shm files the main file's mode. An older install's 0644
+        # file is tightened in passing.
+        try:
+            os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{self.path}{suffix}")
+                if p.exists() and p.stat().st_mode & 0o077:
+                    p.chmod(0o600)
+        except OSError:
+            pass        # not ours to change (a read-only or foreign file): connect reports it
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         try:
@@ -1709,8 +1752,9 @@ class Tariff:
         self._surcharge = float(t.get("dynamic_surcharge", 0.0) or 0.0)
         self._fetch = fetch
         self._poll = 0.0        # seconds between refreshes of a source that only knows "now"
-        self._points: list[tuple[float, float]] = []    # (valid from, price per kWh), sorted
-        self._valid_s = 3600.0  # how long one point holds; the series' own step once known
+        # (valid from, price per kWh, seconds it holds), sorted. Each point keeps
+        # its own validity: one market day may be hourly and the next quarter-hourly.
+        self._points: list[tuple[float, float, float]] = []
         self._tried = 0.0
         self._tried_ahead = 0.0     # the next-day fetch has its own timer
         self._source = str(t.get("dynamic_source") or "").strip().lower()
@@ -1758,7 +1802,7 @@ class Tariff:
         elif self.mode == "dynamic":
             points = self._points
             i = bisect.bisect_right(points, (ts, float("inf"))) - 1
-            if i >= 0 and ts - points[i][0] < self._valid_s:
+            if i >= 0 and ts - points[i][0] < points[i][2]:
                 return (points[i][1] * self._scale + self._surcharge) * self._tax
             return None
         return self.flat_rate
@@ -1780,11 +1824,12 @@ class Tariff:
                 # loaded prices run out within 12 hours, ask for the next day
                 # every 30 minutes until it is there: the outlook can then see
                 # it, and midnight does not bill at `rate` while it is fetched.
-                end = self._points[-1][0] + self._valid_s
+                end = self.known_end()
                 due = (end, 1800.0) if end - ts < 12 * 3600 else None
             if due and ts - getattr(self, timer) >= due[1]:
                 setattr(self, timer, ts)
-                threading.Thread(target=self.load, args=(due[0],), daemon=True).start()
+                threading.Thread(target=self.load, args=(due[0], timer == "_tried_ahead"),
+                                 daemon=True).start()
             self.source = self._source if rate is not None else "fallback"
         return self.flat_rate if rate is None else rate
 
@@ -1800,7 +1845,7 @@ class Tariff:
         if self.mode == "none" or (self.mode == "dynamic" and self._poll):
             return []   # a "now"-only source knows nothing about the next minute
         if self.mode == "dynamic":
-            cuts = {c for start, _ in self._points for c in (start, start + self._valid_s)}
+            cuts = {c for start, _, valid in self._points for c in (start, start + valid)}
         elif self.mode == "tou":
             # The schedule is read by local hour and minute, so the price can
             # only change on a minute boundary, and every zone's UTC offset is
@@ -1823,27 +1868,62 @@ class Tariff:
                 out.append((a, b, price))
         return out
 
-    def load(self, ts: float) -> None:
-        """Fetch the prices covering `ts`. Runs off the sampler thread."""
+    def known_end(self) -> float:
+        """Where the loaded prices stop covering time."""
+        start, _, valid = self._points[-1]
+        return start + valid
+
+    @staticmethod
+    def _not_published(exc: BaseException) -> bool:
+        """What a day-ahead source answers for a day it has not published yet:
+        a 404 or 400, or a payload without that day's series."""
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code in (400, 404)
+        return isinstance(exc, (KeyError, IndexError, StopIteration))
+
+    def validities(self, starts: list[float]) -> list[float]:
+        """How long each point of one fetched series holds. A point holds until
+        the next one, except across a hole (a missing slot stays unknown, not
+        stretched): never longer than the steps around it. The last point
+        holds as long as the step before it. A lone point from a source that
+        only knows "now" holds two poll intervals, so one missed poll does not
+        drop to the fallback; a lone point from anything else, an hour."""
+        if len(starts) < 2:
+            return [2 * self._poll if self._poll else 3600.0] * len(starts)
+        gaps = [b - a for a, b in zip(starts, starts[1:])]
+        out = []
+        for i in range(len(starts)):
+            near = [gaps[j] for j in (i - 1, i + 1) if 0 <= j < len(gaps)]
+            out.append(min(gaps[i], max(near)) if i < len(gaps) and near else
+                       gaps[i] if i < len(gaps) else gaps[-1])
+        return out
+
+    def load(self, ts: float, ahead: bool = False) -> None:
+        """Fetch the prices covering `ts`. Runs off the sampler thread. `ahead`
+        is the next-day fetch, which is expected to miss until publication:
+        that miss is not worth a log line every 30 minutes."""
         try:
             fresh = self._fetch(ts)
         except Exception as exc:
-            print(f"powermon: tariff fetch failed: {exc!r}", file=sys.stderr, flush=True)
+            if not (ahead and self._not_published(exc)):
+                print(f"powermon: tariff fetch failed: {exc!r}", file=sys.stderr, flush=True)
             return
+        fresh = {float(s): float(p) for s, p in (fresh or {}).items()
+                 if _num(s) is not None and _num(p) is not None}
         if not fresh:
             return
         starts = sorted(fresh)
-        if len(starts) > 1:
-            self._valid_s = min(b - a for a, b in zip(starts, starts[1:]))
-        merged = {**dict(self._points), **fresh}
+        merged = {start: (price, valid) for start, price, valid in self._points}
+        merged.update({s: (fresh[s], v) for s, v in zip(starts, self.validities(starts))})
         recent = max(merged) - 2 * 86400
-        self._points = sorted((start, price) for start, price in merged.items() if start >= recent)
+        self._points = sorted((start, price, valid) for start, (price, valid) in merged.items()
+                              if start >= recent)
 
     @staticmethod
     def _get_json(url: str) -> dict:
         request = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return json.load(response)
+        with _open(request, 10) as response:
+            return json.loads(read_capped(response))
 
     def _fetch_energy_charts(self, zone: str, ts: float) -> dict[float, float]:
         """Fraunhofer ISE's energy-charts.info: day-ahead prices, EUR/MWh."""
@@ -1883,7 +1963,7 @@ def ntfy_send(url: str, title: str, body: str, priority: str, tags: str) -> None
             request = urllib.request.Request(
                 url, data=body.encode(), method="POST",
                 headers={"Title": title, "Priority": priority, "Tags": tags})
-            urllib.request.urlopen(request, timeout=5).close()
+            _open(request, 5).close()
         except Exception as exc:
             print(f"powermon: alert push failed: {exc!r}", file=sys.stderr, flush=True)
     threading.Thread(target=post, daemon=True).start()
@@ -1896,7 +1976,7 @@ def webhook_send(url: str, payload: dict) -> None:
             request = urllib.request.Request(
                 url, data=json.dumps(payload).encode(), method="POST",
                 headers={"Content-Type": "application/json"})
-            urllib.request.urlopen(request, timeout=5).close()
+            _open(request, 5).close()
         except Exception as exc:
             print(f"powermon: alert webhook failed: {exc!r}", file=sys.stderr, flush=True)
     threading.Thread(target=post, daemon=True).start()
@@ -2498,7 +2578,7 @@ def read_overrides(path: Path) -> dict:
     return out
 
 
-def write_overrides(path: Path, data: dict) -> None:
+def write_overrides(path: Path, data: dict | list) -> None:
     """Atomic: a crash leaves the old file or the new one, never half of one."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")   # mode 0600
     try:
@@ -2767,7 +2847,8 @@ def write_refusal(method: str, headers, keyless: bool, names=(),
 # person: (1) the text is extracted here and redacted, and shown; (2) only the
 # text they then submit goes to the model the operator configured, and comes
 # back as a proposal; (3) they check it in the Settings form and press Save.
-# The PDF never leaves this machine and is never stored. The model's reply is
+# The PDF goes no further than this machine (the browser uploads it here) and
+# is never stored. The model's reply is
 # untrusted: it only ever becomes numbers, each checked against the text it
 # claims to quote, and those go through coerce_setting like a typed value.
 
@@ -2802,7 +2883,9 @@ def extract_pdf_text(data: bytes, which=shutil.which, run=subprocess.run) -> tup
             f.write(data)
             f.flush()
             try:
-                done = run(["pdftotext", "-layout", "-enc", "UTF-8", f.name, "-"],
+                # -l 100: the first 100 pages, as with pypdf below. The output
+                # is buffered in memory, and a contract's prices are not on page 101.
+                done = run(["pdftotext", "-layout", "-l", "100", "-enc", "UTF-8", f.name, "-"],
                            capture_output=True, timeout=30, check=False)
             except subprocess.TimeoutExpired:
                 raise ContractError(422, "pdftotext took longer than 30 s on this PDF; "
@@ -2840,10 +2923,14 @@ _KEEP = re.compile("|".join([
     r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b",                 # 2026-03-01
     r"\b\d{1,2}:\d{2}(?::\d{2})?\b",                      # 06:00
     rf"(?:€|\$|£|EUR|USD|GBP|CHF)\s?{_NUM}",              # € 12,90
-    rf"{_NUM}\s?(?:/\s?)?{_UNIT}",                         # 32,50 ct/kWh, 19 %
-    r"\d+[.,]\d{1,4}(?![\d.,])",                          # 0.325
+    # These two start only where a run of digits and separators starts:
+    # otherwise each position inside a long digit run is tried again, which
+    # is quadratic, and a crafted PDF of a million digits held a CPU for days.
+    rf"(?<![\d.,]){_NUM}\s?(?:/\s?)?{_UNIT}",                # 32,50 ct/kWh, 19 %
+    r"(?<![\d.,])\d+[.,]\d{1,4}(?![\d.,])",                 # 0.325
 ]))
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+# The look-behind does the same for e-mail: a match can only start a run.
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 _IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,32}\b")
 _BIC = re.compile(r"(?i:\b(?:BIC|SWIFT)(?:[- ]?Code)?\s*[:.]?\s*)([A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b")
 _PHONE = re.compile(
@@ -3440,12 +3527,21 @@ def runs_list(store: Store, limit: int = 50, now: float | None = None,
     return runs[:limit]
 
 
+def csv_cell(value):
+    """A spreadsheet runs a text cell that starts with = + - @ (or a tab or CR
+    before one) as a formula. Labels, process names and command lines are
+    anyone's text, so such a cell gets a leading apostrophe. Numbers pass."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def runs_csv(runs: list[dict]) -> str:
     out = io.StringIO()
     w = csv.writer(out)
     w.writerow(RUN_FIELDS)
     for r in runs:
-        w.writerow(["" if r[k] is None else ",".join(r[k]) if k == "tags" else r[k]
+        w.writerow([csv_cell("" if r[k] is None else ",".join(r[k]) if k == "tags" else r[k])
                     for k in RUN_FIELDS])
     return out.getvalue()
 
@@ -3624,7 +3720,7 @@ def price_outlook(tariff: "Tariff", now: float, hours: float) -> dict:
         if tariff._poll:
             known_until = now
         else:
-            ahead = tariff.outlook(now, tariff._points[-1][0] + tariff._valid_s)
+            ahead = tariff.outlook(now, tariff.known_end())
             known_until = ahead[-1][1] if ahead else None
     pick = lambda fn: (None if not segs else
                        dict(zip(("start", "end", "rate"), fn(segs, key=lambda s: s[2]))))
@@ -4780,8 +4876,8 @@ def fetch_peer_now(url: str, token: str, timeout: float) -> dict:
     if token:
         headers["X-Powermon-Token"] = token
     request = urllib.request.Request(url + "/api/now", headers=headers)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+    with _open(request, timeout) as response:
+        return json.loads(read_capped(response))
 
 
 def _figure(value) -> float | None:
@@ -4800,7 +4896,12 @@ def peer_summary(payload: dict) -> dict:
             "today_cost": _figure((tot.get("today") or {}).get("cost")),
             "month_cost": _figure((tot.get("month") or {}).get("cost")),
             "month_kwh": _figure((tot.get("month") or {}).get("kwh")),
-            "symbol": (payload.get("meta") or {}).get("symbol")}
+            # A string, short: whatever a peer sends here reaches the dashboard and pwr.
+            "symbol": _symbol((payload.get("meta") or {}).get("symbol"))}
+
+
+def _symbol(value) -> str | None:
+    return value[:8] if isinstance(value, str) and value.isprintable() else None
 
 
 PEER_FIGURES = ("total_w", "cost_per_h", "busy", "today_cost", "month_cost", "month_kwh", "symbol")
@@ -5069,9 +5170,12 @@ fields they do not know. A breaking change bumps the API number.
 
 ## Access
 
-- Loopback clients need no token. Everyone else sends a key as the
-  `X-Powermon-Token` header (or the `powermon_token` cookie the dashboard sets).
-  A missing or wrong key gets `401`.
+- Loopback clients need no token, as long as the `Host` header names this
+  machine (an IP address, `localhost` or its host name): under any other name a
+  loopback request is treated like a remote one, which stops DNS rebinding.
+  Everyone else sends a key as the `X-Powermon-Token` header (or the
+  `powermon_token` cookie the dashboard sets). A missing or wrong key gets
+  `401`; a keyless loopback request under a foreign `Host` gets `403`.
 - Scopes: `read` sees everything except the secret URLs in `/api/settings` and
   cannot change anything. `admin` can also change settings. Routes marked
   `public` need no key at all: they hold nothing private.
@@ -5183,10 +5287,38 @@ class Handler(BaseHTTPRequestHandler):
     throttle: "Throttle" = None
     tls: bool = False
     peers: "PeerPoller | None" = None
+    # Seconds any one read or write on the socket may take (StreamRequestHandler
+    # applies it), so a client that connects and goes quiet frees its thread.
+    timeout = 30
+
+    def setup(self) -> None:
+        super().setup()
+        # The TLS handshake happens here, in this connection's own thread and
+        # under the timeout above, not in the accept loop: see PowermonServer.
+        if isinstance(self.connection, ssl.SSLSocket):
+            self.connection.do_handshake()
 
     def log_message(self, fmt: str, *args) -> None:  # quiet by default
         if os.environ.get("POWERMON_ACCESS_LOG"):
-            super().log_message(fmt, *args)
+            super().log_message(fmt, *(re.sub(r"token=[^&\s]*", "token=***", str(a)) for a in args))
+
+    def _where(self) -> str:
+        """The request path for a log line: never the query, which may hold ?token=."""
+        return repr(urlparse(self.path).path)[1:-1][:200]
+
+    # The page's one inline <script> is allowed by its hash, computed from the
+    # file as served, so editing dashboard.html needs no second step. Inline
+    # style attributes are used throughout, hence 'unsafe-inline' for styles:
+    # with no HTML injection anywhere, styles cannot run anything.
+    CSP = ("default-src 'none'; script-src {scripts}; style-src 'unsafe-inline'; "
+           "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
+           "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+    @classmethod
+    def page_csp(cls, page: bytes) -> str:
+        hashes = [base64.b64encode(hashlib.sha256(m).digest()).decode()
+                  for m in re.findall(rb"<script>(.*?)</script>", page, re.S)]
+        return cls.CSP.format(scripts=" ".join(f"'sha256-{h}'" for h in hashes) or "'none'")
 
     def _send(self, code: int, body: bytes, ctype: str, cache: str = "no-store",
               extra: list[tuple[str, str]] | None = None) -> None:
@@ -5194,6 +5326,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        if ctype.startswith("text/html"):
+            self.send_header("Content-Security-Policy", self.page_csp(body))
         if self._is_api():
             self.send_header("X-Powermon-Api", str(API_VERSION))
         for key, val in (extra or []):
@@ -5241,11 +5378,21 @@ class Handler(BaseHTTPRequestHandler):
 
         self.presented = supplied
         client = self._client()
+        # DNS rebinding (see write_refusal) reads as well as writes: a page at
+        # evil.example re-pointed at 127.0.0.1 would get every reading, run and
+        # command line through the loopback exemption. So the exemption holds
+        # only for a Host that names this machine; under any other name a
+        # loopback client needs a key like everyone else. A request with no
+        # Host at all (an HTTP/1.0 probe) cannot come from a browser.
+        host = self.headers.get("Host")
+        self.rebound = (is_loopback(client) and host is not None
+                        and not host_is_local(host, this_host_names()))
         allowed, key = authorize(
             client=client,
             token_supplied=supplied,
             keys=self.keys,
-            require_token_always=bool(self.cfg["server"].get("require_token_always")),
+            require_token_always=bool(self.cfg["server"].get("require_token_always"))
+            or self.rebound,
         )
         if self.throttle:
             if allowed:
@@ -5261,11 +5408,21 @@ class Handler(BaseHTTPRequestHandler):
         if not allowed:
             # The effective address, not just the peer: without it a proxy
             # misconfiguration is invisible.
-            print(f"powermon: denied {self.command} {self.path} from {client}"
-                  f" (peer {self.client_address[0]})", file=sys.stderr, flush=True)
+            print(f"powermon: denied {self.command} {self._where()} from {client}"
+                  f" (peer {self.client_address[0]})"
+                  + (" (Host does not name this machine)" if self.rebound else ""),
+                  file=sys.stderr, flush=True)
         elif key is not None:
             self.matched_key = key
         return allowed, from_query
+
+    def _deny(self, html: bool = False) -> None:
+        if self.rebound:
+            return self._json({"error": "this Host does not name this machine; use its "
+                                        "address, localhost, or a key"}, 403)
+        if html:
+            return self._send(401, self.DENIED, "text/html; charset=utf-8")
+        return self._json({"error": "unauthorised: token required"}, 401)
 
     DENIED = (b"<!doctype html><meta charset=utf-8><title>powermon</title>"
               b"<style>body{font:15px/1.5 system-ui;margin:14vh auto;max-width:30em;padding:0 1.2em;"
@@ -5293,11 +5450,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, body, ctype, cache="public, max-age=3600")
             allowed, from_query = self._check_token(route)
             if not allowed:
-                if path.startswith("/api") or path in ("/healthz", "/metrics"):
-                    self._json({"error": "unauthorised: token required"}, 401)
-                else:
-                    self._send(401, self.DENIED, "text/html; charset=utf-8")
-                return
+                return self._deny(html=not (path.startswith("/api")
+                                            or path in ("/healthz", "/metrics")))
             if path == "/":
                 page = HERE / "dashboard.html"
                 # Remember a token passed in the URL, so the link works once and
@@ -5394,9 +5548,10 @@ class Handler(BaseHTTPRequestHandler):
         except BrokenPipeError:
             pass
         except Exception as exc:
-            print(f"powermon: request {self.path} failed: {exc!r}", file=sys.stderr, flush=True)
+            print(f"powermon: request {self._where()} failed: {exc!r}", file=sys.stderr, flush=True)
             try:
-                self._json({"error": repr(exc)}, 500)
+                # The detail goes to the log; it can name files and internals.
+                self._json({"error": "internal error; the server log has the detail"}, 500)
             except OSError:
                 pass
 
@@ -5455,7 +5610,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             allowed, _ = self._check_token(route)
             if not allowed:
-                return self._json({"error": "unauthorised: token required"}, 401)
+                return self._deny()
             run_id = re.fullmatch(r"/api/runs/(\d{1,12})", path)
             if run_id:
                 path = "/api/runs/<id>"
@@ -5522,9 +5677,10 @@ class Handler(BaseHTTPRequestHandler):
         except BrokenPipeError:
             pass
         except Exception as exc:
-            print(f"powermon: request {self.path} failed: {exc!r}", file=sys.stderr, flush=True)
+            print(f"powermon: request {self._where()} failed: {exc!r}", file=sys.stderr, flush=True)
             try:
-                self._json({"error": repr(exc)}, 500)
+                # The detail goes to the log; it can name files and internals.
+                self._json({"error": "internal error; the server log has the detail"}, 500)
             except OSError:
                 pass
 
@@ -5572,6 +5728,55 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(exc)}, exc.status)
 
 
+def wrap_tls(httpd: "PowermonServer", cert: str, key: str) -> None:
+    """Serve HTTPS. The handshake is deferred to the connection's thread: see
+    PowermonServer and Handler.setup()."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    httpd.socket = context.wrap_socket(httpd.socket, server_side=True,
+                                       do_handshake_on_connect=False)
+
+
+class PowermonServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a ceiling on connections in flight.
+
+    Without one, every connection is a thread for as long as the client keeps
+    it open, so a host on the network could open thousands. Past the ceiling a
+    new connection is closed at once: the web side is refused, the sampler is
+    not touched. With TLS the listening socket must not handshake in accept():
+    that runs in the one accept loop, and a client that connects and sends
+    nothing would stop the server for everyone. Handler.setup() does it.
+    """
+    MAX_CONNECTIONS = 64
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address):
+        # A failed handshake or a dropped connection is not worth a traceback.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ssl.SSLError, ConnectionError, TimeoutError, socket.timeout)):
+            return
+        super().handle_error(request, client_address)
+
+
 def add_key(cfg: dict, cfg_path: Path, name: str, scope: str = "read") -> int:
     """Mint a key, store only its hash, and print the token once."""
     if scope not in SCOPES:
@@ -5599,11 +5804,9 @@ def add_key(cfg: dict, cfg_path: Path, name: str, scope: str = "read") -> int:
     token = secrets.token_urlsafe(24)
     entries.append({"name": name, "scope": scope, "hash": hash_token(token),
                     "created": datetime.now().strftime("%Y-%m-%d")})
-    full.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
-    try:
-        full.chmod(0o600)
-    except OSError:
-        pass
+    # Atomic and 0600 from its first byte: no moment where the file is readable
+    # by others (write_overrides writes through mkstemp).
+    write_overrides(full, entries)
     # Only chance to see it: the file holds a hash, by design.
     print(f"key {name!r} ({scope}) added to {full}\n\n  {token}\n\n"
           "That token is not stored and cannot be shown again. "
@@ -5625,7 +5828,7 @@ def revoke_key(cfg: dict, cfg_path: Path, name: str) -> int:
     if len(remaining) == len(entries):
         print(f"powermon: no key named {name!r} in {full}", file=sys.stderr)
         return 2
-    full.write_text(json.dumps(remaining, indent=2) + "\n", encoding="utf-8")
+    write_overrides(full, remaining)
     print(f"key {name!r} revoked. Restart powermon to apply.")
     return 0
 
@@ -6045,7 +6248,7 @@ def run_demo(port: int) -> int:
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)       # so a kill still removes the temp dir
     try:
-        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        httpd = PowermonServer(("127.0.0.1", port), Handler)
     except OSError as exc:
         print(f"powermon: cannot listen on 127.0.0.1:{port}: {exc}", file=sys.stderr)
         return 2
@@ -6204,6 +6407,10 @@ def restore_command(cfg: dict, src: Path) -> int:
 
 
 def main() -> int:
+    # Everything this process creates -- database, backups, keys, settings --
+    # is for its owner only. The systemd unit sets the same; this covers a
+    # daemon or --backup started by hand.
+    os.umask(0o077)
     args = sys.argv[1:]
     # A config path may still be given positionally, as before.
     flags = {a for a in args if a.startswith("--")}
@@ -6303,20 +6510,18 @@ def main() -> int:
             mqtt_config(cfg), lambda: now_payload(monitor, store, cfg))
         publisher.start()
     host, port = cfg["server"]["host"], int(port_arg if port_arg is not None else cfg["server"]["port"])
-    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd = PowermonServer((host, port), Handler)
 
     cert = str(cfg["server"].get("tls_cert") or "")
     tls_key = str(cfg["server"].get("tls_key") or "")
     scheme = "http"
     if cert and tls_key:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         try:
-            context.load_cert_chain(os.path.expanduser(cert), os.path.expanduser(tls_key))
+            wrap_tls(httpd, os.path.expanduser(cert), os.path.expanduser(tls_key))
         except (OSError, ssl.SSLError) as exc:
             print(f"powermon: refusing to start: TLS certificate unusable: {exc}",
                   file=sys.stderr, flush=True)
             return 2
-        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
         Handler.tls = True
         scheme = "https"
 

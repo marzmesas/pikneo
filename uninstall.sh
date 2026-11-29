@@ -2,8 +2,9 @@
 # Remove the powermon systemd user service and the pwr link.
 #
 #   ./uninstall.sh           stop and unlink; print what is left and how to remove it
-#   ./uninstall.sh --purge   also delete the database (and -wal/-shm, backups),
-#                            settings.json and the keys file
+#   ./uninstall.sh --purge   also delete the database (and -wal/-shm, backups,
+#                            damaged and pre-restore copies), settings.json and
+#                            the keys file
 #
 # Never deletes config.toml, the checkout, or anything that needs sudo.
 # Safe to run again.
@@ -53,7 +54,10 @@ echo "Stopped and removed the powermon service and the pwr link."
 
 # Everything --purge owns: files that exist right now.
 purge=()
-for f in "$DB" "$DB-wal" "$DB-shm" "$DB".bak-* "$SETTINGS" "$KEYS"; do
+# .corrupt-* (a damaged database moved aside) and .before-restore-* (what
+# --restore replaced) are copies of the same data, with their own -wal/-shm.
+for f in "$DB" "$DB-wal" "$DB-shm" "$DB".bak-* "$DB".corrupt-* "$DB".before-restore-* \
+         "$DB".restoring "$SETTINGS" "$KEYS"; do
     [ "$f" != - ] && [ -e "$f" ] && purge+=("$f")
 done
 

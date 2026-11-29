@@ -18,9 +18,10 @@ Paths are relative to the checkout (`~/powermon` after the default install).
 
 File modes, as the code sets them:
 
-- The installer sets `config.toml` to 0600 when it creates the file. It never changes an existing one. The Docker entrypoint sets no mode.
-- The keys file is written first and set to 0600 after, so for a moment it has the default mode. It holds hashes only.
-- The database gets whatever mode your umask gives it. powermon does not set one.
+- The installer creates `config.toml` with mode 0600. It never changes an existing one. The Docker entrypoint creates it with mode 0600 too.
+- The keys file is written to a 0600 temporary file and renamed into place, so it is never readable by others, even for a moment. It holds hashes only.
+- The database (and its `-wal` and `-shm` files) is created with mode 0600, and an existing one that others can read is narrowed to 0600 when powermon opens it.
+- The daemon runs with umask 077 (set by the process and by the systemd unit), so anything else it creates is 0600 as well. Backups made by `install.sh --update` are 0600.
 
 Logs, the journal and stderr:
 
@@ -83,7 +84,7 @@ What this does not remove:
 
 - **The token.** Unless you install with `--local`, the installer generates a random token and writes it to `config.toml`. Anyone who has it can read almost everything the API returns: live and past readings, runs with GPU process names, the host's Mac address, and figures from peers. A `read` key sees the ntfy and webhook URLs blanked and cannot change settings. An `admin` key can change settings and use the contract reader.
 - **The default listens on every interface.** Without `--local`, the installer sets `server.host` to `0.0.0.0`, so the machine's whole network can reach the token prompt. With `--local` it listens on `127.0.0.1` only.
-- **Loopback needs no token.** Programs on the same machine, when they connect from `127.0.0.1`, are trusted without a token. Anyone who can run programs as your user on that machine can read the data. A reverse proxy on the same machine makes every request look like loopback unless you set `server.trusted_proxies` (see the README).
+- **Loopback needs no token.** Programs on the same machine, when they connect from `127.0.0.1`, are trusted without a token, as long as the `Host` they ask for names this machine (so a web page cannot get in by DNS rebinding). Anyone who can run programs on that machine, as any user, can connect to the port and read the data. The database, `settings.json` and the keys file are created readable by your user only. A reverse proxy on the same machine makes every request look like loopback unless you set `server.trusted_proxies` (see the README).
 - **The token travels over plain HTTP.** It is not encrypted on the way. Use a private network such as a tailnet or a trusted LAN, an SSH tunnel (`ssh -L 8787:127.0.0.1:8787 …`), or set `server.tls_cert` and `server.tls_key` for HTTPS. Do not expose the port to the internet without TLS and a reverse proxy.
 - The server refuses to start if it listens beyond loopback without any key.
 - A link with `?token=` in it may stay in your browser history and in any proxy logs that see it. It is needed once; after that the cookie carries it.
@@ -94,11 +95,11 @@ What this does not remove:
 
 `~/powermon/uninstall.sh --purge` also deletes:
 
-- `powermon.db`, its `-wal` and `-shm` files, and its `powermon.db.bak-*` backups;
+- `powermon.db`, its `-wal` and `-shm` files, its `powermon.db.bak-*` backups, damaged databases moved aside (`powermon.db.corrupt-*`) and the copies `--restore` keeps (`powermon.db.before-restore-*`);
 - `settings.json`;
 - the keys file.
 
-It keeps `config.toml` (which holds the token and any API key) and the checkout. Remove those by hand with `rm`. Files moved aside after a damaged database (`powermon.db.corrupt-*`), restore copies (`powermon.db.before-restore-*`) and `--backup` copies are not in the purge list; delete them by hand.
+It keeps `config.toml` (which holds the token and any API key) and the checkout. Remove those by hand with `rm`. Copies you made with `--backup FILE` are wherever you put them; delete them by hand.
 
 Things the uninstall does not reach:
 

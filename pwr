@@ -9,6 +9,7 @@
   pwr --host H   read a server you can ssh to (H as you would give it to ssh)
   pwr run -- CMD run CMD, then print what its duration cost
   pwr prices     what a kWh costs over the coming hours, as far as it is known
+                 (hourly rows on a 15-minute market; --full for every segment)
   pwr run --when-cheap [--hours H] [--watts W] [--within N] [--max-wait N] -- CMD
                  wait for the cheapest time to run CMD, then run it as above
 
@@ -75,10 +76,20 @@ def sgr(role: str, mode: str | None) -> str:
     return f"\033[{';'.join(codes)}m" if mode and codes else ""
 
 
+# C0 and C1 control characters other than tab and newline: ESC, BEL, CSI and
+# the rest. Host names, process names, run labels and alert texts come from
+# the server, and an escape sequence among them would drive the terminal.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def clean(text) -> str:
+    return _CONTROL.sub("", str(text))
+
+
 def paint(segs: list, mode: str | None) -> str:
     out = []
     merged: list = []
-    for role, text in segs:  # one escape pair per run of the same role
+    for role, text in ((role, clean(text)) for role, text in segs):  # one escape pair per run of the same role
         if merged and merged[-1][0] == role:
             merged[-1] = (role, merged[-1][1] + text)
         else:
@@ -479,11 +490,33 @@ def price(v: float, sym: str) -> str:
     return f"{sym}{v:.3f}"
 
 
-def render_prices(d: dict, mode: str | None = None, cols: int = 64) -> str:
-    """`pwr prices`: one line of what matters, then one row per price segment."""
+HOURLY_ABOVE = 30   # more segments than this (a 15-minute market) are shown as hours
+
+
+def hourly(segs: list) -> list:
+    """Segments merged per local clock hour, each at its time-weighted mean.
+    A segment longer than an hour stays one row."""
+    out: list = []
+    for s in segs:
+        lt = time.localtime(s["start"])
+        hour = s["start"] - lt.tm_min * 60 - lt.tm_sec
+        cost = s["rate"] * (s["end"] - s["start"])
+        if out and out[-1][0] == hour:
+            out[-1][2], out[-1][3] = s["end"], out[-1][3] + cost
+        else:
+            out.append([hour, s["start"], s["end"], cost])
+    return [{"start": a, "end": b, "rate": c / max(b - a, 1e-9)} for _, a, b, c in out]
+
+
+def render_prices(d: dict, mode: str | None = None, cols: int = 64, full: bool = False) -> str:
+    """`pwr prices`: one line of what matters, then one row per price segment,
+    or per hour when there are many segments and `full` is not asked for."""
     width = max(44, min(64, cols))
     sym, now = d.get("symbol") or "", d.get("now") or time.time()
     segs = d.get("segments") or []
+    merged = not full and len(segs) > HOURLY_ABOVE
+    if merged:
+        segs = hourly(segs)
     kind = {"flat": "flat rate", "tou": "time of use", "dynamic": "market price"}.get(d.get("mode"), "")
     rows = [[("plain", " "), ("title", "Prices")]
             + ([("muted", f"  {kind} · {d.get('currency') or ''} per kWh")] if kind else [])]
@@ -530,6 +563,8 @@ def render_prices(d: dict, mode: str | None = None, cols: int = 64) -> str:
             rows.append([("plain", " "), ("muted", label), ("plain", "  "), ("money", on * n),
                          ("unlit", off * (bw - n)), ("plain", "  "),
                          ("money", price(s["rate"], sym).rjust(pw))] + tag)
+        if merged:
+            rows.append([("plain", " "), ("faint", "Hourly averages; pwr prices --full shows each price.")])
     for r in rows:
         while r and not r[-1][1].strip():
             r.pop()
@@ -646,12 +681,12 @@ def label_run(args, t0: float, t1: float) -> None:
         if args.tag:
             body["tags"] = ",".join(args.tag)
         write(args, f"/api/runs/{int(run['id'])}", body)
-        print(f"pwr: labelled run #{run['id']}", file=sys.stderr)
+        print(f"pwr: labelled run #{int(run['id'])}", file=sys.stderr)
     except urllib.error.HTTPError as exc:
         why = "needs an admin token (--token)" if exc.code in (401, 403) else f"HTTP {exc.code}"
         print(f"pwr: could not label the run: {why}", file=sys.stderr)
     except (OSError, ValueError, AttributeError, KeyError, SshError) as exc:
-        print(f"pwr: could not label the run ({exc})", file=sys.stderr)
+        print(f"pwr: could not label the run ({clean(exc)})", file=sys.stderr)
 
 
 def run_command(args) -> int:
@@ -693,6 +728,8 @@ def main() -> int:
     ap.add_argument("-w", "--watch", action="store_true", help="refresh until interrupted")
     ap.add_argument("-n", "--interval", type=float, default=2.0, help="watch interval (s)")
     ap.add_argument("--json", action="store_true", help="print the raw API payload")
+    ap.add_argument("--full", action="store_true",
+                    help="prices: one row per price segment, not per hour")
     ap.add_argument("--no-color", action="store_true", help="plain text, no escape codes")
     ap.add_argument("--color", action="store_true", help="force colour even when piped (less -R)")
     ap.add_argument("--url", default=default_url(), help="powermon base URL")
@@ -736,13 +773,13 @@ def main() -> int:
 
     def fail(text: str) -> int:
         # The mascot, dimmed: nothing is being read, so nothing is alive.
-        print(f" {paint([('faint', MASCOT[1][1])], emode)}  {text}", file=sys.stderr)
+        print(f" {paint([('faint', MASCOT[1][1])], emode)}  {clean(text)}", file=sys.stderr)
         return 1
 
     try:
         if args.command == ["prices"]:
             d = read(args, "/api/prices")
-            print(json.dumps(d, indent=2) if args.json else render_prices(d, mode, cols))
+            print(json.dumps(d, indent=2) if args.json else render_prices(d, mode, cols, args.full))
             return 0
         if args.json:
             print(json.dumps(read(args), indent=2))

@@ -17,9 +17,12 @@ fields they do not know. A breaking change bumps the API number.
 
 ## Access
 
-- Loopback clients need no token. Everyone else sends a key as the
-  `X-Powermon-Token` header (or the `powermon_token` cookie the dashboard sets).
-  A missing or wrong key gets `401`.
+- Loopback clients need no token, as long as the `Host` header names this
+  machine (an IP address, `localhost` or its host name): under any other name a
+  loopback request is treated like a remote one, which stops DNS rebinding.
+  Everyone else sends a key as the `X-Powermon-Token` header (or the
+  `powermon_token` cookie the dashboard sets). A missing or wrong key gets
+  `401`; a keyless loopback request under a foreign `Host` gets `403`.
 - Scopes: `read` sees everything except the secret URLs in `/api/settings` and
   cannot change anything. `admin` can also change settings. Routes marked
   `public` need no key at all: they hold nothing private.

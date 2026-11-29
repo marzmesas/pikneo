@@ -2,6 +2,8 @@
 # First start: write /data/config.toml from the example, bound to all interfaces,
 # with an access token. Later starts leave an existing config.toml untouched.
 set -eu
+# config.toml (the token), the database and its backups: owner only.
+umask 077
 
 CONFIG=/data/config.toml
 
@@ -10,6 +12,10 @@ if [ ! -e "$CONFIG" ]; then
         token="$POWERMON_TOKEN"
     else
         token=$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')
+        # Printed once, on the first start only, so the operator can find it.
+        # Whoever can read this container's log can run commands in it too,
+        # so this adds nobody; but a log shipped elsewhere carries it: set
+        # POWERMON_TOKEN instead if logs leave the host. See SECURITY.md.
         echo "powermon: generated access token: $token"
     fi
 

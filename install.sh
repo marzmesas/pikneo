@@ -75,6 +75,7 @@ if [ "$UPDATE" = 1 ]; then
     python3 - <<'EOF'
 import glob, os, sqlite3, time
 import powermon
+os.umask(0o077)   # the backup holds what the database holds: owner only
 cfg = powermon.load_config(powermon.HERE / "config.toml")
 db = os.path.expanduser(str(cfg["sampling"].get("db") or powermon.HERE / "powermon.db"))
 if not os.path.exists(db):
@@ -123,8 +124,9 @@ fi
 if [ -f config.toml ]; then
     echo "Keeping the existing config.toml"
 else
-    cp config.example.toml config.toml
-    chmod 600 config.toml   # it holds the token
+    # 0600 from the start, not chmod-ed after: it holds the token.
+    (umask 077 && cp config.example.toml config.toml)
+    chmod 600 config.toml   # cp keeps an existing file's mode; this one is new
     if [ "$LOCAL" = 0 ]; then
         token=$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')
         # First match only: [server] is the first section of the example.
