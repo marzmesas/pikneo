@@ -42,19 +42,28 @@ final class AppSettings: ObservableObject {
     }
 
     private let defaults: UserDefaults
+    private let store: TokenStore
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, store: TokenStore = SystemKeychain()) {
         self.defaults = defaults
+        self.store = store
         serverURLString = defaults.string(forKey: "serverURL") ?? ""
         format = MenuBarFormat(rawValue: defaults.string(forKey: "menuBarFormat") ?? "") ?? .watts
         notifyOnAlert = defaults.object(forKey: "notifyOnAlert") as? Bool ?? true
         refreshInterval = defaults.double(forKey: "refreshInterval") == 0
             ? 5
             : defaults.double(forKey: "refreshInterval")
+        // Before origin-keyed tokens, one entry per host belonged to the one
+        // configured server. Remember which origin that was (first launch only)
+        // so the migration hands the old token to it and to nothing else.
+        if let url = serverURL, let host = url.host, let origin = Origin.key(url),
+           defaults.string(forKey: "legacyTokenOrigin.\(host)") == nil {
+            defaults.set(origin, forKey: "legacyTokenOrigin.\(host)")
+        }
     }
 
     /// The one save path, shared by the Settings panel and pairing links. URL
-    /// first: the token is stored under the host of the current URL. A nil token
+    /// first: the token is stored under the origin of the current URL. A nil token
     /// leaves the stored one alone.
     func save(urlString: String, token newToken: String?) {
         if serverURLString != urlString { serverURLString = urlString }
@@ -82,10 +91,10 @@ final class AppSettings: ObservableObject {
         serverURL?.host.flatMap { defaults.string(forKey: "mac.\($0)") }
     }
 
-    /// Keychain account key: the host the token belongs to.
-    var tokenAccount: String { serverURL?.host ?? "default" }
+    /// Keychain account key: the origin the token belongs to.
+    var tokenAccount: String { serverURL.flatMap(Origin.key) ?? "default" }
 
-    /// Read the Keychain once per host, not once per poll: every read by an
+    /// Read the Keychain once per origin, not once per poll: every read by an
     /// ad-hoc-signed build can raise the macOS password prompt.
     private var tokenCache: (account: String, value: String?)?
 
@@ -93,12 +102,16 @@ final class AppSettings: ObservableObject {
         get {
             let account = tokenAccount
             if let tokenCache, tokenCache.account == account { return tokenCache.value }
-            let value = KeychainStore.token(account: account)
+            let value = serverURL.flatMap {
+                loadToken(for: $0,
+                          legacyOrigin: $0.host.flatMap { defaults.string(forKey: "legacyTokenOrigin.\($0)") },
+                          store: store)
+            }
             tokenCache = (account, value)
             return value
         }
         set {
-            KeychainStore.setToken(newValue, account: tokenAccount)
+            store.setToken(newValue, account: tokenAccount)
             tokenCache = (tokenAccount, newValue)
             NotificationCenter.default.post(name: .powermonSettingsChanged, object: nil)
         }

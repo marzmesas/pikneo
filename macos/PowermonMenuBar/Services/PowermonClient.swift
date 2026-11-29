@@ -5,6 +5,7 @@ enum ClientError: LocalizedError, Equatable {
     case badStatus(Int)
     case transport(String)
     case decoding(String)
+    case redirected
 
     var errorDescription: String? {
         switch self {
@@ -12,7 +13,29 @@ enum ClientError: LocalizedError, Equatable {
         case .badStatus(let code): return "Server returned HTTP \(code)"
         case .transport(let why):  return why
         case .decoding(let why):   return "Unexpected response: \(why)"
+        case .redirected:          return "The server redirected to another address"
         }
+    }
+}
+
+/// Never follow a redirect that leaves the origin (scheme + host + port): the
+/// request carries the token in a header and URLSession would re-send it. Only
+/// an identical origin passes, so http -> https and a port change are refused
+/// too; the 3xx itself is then returned and reported as `.redirected`.
+func redirectAllowed(from: URL, to: URL) -> Bool {
+    guard let origin = Origin.key(from) else { return false }
+    return origin == Origin.key(to)
+}
+
+private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let from = task.originalRequest?.url, let to = request.url,
+              redirectAllowed(from: from, to: to)
+        else { return completionHandler(nil) }
+        completionHandler(request)
     }
 }
 
@@ -42,7 +65,7 @@ final class PowermonClient {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: RedirectGuard())
         } catch {
             throw ClientError.transport(error.localizedDescription)
         }
@@ -50,6 +73,7 @@ final class PowermonClient {
         guard let http = response as? HTTPURLResponse else {
             throw ClientError.transport("Not an HTTP response")
         }
+        guard !(300..<400).contains(http.statusCode) else { throw ClientError.redirected }
         // Map 401 before decoding: the body is {"error": …}, not a Snapshot.
         guard http.statusCode != 401 else { throw ClientError.unauthorized }
         guard (200..<300).contains(http.statusCode) else {
