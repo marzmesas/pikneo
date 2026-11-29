@@ -98,6 +98,8 @@ tax_pct = 0
 g_per_kwh = 0
 
 [power]
+# On an Apple Silicon Mac (experimental) delete these two lines: unset, they
+# default to 6 W and 0.87, which suit a laptop and its adapter better.
 psu_efficiency = 0.90      # 80+ Gold at partial load ~0.89-0.92; wall = dc_power / efficiency
 baseline_w = 35.0          # DC draw of everything that is not CPU or GPU:
                            # motherboard, RAM, drives, fans, chipset, USB.
@@ -197,7 +199,7 @@ month_budget = 0           # this month's cost so far, in the tariff currency; o
 # training run open, and (if skip_if_logged_in) no pts/tty session in `who`.
 # [suspend]
 # after_idle_min = 0          # minutes; 0 = off
-# command = "systemctl suspend"
+# command = "systemctl suspend"   # default on macOS: "pmset sleepnow"
 # max_cpu_pct = 20
 # skip_if_logged_in = true
 

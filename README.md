@@ -136,6 +136,28 @@ is estimated from utilisation unless `/sys/class/powercap` is mounted (see the
 commented lines in `docker-compose.yml`); GPU readings need the NVIDIA runtime.
 GPU and RAPL passthrough are documented but untested on real hardware.
 
+### Running on a Mac (experimental)
+
+On an Apple Silicon Mac, run the daemon by hand; there is no service installer
+for macOS yet (`install.sh` refuses), so it stops when the terminal does:
+
+```sh
+python3 powermon.py config.toml     # or with no argument: built-in defaults
+```
+
+What is measured, without root: CPU and GPU power from the SoC's own energy
+counters (Apple's private IOReport API, the one `powermetrics` reads; a macOS
+update may break it, and the daemon then reports the power as unknown rather
+than guessing), with the neural engine and DRAM folded into the CPU figure; GPU
+load; CPU load, memory, disk, network, load average and uptime. Not read: CPU
+and GPU temperatures, clocks and fan, and the Wake-on-LAN address. The wall
+figure is still (CPU + GPU + baseline) / efficiency, with Mac defaults (6 W
+baseline, 0.87 adapter efficiency) unless `config.toml` sets them, so it is an
+estimate built from measured SoC power: calibrate it against a plug meter.
+`power.on_battery` says when a laptop is running on battery; energy is counted
+either way. Intel Macs are not supported (they lack these counters); `--demo`
+works on any Mac.
+
 ## Ways to look at it
 
 | Client | What it is |
@@ -788,7 +810,8 @@ the code paths imply, marked as such rather than claimed.
 | AMD GPU (`amdgpu` driver) | read from the driver's sysfs files: power, load, memory, temperature; **not verified on hardware**, fixture-tested only | no AMD hardware to hand |
 | Intel GPU | not read; treated as no GPU | not implemented |
 | NVIDIA MIG | reports the physical card; per-instance not attributed | untested, no MIG card to hand |
-| macOS, Windows, *BSD | not supported as a *host* (the menu bar app is a client) | — |
+| macOS on Apple Silicon | **experimental**: CPU and GPU power measured through IOReport (a private API, may break with a macOS update); wall power is an estimate | **yes** — M1 Pro, macOS 15 |
+| Intel Mac, Windows, *BSD | not supported as a *host* (the menu bar app is a client) | — |
 
 `nvidia-smi` is optional: NVML is used when present and is what the daemon
 prefers. On a host with no GPU and no readable RAPL, every term is modelled.

@@ -34,6 +34,7 @@ import shlex
 import ssl
 import json
 import os
+import platform
 import pwd
 import random
 import re
@@ -2741,7 +2742,7 @@ def setup_status(cfg: dict, overrides: dict, cpu_source: str | None = None) -> d
                          ("idle_w", "gpu_temp_c", "cpu_temp_c", "disk_pct", "month_budget")))
     p = cfg["power"]
     accuracy = bool(build_meter(cfg) is not None or p.get("calibrated")
-                    or (cpu_source == "rapl"
+                    or (cpu_source in ("rapl", "ioreport")
                         and (p["baseline_w"] != DEFAULTS["power"]["baseline_w"]
                              or p["psu_efficiency"] != DEFAULTS["power"]["psu_efficiency"])))
     steps = {"price": price, "alerts": alerts, "accuracy": accuracy}
@@ -3878,7 +3879,8 @@ class Monitor:
     # is a clock step (NTP correction, manual change), not scheduling jitter.
     CLOCK_STEP_S = 1.0
 
-    def __init__(self, cfg: dict, store: Store, cpu=None, gpu=None, system: dict | None = None):
+    def __init__(self, cfg: dict, store: Store, cpu=None, gpu=None, system: dict | None = None,
+                 demo: bool | None = None):
         self.cfg = cfg
         self.store = store
         # Readers and host facts can be injected: demo mode passes synthetic ones.
@@ -3890,9 +3892,10 @@ class Monitor:
         self.runs = RunTracker(cfg, store)
         self.mac = default_mac()          # once: the route does not change per request
         self.net = NetReader()
-        self.demo = bool(system)
+        self.demo = bool(system) if demo is None else demo
         self.system = {"mem": read_mem, "disk": self._disk, "net": self.net.sample,
-                       "load": loadavg, "uptime": uptime_s, "host": None, **(system or {})}
+                       "load": loadavg, "uptime": uptime_s, "host": None,
+                       "top": top_cpu_process, **(system or {})}
         self.latest: dict = {}
         self.recent: list[dict] = []       # in-memory ring for sparklines
         self.started = time.time()
@@ -4090,7 +4093,7 @@ class Monitor:
         detail = dict(row)
         detail["alert"] = self.alert.observe(
             now, total_w if gpu_known else None, busy,
-            lambda: f"CPU {util:.0f} %, GPU {row['gpu_util']:.0f} %. {top_cpu_process()}")
+            lambda: f"CPU {util:.0f} %, GPU {row['gpu_util']:.0f} %. {self.system['top']()}")
         disk = self.system["disk"]()
         for key, value in (("gpu_temp", gpu.get("temp")), ("cpu_temp", row["cpu_temp"]),
                            ("disk", disk["pct"])):
@@ -4611,10 +4614,12 @@ def health(monitor: Monitor, period_totals: dict, cfg: dict,
         issues.append({"level": "warn", "code": "mqtt_disconnected",
                        "message": "Not connected to the MQTT broker; readings are not "
                                   "being published."})
-    if monitor.cpu.source != "rapl":
+    if monitor.cpu.source not in ("rapl", "ioreport"):
         issues.append({"level": "info", "code": "cpu_estimated",
                        "message": "CPU power is modelled from utilisation, not measured "
                                   "(±20 W). See the README to enable RAPL."})
+    if isinstance(monitor.cpu, MacCpu):
+        issues += monitor.cpu.health_issues()
     return {
         "ok": sampling_ok and not any(i["level"] == "error" for i in issues),
         "last_sample_age_s": age,
@@ -4663,7 +4668,8 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
                   "modelled_w": latest.get("modelled_w"),
                   # meter minus model: what the configured baseline and PSU
                   # efficiency are getting wrong, in watts.
-                  "residual_w": latest.get("residual_w")},
+                  "residual_w": latest.get("residual_w"),
+                  **(monitor.cpu.power_fields() if isinstance(monitor.cpu, MacCpu) else {})},
         "cpu": {"pct": latest["cpu_pct"], "temp": latest["cpu_temp"],
                 "freq_mhz": latest.get("cpu_freq"), "load": latest.get("load"),
                 "cores": monitor.cpu.ncpu, "max_w": float(cfg["cpu"]["max_w"])},
@@ -6406,6 +6412,410 @@ def restore_command(cfg: dict, src: Path) -> int:
     return 0
 
 
+# =========================================================================== macOS (experimental)
+#
+# Apple Silicon only. main() picks the platform once and hands these readers to
+# Monitor through its existing cpu=/gpu=/system= injection points; no Linux code
+# path calls anything here. Removing this block and the darwin lines in main()
+# leaves Linux exactly as it was. Every ctypes call happens inside a method, so
+# importing this file on Linux loads nothing.
+
+IS_APPLE_SILICON = sys.platform == "darwin" and platform.machine() == "arm64"
+if sys.platform == "darwin":
+    # macOS's CLOCK_MONOTONIC keeps counting through sleep, as CLOCK_BOOTTIME does
+    # on Linux; time.monotonic does not, and would make every wake look like a
+    # clock step.
+    _BOOTTIME = time.CLOCK_MONOTONIC
+
+# Defaults for what config.toml does not set. The wall figure is still
+# (SoC watts + baseline) / efficiency so the ledger and the calibration helper
+# work unchanged, but a laptop's "baseline" is mostly its display: small, and
+# better calibrated than guessed. 0.87 is a typical USB-C adapter + charger.
+MAC_DEFAULTS = {"power": {"baseline_w": 6.0, "psu_efficiency": 0.87},
+                "cpu": {"idle_w": 1.0, "max_w": 40.0},
+                "suspend": {"command": "pmset sleepnow"}}   # only a default; never run unless configured
+
+# IOReport "Energy Model" channels observed on an Apple M1 Pro, macOS 15.7, all
+# in mJ unless noted (one-second deltas, idle vs 10 spinning processes vs a Metal
+# compute kernel):
+#   "CPU Energy"  = EACC_CPU + PACC0_CPU + PACC1_CPU (the per-cluster channels),
+#                   each of which = its per-core *_CPU<n> + *_CPM; ECPUDTL*/PCPUDTL*
+#                   split the same energy again. Idle 0.5 W, all cores busy 23 W.
+#   "GPU Energy" (nJ) = "GPU0" within 1 %; "GPU SRAM0" ~0. Idle 0 W, loaded 13.5 W.
+#   "ANE0", "DRAM0" (0.4-0.7 W idle); also ISP0, AVE0, MSR0, DCS0, AMCC0, and
+#   "PCIe Port <n> Energy" / "apciec<n> Energy" in uJ.
+# Mapping: CPU = "CPU Energy", else the sum of [EP]ACC<n>_CPU; GPU = "GPU Energy",
+# else GPU<n>; ANE<n> and DRAM<n> are folded into the CPU term (the model has no
+# slot for them, and the CPU term is the one that feeds the wall figure exactly
+# once). DCS/AMCC (memory fabric), ISP/AVE/MSR and PCIe stay inside the baseline:
+# whether DCS overlaps DRAM is undocumented, and counting both could double count.
+IOREPORT_UNITS = {"mJ": 1e-3, "uJ": 1e-6, "µJ": 1e-6, "nJ": 1e-9}
+_IOREPORT_PARTS = {"cpu": ("CPU Energy", re.compile(r"[EP]ACC\d*_CPU")),
+                   "gpu": ("GPU Energy", re.compile(r"GPU\d+")),
+                   "ane": (None, re.compile(r"ANE\d*")), "dram": (None, re.compile(r"DRAM\d*"))}
+
+
+def ioreport_watts(channels: dict, dt: float) -> dict | None:
+    """{cpu, gpu, ane, dram} watts from {channel name: (unit, energy delta)} over
+    dt steady seconds. A part with no readable channel is None, never 0."""
+    if not dt or dt <= 0:
+        return None
+    joules = {name: value * IOREPORT_UNITS[unit] for name, (unit, value) in channels.items()
+              if unit in IOREPORT_UNITS and isinstance(value, int) and value >= 0}
+    out = {}
+    for part, (aggregate, pattern) in _IOREPORT_PARTS.items():
+        if aggregate in joules:          # never the aggregate AND its parts
+            out[part] = joules[aggregate] / dt
+        else:
+            pieces = [j for n, j in joules.items() if pattern.fullmatch(n)]
+            out[part] = sum(pieces) / dt if pieces else None
+    return out
+
+
+def _cfunc(lib, name, restype, *argtypes):
+    # Every signature spelled out: an unset restype is a C int, which truncates a
+    # 64-bit pointer and crashes on the next call that uses it.
+    fn = getattr(lib, name)
+    fn.restype, fn.argtypes = restype, list(argtypes)
+    return fn
+
+
+class IOReport:
+    """The private IOReport API, unprivileged: one subscription to "Energy Model";
+    read() returns each channel's energy since the previous read. Raises OSError
+    or AttributeError when the library, a symbol or the group is missing."""
+    UTF8 = 0x08000100
+
+    def __init__(self):
+        P, P_ = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        io = ctypes.CDLL("/usr/lib/libIOReport.dylib")   # in the dyld cache, not on disk
+        u64 = ctypes.c_uint64
+        self._str = _cfunc(cf, "CFStringCreateWithCString", P, P, ctypes.c_char_p, ctypes.c_uint32)
+        self._cstr = _cfunc(cf, "CFStringGetCString", ctypes.c_bool, P, ctypes.c_char_p,
+                            ctypes.c_long, ctypes.c_uint32)
+        self._release = _cfunc(cf, "CFRelease", None, P)
+        self._get = _cfunc(cf, "CFDictionaryGetValue", P, P, P)
+        self._count = _cfunc(cf, "CFArrayGetCount", ctypes.c_long, P)
+        self._at = _cfunc(cf, "CFArrayGetValueAtIndex", P, P, ctypes.c_long)
+        copy = _cfunc(cf, "CFDictionaryCreateMutableCopy", P, P, ctypes.c_long, P)
+        channels_in = _cfunc(io, "IOReportCopyChannelsInGroup", P, P, P, u64, u64, u64)
+        subscribe = _cfunc(io, "IOReportCreateSubscription", P, P, P, P_, u64, P)
+        self._sample = _cfunc(io, "IOReportCreateSamples", P, P, P, P)
+        self._delta = _cfunc(io, "IOReportCreateSamplesDelta", P, P, P, P)
+        self._name = _cfunc(io, "IOReportChannelGetChannelName", P, P)
+        self._unit = _cfunc(io, "IOReportChannelGetUnitLabel", P, P)
+        self._value = _cfunc(io, "IOReportSimpleGetIntegerValue", ctypes.c_int64, P, ctypes.c_int32)
+        group = self._str(None, b"Energy Model", self.UTF8)
+        channels = channels_in(group, None, 0, 0, 0)
+        self._release(group)
+        if not channels:
+            raise OSError("IOReport has no Energy Model group")
+        mutable = copy(None, 0, channels)
+        self._release(channels)
+        self._subbed = ctypes.c_void_p()
+        self._sub = subscribe(None, mutable, ctypes.byref(self._subbed), 0, None)
+        self._release(mutable)
+        if not self._sub or not self._subbed:
+            raise OSError("IOReport subscription refused")
+        self._key = self._str(None, b"IOReportChannels", self.UTF8)
+        self._prev: tuple[int, float] | None = None
+
+    def _text(self, ref) -> str | None:
+        buf = ctypes.create_string_buffer(128)     # Get-rule strings: not ours to release
+        return buf.value.decode() if ref and self._cstr(ref, buf, 128, self.UTF8) else None
+
+    def read(self, now: float) -> tuple[dict, float] | None:
+        """({name: (unit, delta)}, seconds since the last read), or None on the
+        first read or any NULL from the API."""
+        cur = self._sample(self._sub, self._subbed, None)
+        if not cur:
+            return None
+        prev, self._prev = self._prev, (cur, now)
+        if prev is None:
+            return None
+        delta = self._delta(prev[0], cur, None)
+        self._release(prev[0])
+        if not delta:
+            return None
+        try:
+            arr, out = self._get(delta, self._key), {}
+            for i in range(self._count(arr) if arr else 0):
+                ch = self._at(arr, i)
+                out[self._text(self._name(ch))] = (self._text(self._unit(ch)), self._value(ch, 0))
+        finally:
+            self._release(delta)
+        return out, now - prev[1]
+
+
+def parse_pmset(text: str) -> bool | None:
+    """On battery from `pmset -g batt`: True, False, or None when unrecognised."""
+    m = re.search(r"drawing from '([^']+)'", text or "")
+    return None if not m else {"Battery Power": True, "AC Power": False}.get(m.group(1))
+
+
+def parse_netstat(text: str) -> tuple[int, int] | None:
+    """(rx, tx) bytes over every non-loopback interface in `netstat -ibn`. The
+    <Link#n> row is the one per interface; a row with no MAC has one column fewer,
+    so the byte counts are taken from the right."""
+    rx = tx = 0
+    seen = False
+    try:
+        for cols in (line.split() for line in (text or "").splitlines()[1:]):
+            if len(cols) >= 10 and cols[2].startswith("<Link#") and not cols[0].startswith("lo"):
+                rx, tx, seen = rx + int(cols[-5]), tx + int(cols[-2]), True
+    except ValueError:
+        return None
+    return (rx, tx) if seen else None
+
+
+def parse_ps_top(text: str) -> str:
+    """The alert line from `ps -Ao pcpu,comm -r` (busiest first). macOS ps reports
+    a decaying recent %CPU, not Linux's lifetime average, so one call is enough."""
+    for line in (text or "").splitlines()[1:]:
+        pct, _, comm = line.strip().partition(" ")
+        try:
+            value = float(pct)
+        except ValueError:
+            continue
+        if value <= 0:
+            return ""
+        return f"Busiest process: {os.path.basename(comm.strip())[:40]}, {value:.0f} % of a core."
+    return ""
+
+
+def _run_text(args: list[str]) -> str:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def mac_top_cpu_process() -> str:
+    return parse_ps_top(_run_text(["ps", "-Ao", "pcpu,comm", "-r"]))
+
+
+class MacHost:
+    """libSystem and IOKit calls for what /proc and /sys give on Linux. Each
+    returns its Linux twin's unknown value on failure."""
+
+    def __init__(self):
+        P, u32, size = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t
+        libc = ctypes.CDLL(None)
+        self._stats = _cfunc(libc, "host_statistics", ctypes.c_int, u32, ctypes.c_int, P,
+                             ctypes.POINTER(u32))
+        self._stats64 = _cfunc(libc, "host_statistics64", ctypes.c_int, u32, ctypes.c_int, P,
+                               ctypes.POINTER(u32))
+        self._sysctl = _cfunc(libc, "sysctlbyname", ctypes.c_int, ctypes.c_char_p, P,
+                              ctypes.POINTER(size), P, size)
+        self.port = _cfunc(libc, "mach_host_self", u32)()   # once: each call adds a port right
+        self.page = os.sysconf("SC_PAGESIZE")
+        self._gpu = None
+        try:
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+            match = _cfunc(iokit, "IOServiceMatching", P, ctypes.c_char_p)
+            service = _cfunc(iokit, "IOServiceGetMatchingService", u32, u32, P)(
+                0, match(b"IOAccelerator"))       # consumes the matching dictionary
+            mk = _cfunc(cf, "CFStringCreateWithCString", P, P, ctypes.c_char_p, u32)
+            if service:      # (property, key, number reader, releaser), kept for the process
+                self._gpu = (service, mk(None, b"PerformanceStatistics", IOReport.UTF8),
+                             mk(None, b"Device Utilization %", IOReport.UTF8),
+                             _cfunc(iokit, "IORegistryEntryCreateCFProperty", P, u32, P, P, u32),
+                             _cfunc(cf, "CFDictionaryGetValue", P, P, P),
+                             _cfunc(cf, "CFNumberGetValue", ctypes.c_bool, P, ctypes.c_int, P),
+                             _cfunc(cf, "CFRelease", None, P))
+        except (OSError, AttributeError):
+            pass
+
+    def sysctl(self, name: str, ctype):
+        value = ctype()
+        size = ctypes.c_size_t(ctypes.sizeof(value))
+        ok = self._sysctl(name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) == 0
+        return value if ok else None
+
+    def chip(self) -> str | None:
+        raw = self.sysctl("machdep.cpu.brand_string", ctypes.c_char * 128)
+        return (raw.value.decode(errors="replace").strip() or None) if raw else None
+
+    def cpu_ticks(self) -> tuple[int, int] | None:
+        """(busy, total) ticks since boot: HOST_CPU_LOAD_INFO is user, system, idle, nice."""
+        ticks, count = (ctypes.c_uint32 * 4)(), ctypes.c_uint32(4)
+        if self._stats(self.port, 3, ticks, ctypes.byref(count)) != 0:
+            return None
+        return ticks[0] + ticks[1] + ticks[3], sum(ticks)
+
+    def mem(self) -> dict:
+        """Used = active + wired + compressed pages (vm_stat's view; HOST_VM_INFO64
+        is 38 32-bit words, compressor_page_count is word 32)."""
+        info, count = (ctypes.c_uint32 * 38)(), ctypes.c_uint32(38)
+        total = self.sysctl("hw.memsize", ctypes.c_uint64)
+        if not total or self._stats64(self.port, 4, info, ctypes.byref(count)) != 0:
+            return {"total_gib": 0.0, "used_gib": 0.0, "pct": 0.0}
+        gib = 1024 ** 3
+        used = min(total.value, (info[1] + info[3] + info[32]) * self.page)
+        return {"total_gib": total.value / gib, "used_gib": used / gib,
+                "pct": 100.0 * used / total.value}
+
+    def uptime(self) -> float:
+        boot = self.sysctl("kern.boottime", ctypes.c_int64 * 2)    # struct timeval
+        return max(0.0, time.time() - boot[0]) if boot else 0.0
+
+    def gpu_util(self) -> float | None:
+        if self._gpu is None:
+            return None
+        service, prop, key, create, get, number, release = self._gpu
+        stats = create(service, prop, None, 0)
+        if not stats:
+            return None
+        try:
+            value = ctypes.c_int64()
+            ref = get(stats, key)
+            return float(value.value) if ref and number(ref, 4, ctypes.byref(value)) else None
+        finally:
+            release(stats)
+
+
+class MacCpu:
+    """Stands in for CpuReader. power() takes the one IOReport reading per sample;
+    MacGpu reads its share of the same reading, so CPU and GPU cover one interval."""
+    packages = 1
+    FAILS_FOR_ISSUE = 3
+    BATTERY_EVERY_S = 30.0
+
+    def __init__(self, cfg: dict, host: MacHost, ioreport=None):
+        self.cfg, self.host, self.ncpu = cfg, host, os.cpu_count() or 1
+        try:
+            self.ioreport = ioreport or IOReport()
+            self.ioreport.read(steady_clock())       # prime, so the first sample has a delta
+        except (OSError, AttributeError):
+            self.ioreport = None
+        self.source = "ioreport" if self.ioreport else "estimated"
+        self.watts: dict | None = None
+        self.fails = 0
+        self._ticks: tuple[int, int] | None = None
+        self._battery: tuple[float, bool | None] | None = None
+
+    def util(self) -> float:
+        ticks = self.host.cpu_ticks()
+        if ticks is None:
+            return 0.0                                # as CpuReader does without /proc/stat
+        prev, self._ticks = self._ticks, ticks
+        if prev is None or ticks[1] <= prev[1]:
+            return 0.0
+        return max(0.0, min(100.0, 100.0 * (ticks[0] - prev[0]) / (ticks[1] - prev[1])))
+
+    def power(self, util_pct: float, now: float) -> float:
+        try:
+            got = self.ioreport.read(now) if self.ioreport else None
+            self.watts = ioreport_watts(*got) if got else None
+        except Exception:        # a private API: whatever it does, the sampler keeps going
+            self.watts = None
+        if not self.watts or self.watts["cpu"] is None:
+            # MacGpu then reports an error, so this interval's total is unknown and
+            # books no energy; the estimate only keeps the live CPU figure a number.
+            self.watts, self.fails = None, self.fails + (self.ioreport is not None)
+            return CpuReader._estimate(self, util_pct)
+        self.fails = 0
+        return self.watts["cpu"] + (self.watts["ane"] or 0.0) + (self.watts["dram"] or 0.0)
+
+    def temp(self) -> None:
+        return None              # no stable unprivileged source
+
+    @staticmethod
+    def freq_mhz() -> None:
+        return None
+
+    def on_battery(self) -> bool | None:
+        now = steady_clock()
+        if self._battery is None or now - self._battery[0] >= self.BATTERY_EVERY_S:
+            self._battery = (now, parse_pmset(_run_text(["pmset", "-g", "batt"])))
+        return self._battery[1]
+
+    def power_fields(self) -> dict:
+        """Extra keys for /api/now's power object, macOS only."""
+        return {"on_battery": self.on_battery(),
+                "source_detail": "IOReport energy counters; the CPU figure includes the "
+                                 "neural engine (ANE) and DRAM"}
+
+    def health_issues(self) -> list[dict]:
+        issues = [{"level": "info", "code": "wall_estimated_macos",
+                   "message": "On macOS the wall figure is an estimate built from the SoC's "
+                              "measured power (CPU, GPU, neural engine, DRAM) plus a baseline "
+                              "for the display and the rest; a [meter] or calibration makes "
+                              "it closer."}]
+        if self.fails >= self.FAILS_FOR_ISSUE:
+            issues.append({"level": "warn", "code": "ioreport_failing",
+                           "message": f"IOReport energy readings have failed {self.fails} times "
+                                      "in a row; those intervals are not counted."})
+        if self.on_battery():
+            issues.append({"level": "info", "code": "on_battery",
+                           "message": "Running on battery: the machine is not drawing from "
+                                      "the wall right now. Energy is still counted."})
+        return issues
+
+
+class MacGpu:
+    """Stands in for GpuReader: the SoC's GPU as one device. Unified memory has no
+    separate GPU memory; temperature, fan and clock are not readable unprivileged."""
+    nvidia, source, power_limit, fail_count = False, "ioreport", None, 0
+
+    def __init__(self, cfg: dict, cpu: MacCpu, host: MacHost):
+        self.enabled = bool(cfg["gpu"]["enabled"])
+        self.cpu, self.host = cpu, host
+        chip = host.chip()
+        self.name = f"{chip} GPU" if chip else "Apple GPU"
+
+    def close(self) -> None:
+        pass
+
+    def sample(self) -> dict:
+        if not self.enabled:
+            return {"present": False}
+        watts = self.cpu.watts
+        if watts is None or watts["gpu"] is None:
+            return {"present": True, "error": True}
+        dev = {"index": 0, "name": self.name, "power_w": watts["gpu"],
+               "util": self.host.gpu_util(), "mem_used": None, "mem_total": None,
+               "temp": None, "fan": None, "clock_mhz": None, "limit_w": None}
+        out = aggregate_gpus([dev])
+        out.update(present=True, devices=[dev], procs=[])
+        return out
+
+
+class MacNet:
+    """Like NetReader, from `netstat -ibn` (about 4 ms on an M1 Pro); None, not 0,
+    when the counters cannot be read."""
+
+    def __init__(self, run=_run_text):
+        self._run, self._prev = run, None
+
+    def sample(self, now: float) -> dict:
+        counters = parse_netstat(self._run(["netstat", "-ibn"]))
+        prev, self._prev = self._prev, (now, *counters) if counters else None
+        if counters is None or prev is None or now <= prev[0]:
+            return {"rx_mbps": None, "tx_mbps": None}
+        dt = now - prev[0]
+        return {"rx_mbps": max(0.0, (counters[0] - prev[1]) * 8 / 1e6 / dt),
+                "tx_mbps": max(0.0, (counters[1] - prev[2]) * 8 / 1e6 / dt)}
+
+
+def mac_readers(cfg: dict) -> dict:
+    """Monitor's keyword arguments on Apple Silicon."""
+    host = MacHost()
+    cpu = MacCpu(cfg, host)
+    return {"cpu": cpu, "gpu": MacGpu(cfg, cpu, host), "demo": False,
+            "system": {"mem": host.mem, "net": MacNet().sample, "uptime": host.uptime,
+                       "load": lambda: list(os.getloadavg()), "top": mac_top_cpu_process}}
+
+
+
+def platform_readers(cfg: dict) -> dict:
+    """Chosen once at startup: the macOS readers on Apple Silicon, nothing (the
+    Linux defaults) everywhere else."""
+    return mac_readers(cfg) if IS_APPLE_SILICON else {}
+
+
 def main() -> int:
     # Everything this process creates -- database, backups, keys, settings --
     # is for its owner only. The systemd unit sets the same; this covers a
@@ -6490,6 +6900,10 @@ def main() -> int:
         Handler.peers = PeerPoller(peer_list, poll_s, peer_timeout)
         Handler.peers.start()
 
+    if sys.platform == "darwin" and not IS_APPLE_SILICON:
+        print("powermon: Intel Macs are not supported as a monitored host; only Apple "
+              "Silicon is (experimental). --demo still works.", file=sys.stderr, flush=True)
+        return 2
     db_path = database_path(cfg)
     try:
         store = Store(db_path)
@@ -6497,7 +6911,14 @@ def main() -> int:
         # No storage means no history and no totals: refuse rather than run hollow.
         print(f"powermon: cannot use the database {db_path}: {exc}", file=sys.stderr, flush=True)
         return 2
-    monitor = Monitor(cfg, store)
+    if IS_APPLE_SILICON:
+        # Only on the path that runs the daemon, so --check and the like (and tests
+        # that call main in-process) leave the Linux defaults alone. Read again so
+        # what config.toml does not set takes the Mac value.
+        for section, values in MAC_DEFAULTS.items():
+            DEFAULTS[section].update(values)
+        cfg = load_config(cfg_path)
+    monitor = Monitor(cfg, store, **platform_readers(cfg))
 
     monitor.sample_once()  # prime deltas so the first HTTP hit has real data
     sampler = threading.Thread(target=monitor.run, name="sampler", daemon=True)
@@ -6525,7 +6946,8 @@ def main() -> int:
         Handler.tls = True
         scheme = "https"
 
-    src = "RAPL (measured)" if monitor.cpu.source == "rapl" else "utilisation model (estimated)"
+    src = {"rapl": "RAPL (measured)", "ioreport": "IOReport (measured, experimental)"}.get(
+        monitor.cpu.source, "utilisation model (estimated)")
     named = [k["name"] for k in Handler.keys]
     print(f"powermon: {scheme}://{host}:{port}  db={db_path}"
           + (f"  keys: {', '.join(named)}" if named else "  (loopback only)"), flush=True)

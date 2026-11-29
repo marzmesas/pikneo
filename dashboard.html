@@ -1265,9 +1265,11 @@ function renderStrip(d) {
   const many = (g.count || 1) > 1;
   if (g.present) {
     instrument(m, many ? "GPU load (busiest)" : "GPU load", fmt.w(g.util), "%",
-      `${fmt.w(g.clock_mhz)} MHz`, g.util || 0, "--gpu");
-    instrument(m, "GPU temp", fmt.w(g.temp), "°C", `fan ${fmt.w(g.fan)}%`);
-    instrument(m, many ? "GPU memory (total)" : "GPU memory", fmt.n1((g.mem_used || 0) / 1024), "GiB",
+      g.clock_mhz != null ? `${fmt.w(g.clock_mhz)} MHz` : "", g.util || 0, "--gpu");
+    // Unknown, not zero: a GPU with no temperature sensor or no memory of its own
+    // (Apple's unified memory) gets no panel rather than a 0.
+    if (g.temp != null || g.fan != null) instrument(m, "GPU temp", fmt.w(g.temp), "°C", `fan ${fmt.w(g.fan)}%`);
+    if (g.mem_total != null) instrument(m, many ? "GPU memory (total)" : "GPU memory", fmt.n1((g.mem_used || 0) / 1024), "GiB",
       `of ${fmt.n1((g.mem_total || 0) / 1024)} GiB`, 100 * (g.mem_used || 0) / (g.mem_total || 1), "--gpu", true);
   }
   instrument(m, "CPU", fmt.n1(cpu.pct), "%",
@@ -1461,7 +1463,8 @@ function renderLive(d) {
   $("demo-badge").hidden = !meta.demo;
   $("setup-demo").hidden = !meta.demo;
   $("host").textContent = (meta.host || "-") + " · up " + fmt.dur(meta.uptime_s);
-  $("cpu-src").textContent = P.source === "rapl" ? "CPU measured (RAPL)" : "CPU estimated from load";
+  $("cpu-src").textContent = P.source === "rapl" ? "CPU measured (RAPL)"
+    : P.source === "ioreport" ? "SoC measured (IOReport)" : "CPU estimated from load";
   $("tariff-pill").textContent = NO_TARIFF || meta.rate == null
     ? "no tariff set"
     : `${SYM}${+meta.rate.toFixed(4)}/kWh`
@@ -1477,6 +1480,7 @@ function renderLive(d) {
 
   const formula = `(CPU + GPU + ${fmt.w(meta.baseline_w)} W baseline) ÷ ${meta.psu_efficiency} PSU efficiency`;
   const cpuNote = P.source === "rapl" ? "read from the RAPL energy counter"
+    : P.source === "ioreport" ? "read from the SoC's IOReport energy counters and include the neural engine and DRAM"
     : "estimated from utilisation (see README to enable RAPL)";
   $("model-note").textContent = P.wall_source === "meter"
     ? `Wall power is read from the configured meter. The model, ${formula}, only splits it between `
@@ -1484,7 +1488,8 @@ function renderLive(d) {
     : `Wall power = ${formula}. GPU watts come from the card's own sensor; CPU watts are ${cpuNote}; `
       + (meta.calibrated
         ? `the baseline and PSU efficiency were calibrated against a meter on ${meta.calibrated}, so the total is a close estimate, not a metered reading.`
-        : `the baseline and PSU efficiency are configured constants, so the total is a close estimate, not a metered reading. Calibrate them against a plug meter in Settings, Accuracy.`);
+        : `the baseline and PSU efficiency are configured constants, so the total is a close estimate, not a metered reading. Calibrate them against a plug meter in Settings, Accuracy.`)
+      + (P.source === "ioreport" ? " On macOS the wall figure is an estimate built from the SoC's measured power; a laptop's display and battery are outside it." : "");
   if ($("settings").open) showIdleAuto();
 }
 
@@ -2642,7 +2647,7 @@ const SETUP_STEPS = [
     todo: () => "No alert is set: nothing will tell you if the machine burns power doing nothing.",
     done: "An alert is set." },
   { key: "accuracy", tab: "tab-accuracy", label: "Accuracy", button: "Improve accuracy",
-    todo: () => NOW && NOW.power && NOW.power.source === "rapl"
+    todo: () => NOW && NOW.power && (NOW.power.source === "rapl" || NOW.power.source === "ioreport")
       ? "The wall figure uses default constants for the baseline and PSU efficiency."
       : "CPU power is estimated (±20 W) and the wall figure uses default constants.",
     done: "The wall figure is measured or calibrated." },

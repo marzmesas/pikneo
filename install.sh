@@ -29,7 +29,11 @@ USER=${USER:-$(id -un)}
 
 die() { echo "install: $*" >&2; exit 1; }
 
-[ "$(uname -s)" = Linux ] || die "powermon runs on Linux only (the Mac app is a client of it)"
+case "$(uname -s)" in
+  Linux) ;;
+  Darwin) die "no service installer for macOS yet: on an Apple Silicon Mac run 'python3 powermon.py config.toml' by hand (experimental; see README, Running on a Mac)" ;;
+  *) die "powermon runs on Linux, or by hand on an Apple Silicon Mac (the Mac app is a client of it)" ;;
+esac
 command -v python3 >/dev/null || die "python3 not found"
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "python 3.10 or newer is required"
 systemctl --user show-environment >/dev/null 2>&1 \
