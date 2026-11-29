@@ -70,6 +70,7 @@ class DemoServer(unittest.TestCase):
         status, ctype, body = get(self.base + "/")
         self.assertEqual((status, ctype.split(";")[0]), (200, "text/html"))
         self.assertIn(b"DEMO DATA", body)
+        self.assertIn(b'<link rel="manifest" href="manifest.webmanifest">', body)
         now = self.json("/api/now")
         self.assertTrue(now["meta"]["demo"])
         self.assertEqual(now["meta"]["host"], "demo-server")

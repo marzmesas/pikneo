@@ -185,6 +185,13 @@ temp_after_min = 5         # a temperature must stay above its limit this long
 disk_pct = 0               # disk usage percent; alerts immediately
 month_budget = 0           # this month's cost so far, in the tariff currency; once per month
 
+# A summary push of what the machine cost: "off", "weekly" or "monthly". Goes to
+# ntfy_url / webhook_url above, once per period, never repeated by a restart; a
+# daemon that was off at the hour sends it at its next start within 24 h.
+# digest = "off"
+# digest_weekday = 0       # weekly only: 0 = Monday ... 6 = Sunday (monthly: the 1st)
+# digest_hour = 8          # 0-23, local time
+
 # Put the machine to sleep when it has done nothing for a while. Off by default.
 # All of these must hold continuously: GPU idle, CPU under max_cpu_pct, no
 # training run open, and (if skip_if_logged_in) no pts/tty session in `who`.

@@ -2,10 +2,19 @@
 <html lang="en" data-theme="">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>powermon</title>
 <link rel="icon" id="favicon" href="data:,">
+<!-- Add to Home Screen. Relative URLs, so a reverse proxy's path prefix keeps working. -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="theme-color" content="#edf2ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0b1310" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="powermon">
 <style>
   /* ================================================================ tokens
      Colour means one thing each, everywhere:
@@ -84,6 +93,9 @@
   * { box-sizing: border-box; }
   body {
     margin: 0; padding: 18px 20px 56px;
+    /* Standalone on a phone: keep clear of the notch and the home indicator. */
+    padding: max(18px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+             max(56px, calc(env(safe-area-inset-bottom) + 24px)) max(20px, env(safe-area-inset-left));
     background: var(--ground); color: var(--ink);
     font: var(--fs-md)/1.5 var(--sans);
     -webkit-font-smoothing: antialiased;
@@ -459,7 +471,9 @@
     .two { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 560px) {
-    body { padding: 12px 12px 40px; }
+    body { padding: 12px 12px 40px;
+           padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+                    max(40px, calc(env(safe-area-inset-bottom) + 24px)) max(12px, env(safe-area-inset-left)); }
     .wrap { gap: 12px; }
     .panel { padding: 13px 14px; }
     .hero { padding: 14px 14px 14px; }
@@ -625,6 +639,26 @@ model = "model-id"</pre>
         <div class="field"><span class="lrow"><label for="f-budget">Monthly budget</label></span>
           <input id="f-budget" type="number" step="any" min="0" data-key="alerts.month_budget">
           <span class="hint">One push the first time a month's cost passes it.</span></div>
+        <div class="field"><span class="lrow"><label for="f-digest">Digest</label></span>
+          <select id="f-digest" data-key="alerts.digest">
+            <option value="off">Off</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+          </select>
+          <span class="hint">One push saying what the week or month just ended cost.</span></div>
+        <div class="field"><span class="lrow"><label for="f-digestday">Digest day</label></span>
+          <select id="f-digestday" data-key="alerts.digest_weekday" data-num>
+            <option value="0">Monday</option><option value="1">Tuesday</option><option value="2">Wednesday</option>
+            <option value="3">Thursday</option><option value="4">Friday</option><option value="5">Saturday</option>
+            <option value="6">Sunday</option>
+          </select>
+          <span class="hint">Weekly only. A monthly digest goes out on the 1st.</span></div>
+        <div class="field"><span class="lrow"><label for="f-digesthour">Digest hour (0 to 23)</label></span>
+          <input id="f-digesthour" type="number" step="1" min="0" max="23" data-key="alerts.digest_hour">
+          <span class="hint">Local time. If the machine was off then, it is sent at the next start within a day.</span></div>
+        <div class="field"><span class="lrow">Try it</span>
+          <div><button type="button" id="digest-test">Send a test digest now</button></div>
+          <span class="hint" id="digest-test-out" aria-live="polite">Needs an ntfy or webhook URL, saved first. Once a minute at most.</span></div>
         <div class="field"><span class="lrow"><label for="f-ntfy">ntfy topic URL</label></span>
           <input id="f-ntfy" type="url" data-key="alerts.ntfy_url" placeholder="https://ntfy.sh/your-topic">
           <span class="hint">Where pushes go. Anyone with the URL can read them.</span></div>
@@ -2334,7 +2368,7 @@ async function peekSettings() {
 
 function inputValue(inp) {
   if (inp.type === "checkbox") return inp.checked;
-  if (inp.type === "number") return inp.value === "" ? 0 : Number(inp.value);
+  if (inp.type === "number" || inp.dataset.num) return inp.value === "" ? 0 : Number(inp.value);
   return inp.value.trim();
 }
 function savedValue(key) {
@@ -2360,6 +2394,13 @@ function showIdleAuto() {
     : a.learning ? `Learning: ${a.learning.have} of ${a.learning.need} idle hours seen. The alert is off until then.`
     : a.auto && a.threshold_w > 0 ? `Learned: the alert level is now ${fmt.w(a.threshold_w)} W.`
     : "The level is learned once the setting is saved.";
+}
+
+/* The digest day only means something for a weekly digest, the hour for any. */
+function showDigest() {
+  const mode = $("f-digest").value;
+  $("f-digestday").disabled = mode !== "weekly";
+  $("f-digesthour").disabled = mode === "off";
 }
 
 function setReadOnly(why) {
@@ -2388,6 +2429,7 @@ function fillSettings(p) {
   });
   showMode();
   showIdleAuto();
+  showDigest();
   setReadOnly(p.editable ? null : (p.redacted && p.redacted.length
     ? "Read-only: this key cannot change settings (it needs admin scope)."
     : "Read-only: changing settings from the web is turned off on the server."));
@@ -2458,6 +2500,18 @@ $("settings-btn").addEventListener("click", async () => {
 $("set-cancel").addEventListener("click", () => dlg.close());
 $("f-mode").addEventListener("change", showMode);
 $("f-idleauto").addEventListener("change", showIdleAuto);
+$("f-digest").addEventListener("change", showDigest);
+$("digest-test").addEventListener("click", async () => {
+  const out = $("digest-test-out");
+  out.textContent = "Sending…";
+  try {
+    // Same two headers as a settings write: they force a CORS preflight.
+    const r = await fetch("api/digest/test", { method: "POST", cache: "no-store", body: "{}",
+      headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" } });
+    const p = await r.json().catch(() => ({}));
+    out.textContent = r.ok ? `Sent: ${p.title}` : (p.error || `The server returned HTTP ${r.status}.`);
+  } catch (e) { out.textContent = "Cannot reach powermon."; }
+});
 $("set-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const body = {};

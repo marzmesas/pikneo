@@ -136,6 +136,7 @@ GPU and RAPL passthrough are documented but untested on real hardware.
 |---|---|
 | **Web dashboard** | served by powermon itself; the full view, including history |
 | **`pwr`** | terminal readout in the dashboard's colours: `pwr` (snapshot), `pwr -w` (live), `pwr --json`, `pwr run -- <command>` ([prices one command](#training-runs)). `--no-color` (or `NO_COLOR`, or piping) gives plain text; `--color` forces colour for `less -R`. For a remote instance set `POWERMON_TOKEN` or pass `--token`. `pwr --host my-server` reads a server over ssh, as if `pwr` had been run on it: no token and no open port needed |
+| **On your phone** | the dashboard is a web app: open it in the phone's browser and choose *Add to Home Screen* (Safari: Share, then Add to Home Screen; Chrome: menu, Install app). It opens full screen with the powermon icon. The manifest and icons are served without a token, since a browser may fetch them without the cookie; everything else still needs one. There is no offline mode: it needs the daemon to be reachable, as the dashboard does |
 | **macOS menu bar app** | wall watts in the menu bar, and a panel with meters, totals, the run in progress, active alerts and GPU processes. See [`macos/`](macos/README.md) |
 
 Plain-text output of `pwr --no-color`:
@@ -439,6 +440,21 @@ dashboard, and the menu bar app's icon turns yellow.
 ```sh
 curl -d "powermon test" https://ntfy.sh/<your-topic>     # check delivery
 ```
+
+### Weekly digest
+
+`alerts.digest = "weekly"` (or `"monthly"`) sends one low-priority push saying
+what the machine cost: energy and cost, the idle share, the number of runs and
+their hours, the most expensive run, the peak draw, the change on the period
+before, CO2 when `carbon.g_per_kwh` is set, and the coverage when it fell below
+99 %. Without a tariff it reports energy only. `digest_weekday` (0 = Monday)
+and `digest_hour` (local, 8 by default) say when; a week is the seven days
+before that day, a month is the calendar month before the 1st. It goes out once
+per period, and a restart does not repeat it. If the daemon was off at the
+hour, it is sent at the next start within the following 24 hours and skipped
+after that. `GET /api/digest` shows the last completed period without waiting,
+and Settings, Alerts has a button that pushes it marked "(test)" (once a
+minute at most, and without affecting the schedule). The demo never sends.
 
 ## Sleeping when idle
 
@@ -756,26 +772,24 @@ prefers. On a host with no GPU and no readable RAPL, every term is modelled.
 
 ## API
 
+The full list, with parameters and example responses, is in
+[docs/api.md](docs/api.md). It is generated from the daemon's own route table
+(`python3 powermon.py --api-docs`), and `GET /api` returns the same table as
+JSON. Every response carries `X-Powermon-Api: 1`. Within an API version fields
+are only added, never removed or retyped; a breaking change bumps the number.
+
+The routes most used:
+
 | Endpoint | Returns |
 |---|---|
-| `GET /api/now` | current sample, period totals, 3-minute sparklines, metadata. `gpu.*` is the host aggregate across every card; `gpu.devices[]` carries each one separately |
-| `GET /api/runs?limit=50` (`&format=csv` for CSV; `&tag=x`, `&q=text` filter) | training runs, newest first: `id`, `start`, `end` (null while running), `seconds`, `kwh`, `cost`, `peak_w`, `avg_w`, `name`, `user`, `container`, `cmd`, `label`, `tags` (list), `running`. `/api/now` also carries the open one as `run`, and `gpu.procs[]` gains `user`, `container`, `cmd` |
-| `GET /api/runs/summary?days=30&by=user` | energy, cost, run count and hours per `user`, `container` or `name` over `days` (1 to 365), by cost, with a `total`; runs without a value form a row with `key: null` |
-| `POST /api/runs/<id>` | `{"label": "...", "tags": "a, b"}` (either key): admin scope and the settings write guards; returns the run; 404 for an unknown id |
-| `GET /api/prices?hours=36` (1-72) | the price per kWh over the coming hours, as far as it is known: `mode`, `varies`, `currency`, `symbol`, `now`, `known_until` (where a day-ahead series ends; null for a schedule), `current_rate`, `fallback` (true while a dynamic source is unreachable: then no segments), `segments[]` of `{start, end, rate}` (contiguous, merged, rates exactly as billed), `min`, `max`, `source`, and `typical` (`{hours, watts, runs}` from the median of the last 20 closed runs of at least 10 minutes, or null with fewer than 3) |
-| `GET /api/prices/plan?hours=H&watts=W[&within=N][&deadline=TS]` | the cheapest start for a continuous job of H hours (0.25-72) at W watts (10-20000) inside the known outlook: `start_now`, `best` and `worst` as `{start, end, cost}`, `saving`, `saving_pct`, `kwh`, `until`, `energy_only: true`. When no plan makes sense, `reason` says why: `flat`, `outlook_too_short`, `window_too_short` (the `within`/`deadline` limit) or `no_tariff`. A bad parameter is a 400 with an `error` message |
-| `GET /api/peers` | this machine first, then each configured peer: `name`, `self`, `ok`, `error`, `age_s`, `url`, `total_w`, `cost_per_h`, `busy`, `today_cost`, `month_cost`, `month_kwh`, `symbol` (null while a peer has never answered); `total` sums the reachable ones, with `mixed_currency` and null cost sums when currencies differ |
-| `GET /api/history?range=24h\|7d\|30d\|90d` (`&format=csv` for CSV) | time series (24 h = 5-min averages from raw samples; longer = hourly totals) |
-| `GET /healthz` | the same `health` block as `/api/now`: `ok`, `last_sample_age_s`, `coverage_today`, the live CPU/GPU sources, and an `issues` list at `error` / `warn` / `info` |
-| `GET /api/settings` | the settings the dashboard can change: `{"values": {section: {key: value}}, "overridden": ["tariff.rate", …], "editable": bool, "redacted": [...]}`. A `read` key gets the ntfy and webhook URLs as `""`, listed in `redacted` |
-| `POST /api/settings` | partial update, e.g. `{"tariff": {"rate": 0.31}}`. Admin only; requires `Content-Type: application/json` and `X-Powermon-Write: 1`, and refuses a cross-origin `Origin`. The whole resulting configuration is validated before anything is saved; errors are `400 {"error": "..."}` naming the key. Returns the new `GET` payload |
-| `DELETE /api/settings?key=tariff.rate` | drops one override so the `config.toml` value applies again. Same rules as `POST` |
-| `GET /api/calibration` | what the Accuracy helper needs, averaged over the last 30 s: `cpu_w`, `gpu_w`, `wall_w`, `modelled_w`, `baseline_w`, `psu_efficiency`, `busy`, `cpu_source`, `samples`, `meter` (a `[meter]` is configured); the watts are `null` with no samples. Same access as `/api/now` |
-| `POST /api/calibration` | body `{"idle": {cpu_w, gpu_w, wall_w}, "load": {...} or null}`. Returns the proposal `{baseline_w, psu_efficiency, warnings, modelled_idle_w, current}` and saves nothing. Admin only, same guards as `POST /api/settings` |
-| `GET /api/settings` → `contract` | for an admin, whether the [contract reader](#from-your-contract) can run: `{"llm": bool, "host", "model", "local": bool, "pdf": "pdftotext"\|"pypdf"\|null}`; `null` for a `read` key |
-| `POST /api/contract/text` | body: the PDF (`Content-Type: application/pdf`, up to 10 MiB). Returns the redacted text, extracted on this machine: `{"text", "chars" (before the 60,000-character cut), "truncated", "redactions": {"iban", "bic", "email", "phone", "number"}, "extractor"}`. `422` when there is no text layer or no extractor. Same guards as `POST /api/settings` |
-| `POST /api/contract/analyse` | body: `{"text": "..."}` (up to 60,000 characters). Sends the text to the `[llm]` endpoint and returns a proposal that is not saved: `{"proposal": {"tariff": {...}}, "evidence": [{"key", "value", "from", "quote"}], "warnings", "model", "host"}`. `409` when no model is configured, `429` while another analysis runs or after six in a minute, `502`/`504` when the model fails. Same guards as `POST /api/settings` |
-| `GET /metrics` | the figures from `/api/now` in Prometheus text format. Needs the token like `/api/*`, except from loopback (see below) |
+| `GET /api/now` | current sample, period totals, sparklines, metadata |
+| `GET /api/history?range=24h\|7d\|30d\|90d` | time series for charts (`&format=csv` for CSV) |
+| `GET /api/runs` | training runs with energy and cost (`&format=csv`, `&tag=`, `&q=`) |
+| `GET /api/prices`, `GET /api/prices/plan` | the price over the coming hours, and the cheapest start for a job |
+| `GET /api/digest?period=week\|month` | the digest for the last completed period, as it would be pushed |
+| `GET /healthz` | whether the sampler runs and every meter reads |
+| `GET /api/settings`, `POST /api/settings` | read and change the settings the dashboard can change (admin, write guards) |
+| `GET /metrics` | Prometheus text format |
 
 Prometheus cannot send custom headers, so this documents scraping from the same
 machine over loopback, which needs no token:
