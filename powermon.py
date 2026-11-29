@@ -71,8 +71,11 @@ DEFAULTS = {
                "dynamic_source": "", "dynamic_zone": "", "dynamic_scale": 1.0,
                "dynamic_surcharge": 0.0, "dynamic_url": "", "dynamic_json_path": "",
                "dynamic_headers": ""},
-    # 0 = not configured: no CO2 figure anywhere. An unknown is not a zero.
-    "carbon": {"g_per_kwh": 0.0},
+    # g_per_kwh 0 = not configured: no CO2 figure anywhere. An unknown is not a zero.
+    # source: "" = "fixed" when g_per_kwh is set, else "none"; or "energy-charts"
+    # (zone, a country code such as "de"), "http" (url, json_path, headers), "none".
+    "carbon": {"g_per_kwh": 0.0, "source": "", "zone": "", "url": "", "json_path": "",
+               "headers": ""},
     # calibrated = the ISO date Apply in Settings > Accuracy last wrote these two; "" = never.
     "power": {"psu_efficiency": 0.90, "baseline_w": 35.0, "calibrated": ""},
     "cpu": {"rapl_scale": 1.0, "idle_w": 30.0, "max_w": 142.0, "curve_exp": 1.25},
@@ -1433,7 +1436,12 @@ CREATE TABLE IF NOT EXISTS hourly (
   cost REAL, rate REAL, secs REAL, max_w REAL,
   -- Seconds this hour that were NOT integrated because a meter was
   -- unavailable. secs and secs_missing together are the elapsed time.
-  secs_missing REAL NOT NULL DEFAULT 0
+  secs_missing REAL NOT NULL DEFAULT 0,
+  -- Grams of CO2 emitted this hour, at the intensity in force for each interval,
+  -- and the watt-hours that were given an intensity (co2_wh / wh is the share of
+  -- the hour that has a CO2 figure). NULL co2_g = recorded before this existed:
+  -- read back at the configured fixed factor. 0 is a recorded zero, not unknown.
+  co2_g REAL, co2_wh REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS days (
   -- Local midnight, epoch seconds. One row per day we actually recorded on,
@@ -1451,7 +1459,9 @@ CREATE TABLE IF NOT EXISTS runs (
   wh REAL NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, peak_w REAL,
   secs_known REAL NOT NULL DEFAULT 0, name TEXT,
   -- Who and in what, seen most often; label and tags are set by hand.
-  user TEXT, container TEXT, cmd TEXT, label TEXT, tags TEXT
+  user TEXT, container TEXT, cmd TEXT, label TEXT, tags TEXT,
+  -- Like hourly: NULL co2_g = a run recorded before CO2 was stored with it.
+  co2_g REAL, co2_wh REAL
 );
 CREATE TABLE IF NOT EXISTS budget_alert (
   -- At most one row: the calendar month ("YYYY-MM") the budget alert last fired in.
@@ -1574,10 +1584,20 @@ class Store:
             # different figure retroactively would be its own falsehood.
             self.db.execute(
                 "ALTER TABLE hourly ADD COLUMN secs_missing REAL NOT NULL DEFAULT 0")
+        if "co2_g" not in cols:
+            # Old hours stay NULL, not 0: NULL means "recorded before CO2 was
+            # stored", and is read back at the configured fixed factor, so an
+            # existing install keeps its figures. co2_wh is only read for rows
+            # that have co2_g.
+            self.db.execute("ALTER TABLE hourly ADD COLUMN co2_g REAL")
+            self.db.execute("ALTER TABLE hourly ADD COLUMN co2_wh REAL NOT NULL DEFAULT 0")
         have = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}
         for col in ("user", "container", "cmd", "label", "tags"):
             if col not in have:      # old rows stay NULL: who ran them was never recorded
                 self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
+        for col in ("co2_g", "co2_wh"):
+            if col not in have:
+                self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} REAL")
 
     def add_sample(self, s: dict) -> None:
         # OR REPLACE: after the clock steps back, a timestamp can recur.
@@ -1588,7 +1608,7 @@ class Store:
                 ":gpu_util,:gpu_mem_pct,:cpu_temp,:gpu_temp,:busy)", s)
 
     def add_energy(self, t0: float, t1: float, watts: dict, busy: bool, rate: float,
-                   complete: bool = True) -> None:
+                   complete: bool = True, g_per_kwh: float | None = None) -> None:
         """Integrate watts over [t0, t1), splitting across hour boundaries.
 
         An incomplete interval -- one where a meter could not be read -- adds no
@@ -1600,6 +1620,12 @@ class Store:
         Where the UTC offset is whole hours that is the UTC hour; in a
         half-hour zone it is not, and a UTC bucket would straddle local
         midnight and put half an hour in the wrong day.
+
+        `g_per_kwh` is the grid's carbon intensity in force for the interval,
+        None when unknown or not configured. Like `rate`, it is recorded with
+        the energy, so history is never rewritten by a later setting. An
+        interval without one adds energy but no grams, and its watt-hours are
+        left out of co2_wh so the period can say how much of it has a figure.
         """
         with self._writing() as db:
             while t0 < t1:
@@ -1608,22 +1634,29 @@ class Store:
                 dt = seg_end - t0
                 factor = dt / 3600.0 if complete else 0.0
                 wh = watts["total"] * factor
+                known = g_per_kwh is not None and complete
                 db.execute(
                     "INSERT INTO hourly (hour, wh, wh_busy, wh_idle, gpu_wh, cpu_wh, other_wh,"
-                    " cost, rate, secs, max_w, secs_missing) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                    " cost, rate, secs, max_w, secs_missing, co2_g, co2_wh)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(hour) DO UPDATE SET "
                     " wh=wh+excluded.wh, wh_busy=wh_busy+excluded.wh_busy,"
                     " wh_idle=wh_idle+excluded.wh_idle, gpu_wh=gpu_wh+excluded.gpu_wh,"
                     " cpu_wh=cpu_wh+excluded.cpu_wh, other_wh=other_wh+excluded.other_wh,"
                     " cost=cost+excluded.cost, rate=excluded.rate, secs=secs+excluded.secs,"
                     " max_w=MAX(max_w, excluded.max_w),"
-                    " secs_missing=secs_missing+excluded.secs_missing",
+                    " secs_missing=secs_missing+excluded.secs_missing,"
+                    # An hour begun before CO2 was stored stays NULL, and is read
+                    # whole at the fixed factor: half of it cannot be had both ways.
+                    " co2_g=CASE WHEN co2_g IS NULL THEN NULL ELSE co2_g+excluded.co2_g END,"
+                    " co2_wh=co2_wh+excluded.co2_wh",
                     (hour, wh, wh if busy else 0.0, 0.0 if busy else wh,
                      watts["gpu"] * factor, watts["cpu"] * factor, watts["other"] * factor,
                      wh / 1000.0 * rate, rate,
                      dt if complete else 0.0,
                      watts["total"] if complete else 0.0,
-                     0.0 if complete else dt))
+                     0.0 if complete else dt,
+                     wh / 1000.0 * g_per_kwh if known else 0.0, wh if known else 0.0))
                 t0 = seg_end
 
     def execute(self, sql: str, args: tuple = ()) -> int:
@@ -1948,6 +1981,148 @@ class Tariff:
         if price is None:
             raise OSError("no number at dynamic_url / dynamic_json_path")
         return {ts: price}
+
+
+# --------------------------------------------------------------------------- carbon
+
+
+def carbon_source(cfg: dict) -> str:
+    """The configured source: "fixed", "energy-charts", "http" or "none". Unset
+    means "fixed" when g_per_kwh is, so a file written before sources existed
+    behaves as it always did."""
+    c = cfg.get("carbon", {})
+    name = str(c.get("source") or "").strip().lower()
+    return name or ("fixed" if float(c.get("g_per_kwh", 0.0) or 0.0) > 0 else "none")
+
+
+def carbon_enabled(cfg: dict) -> bool:
+    """Whether a source is set up to produce CO2 figures at all."""
+    source = carbon_source(cfg)
+    return source in Carbon.LIVE or (source == "fixed" and carbon_factor(cfg) is not None)
+
+
+class Carbon:
+    """The grid's carbon intensity in force now, in grams of CO2 per kWh.
+
+    source = "fixed"          `g_per_kwh`, one number for all time.
+    source = "energy-charts"  Fraunhofer ISE, /co2eq?country=<zone>: the measured
+                              emission factor of the country's grid, 15-minute steps.
+    source = "http"           the current g/kWh from any JSON endpoint.
+    source = "none"           no CO2 figure.
+
+    at() is None whenever a live source has no value for the moment: unknown,
+    not zero, and not `g_per_kwh` either. The sampler records such an interval
+    as energy without grams, so a failed fetch lowers the period's CO2
+    coverage instead of quietly making the figure smaller.
+    """
+    SOURCES = ("fixed", "energy-charts", "http", "none")
+    LIVE = ("energy-charts", "http")
+    CLOCKS = ("_tried",)
+    URL = "https://api.energy-charts.info/co2eq?country={zone}"
+    MAX_G = 2000.0         # above this a reading is a unit mix-up, not a grid
+    POLL_S = 900.0         # the source's own step; a miss is retried sooner
+    RETRY_S = 600.0
+    # energy-charts publishes the measured factor about two hours behind real
+    # time (the current slot is null; its forecast series is not a g/kWh
+    # estimate of the same quantity, and is not used). The latest measured
+    # value therefore stands in for the moment, for at most this long: strict
+    # "no value for this slot" would leave the source permanently unknown.
+    HOLD_S = 3 * 3600.0
+    KEEP_S = 2 * 86400.0
+
+    def __init__(self, cfg: dict, fetch=None):
+        c = cfg.get("carbon", {})
+        self.source = carbon_source(cfg)
+        if self.source not in self.SOURCES:
+            raise ValueError("carbon.source must be one of " + ", ".join(self.SOURCES))
+        g = float(c.get("g_per_kwh", 0.0) or 0.0)
+        self._fixed = g if g > 0 else None
+        self._fetch = fetch
+        self.offline = False        # the demo never touches the network
+        self._points: list[tuple[float, float, float]] = []   # (valid from, g/kWh, seconds it holds)
+        self._tried = 0.0
+        self._failing = False
+        if self.source == "energy-charts":
+            zone = str(c.get("zone") or "").strip()
+            if not re.fullmatch(r"[A-Za-z]{2,5}", zone):
+                raise ValueError('carbon.source = "energy-charts" needs carbon.zone, '
+                                 'a country code such as "de"')
+            self._fetch = self._fetch or (lambda ts: self._fetch_energy_charts(zone, ts))
+        elif self.source == "http":
+            url = str(c.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                raise ValueError('carbon.source = "http" needs carbon.url')
+            reader = HttpMeter(url, str(c.get("json_path") or ""), str(c.get("headers") or ""),
+                               timeout=10.0)
+            self._fetch = self._fetch or (lambda ts: self._fetch_http(reader, ts))
+
+    @property
+    def live(self) -> bool:
+        return self.source in self.LIVE
+
+    def known(self, ts: float) -> float | None:
+        """The intensity at `ts` with no side effects."""
+        if self.source == "fixed":
+            return self._fixed
+        points = self._points
+        i = bisect.bisect_right(points, (ts, float("inf"))) - 1
+        if self.live and i >= 0 and ts - points[i][0] < points[i][2]:
+            return points[i][1]
+        return None
+
+    def at(self, ts: float) -> float | None:
+        """g/kWh at `ts`, starting a refresh off this thread when one is due."""
+        g = self.known(ts)
+        if self.live and not self.offline:
+            if ts - self._tried >= (self.POLL_S if g is not None else self.RETRY_S):
+                self._tried = ts
+                threading.Thread(target=self.load, args=(ts,), daemon=True).start()
+        return g
+
+    def load(self, ts: float) -> None:
+        """Fetch the values covering `ts`. Runs off the sampler thread. A source
+        with nothing for now is not an error; a failure is logged once per outage."""
+        try:
+            fresh = self._fetch(ts)
+        except Exception as exc:
+            if not self._failing:
+                print(f"powermon: carbon fetch failed: {exc!r}", file=sys.stderr, flush=True)
+            self._failing = True
+            return
+        self._failing = False
+        fresh = [(float(s), float(g), float(v)) for s, g, v in (fresh or ())
+                 if _num(s) is not None and _num(g) is not None and 0 <= float(g) <= self.MAX_G]
+        if not fresh:
+            return
+        merged = {start: (g, v) for start, g, v in self._points}
+        merged.update({start: (g, v) for start, g, v in fresh})
+        recent = max(merged) - self.KEEP_S
+        self._points = sorted((start, g, v) for start, (g, v) in merged.items() if start >= recent)
+
+    def _fetch_energy_charts(self, zone: str, ts: float) -> list[tuple[float, float, float]]:
+        """The `co2eq` series: measured gCO2eq/kWh per 15-minute slot, null for
+        slots not yet published. Each slot holds for its own length; the newest
+        measured one for HOLD_S (see above)."""
+        payload = Tariff._get_json(self.URL.format(zone=zone.lower()))
+        pairs = sorted((float(s), g) for s, v in zip(payload["unix_seconds"], payload["co2eq"])
+                       if _num(s) is not None and (g := _num(v)) is not None
+                       and 0 <= g <= self.MAX_G)[-96:]
+        if not pairs:
+            return []
+        starts = [s for s, _ in pairs]
+        gaps = [b - a for a, b in zip(starts, starts[1:]) if b > a]
+        step = min(gaps) if gaps else self.POLL_S
+        out = [(s, g, min(step, nxt - s)) for (s, g), nxt in zip(pairs, starts[1:] + [float("inf")])]
+        s, g, _ = out[-1]
+        out[-1] = (s, g, self.HOLD_S)
+        return out
+
+    @staticmethod
+    def _fetch_http(reader: "HttpMeter", ts: float) -> list[tuple[float, float, float]]:
+        g = reader.read()
+        if g is None:
+            raise OSError("no number at carbon.url / carbon.json_path")
+        return [(ts, g, 2 * Carbon.POLL_S)]     # one missed poll does not drop to unknown
 
 
 # --------------------------------------------------------------------------- alerts
@@ -2315,12 +2490,16 @@ class RunTracker:
         self._flushed = 0.0
 
     def observe(self, now: float, busy: bool, wh: float | None, cost: float | None,
-                total_w: float | None, procs: list) -> None:
+                total_w: float | None, procs: list, g_per_kwh: float | None = None) -> None:
         """Feed one sample. wh/cost are for the interval ending now, None when
-        there was no usable interval (first sample, downtime, unreadable GPU)."""
+        there was no usable interval (first sample, downtime, unreadable GPU).
+        `g_per_kwh` is the carbon intensity for that interval, None when unknown:
+        its energy then has no grams, as in Store.add_energy."""
         prev, self._prev = self._prev, now
         if prev is None:
             wh = cost = None
+        # [wh with an intensity, grams]: the CO2 side of this interval.
+        co2 = [0.0, 0.0] if wh is None or g_per_kwh is None else [wh, wh / 1000.0 * g_per_kwh]
         r = self._run
         if not busy:
             if r is None:
@@ -2330,6 +2509,7 @@ class RunTracker:
                 return
             if wh is not None:
                 r["gap"][0] += wh; r["gap"][1] += cost; r["gap"][2] += now - prev
+                r["gap"][3] += co2[0]; r["gap"][4] += co2[1]
             if now - r["last_busy"] >= self.gap_s:
                 self._write(r["last_busy"])
                 self._run = self._id = None
@@ -2337,14 +2517,17 @@ class RunTracker:
         if r is None:
             r = self._run = {"start": prev if prev is not None else now, "wh": 0.0,
                              "cost": 0.0, "peak": None, "secs": 0.0,
-                             "gap": [0.0, 0.0, 0.0],
+                             "co2_wh": 0.0, "co2_g": 0.0,
+                             "gap": [0.0, 0.0, 0.0, 0.0, 0.0],
                              "names": {}, "users": {}, "containers": {}, "cmds": {}}
         # Busy again: the pause was part of the run after all.
         r["wh"] += r["gap"][0]; r["cost"] += r["gap"][1]; r["secs"] += r["gap"][2]
-        r["gap"] = [0.0, 0.0, 0.0]
+        r["co2_wh"] += r["gap"][3]; r["co2_g"] += r["gap"][4]
+        r["gap"] = [0.0, 0.0, 0.0, 0.0, 0.0]
         r["last_busy"] = now
         if wh is not None:
             r["wh"] += wh; r["cost"] += cost; r["secs"] += now - prev
+            r["co2_wh"] += co2[0]; r["co2_g"] += co2[1]
             r["peak"] = total_w if r["peak"] is None else max(r["peak"], total_w)
         for field, tally in (("name", "names"), ("user", "users"), ("container", "containers"),
                              ("cmd", "cmds")):
@@ -2374,10 +2557,10 @@ class RunTracker:
         self._flushed = now if now is not None else end
         self.store.execute(
             "UPDATE runs SET start_ts=?, end_ts=?, updated_ts=?, wh=?, cost=?, peak_w=?,"
-            " secs_known=?, name=?, user=?, container=?, cmd=? WHERE id=?",
+            " secs_known=?, name=?, user=?, container=?, cmd=?, co2_g=?, co2_wh=? WHERE id=?",
             (r["start"], end, self._flushed, r["wh"], r["cost"], r["peak"], r["secs"],
              self._name(), self._top("users"), self._top("containers"), self._top("cmds"),
-             self._id))
+             r["co2_g"], r["co2_wh"], self._id))
 
     def shift(self, step: float) -> None:
         """Follow a wall-clock step (see shift_clock); the open run keeps its real length."""
@@ -2396,7 +2579,8 @@ class RunTracker:
                           "wh": r["wh"], "cost": r["cost"], "peak_w": r["peak"],
                           "secs_known": r["secs"], "name": self._name(),
                           "user": self._top("users"), "container": self._top("containers"),
-                          "cmd": self._top("cmds")}, time.time(), g_per_kwh)
+                          "cmd": self._top("cmds"), "co2_g": r["co2_g"],
+                          "co2_wh": r["co2_wh"]}, time.time(), g_per_kwh)
 
 
 def default_mac(route: Path = Path("/proc/net/route"),
@@ -2507,7 +2691,8 @@ class IdleSuspend:
 # Deliberately file-only, because changing them from a browser is a bigger
 # privilege than "change a price":
 #   suspend.command           it is executed
-#   tariff.dynamic_url, dynamic_json_path, dynamic_headers
+#   tariff.dynamic_url, dynamic_json_path, dynamic_headers,
+#   carbon.url, json_path, headers
 #                             the daemon fetches that URL with those headers, so
 #                             a write would be a way to make it send credentials
 #                             anywhere, or probe the local network
@@ -2534,7 +2719,9 @@ EDITABLE = {
                "tou_weekend": str, "tou_holidays": str,
                "dynamic_source": ("",) + Tariff.SOURCES, "dynamic_zone": str,
                "dynamic_scale": float, "dynamic_surcharge": "signed"},
-    "carbon": {"g_per_kwh": float},
+    # "http" is not offered: it fetches carbon.url, which stays file-only.
+    "carbon": {"g_per_kwh": float, "source": ("", "fixed", "energy-charts", "none"),
+               "zone": str},
     # Both are read from cfg["power"] on every sample, so a change applies to the
     # next one; recorded hours keep the watts they were integrated with.
     "power": {"baseline_w": Range(0.0, 2000.0), "psu_efficiency": Range(0.5, 1.0),
@@ -2676,6 +2863,7 @@ def build_policies(cfg: dict, store) -> dict:
     temp_s = float(a["temp_after_min"]) * 60.0
     return {
         "tariff": Tariff(cfg),
+        "carbon": Carbon(cfg),
         "alert": IdleAlert(cfg, notifier, store),
         "thresholds": {
             "gpu_temp": ThresholdAlert("gpu_temp", "GPU temperature", " °C",
@@ -3468,7 +3656,15 @@ def analyse_contract(cfg: dict, text: str, opener=None) -> dict:
 
 
 def carbon_factor(cfg: dict) -> float | None:
-    """Grams of CO2 per kWh, or None when not configured (0). Unknown, not zero."""
+    """The configured fixed grams of CO2 per kWh, or None when not configured (0)
+    or the source is "none". Unknown, not zero.
+
+    This is the factor for rows recorded before CO2 was stored with the energy
+    (co2_g NULL): they are read back at it, exactly as they always were. Newer
+    rows carry their own grams and never look at it.
+    """
+    if carbon_source(cfg) == "none":
+        return None
     g = float(cfg.get("carbon", {}).get("g_per_kwh", 0.0) or 0.0)
     return g if g > 0 else None
 
@@ -3494,10 +3690,15 @@ def shape_run(row, now: float, g_per_kwh: float | None = None, cmds: bool = True
     end = row["end_ts"]
     known = row["secs_known"]
     tags = _col(row, "tags")
+    grams = _col(row, "co2_g")
+    if grams is None:       # recorded before CO2 was stored: the fixed factor, as ever
+        co2_kg = _co2_kg(row["wh"] / 1000.0, g_per_kwh)
+    else:                   # only the energy that had an intensity: a lower bound when partial
+        co2_kg = grams / 1000.0 if (_col(row, "co2_wh") or 0) > 0 else None
     return {"id": row["id"], "start": row["start_ts"], "end": end,
             "seconds": (end if end is not None else now) - row["start_ts"],
             "kwh": row["wh"] / 1000.0, "cost": row["cost"],
-            "co2_kg": _co2_kg(row["wh"] / 1000.0, g_per_kwh),
+            "co2_kg": co2_kg,
             "peak_w": row["peak_w"],
             # Over the time we could measure, so unreadable intervals do not
             # drag the average down.
@@ -3887,12 +4088,13 @@ class Monitor:
         self.cpu = cpu or CpuReader(cfg)
         self.gpu = gpu or GpuReader(cfg)
         self.meter = MeterPoller(build_meter(cfg))
-        # tariff, alert, thresholds, budget, suspend, digest
+        # tariff, carbon, alert, thresholds, budget, suspend, digest
         self.apply_settings(cfg, build_policies(cfg, store))
         self.runs = RunTracker(cfg, store)
         self.mac = default_mac()          # once: the route does not change per request
         self.net = NetReader()
         self.demo = bool(system) if demo is None else demo
+        self.carbon.offline = self.demo     # no network in the demo, ever
         self.system = {"mem": read_mem, "disk": self._disk, "net": self.net.sample,
                        "load": loadavg, "uptime": uptime_s, "host": None,
                        "top": top_cpu_process, **(system or {})}
@@ -3929,7 +4131,8 @@ class Monitor:
           - the suspend countdown restarts: shortening the window must not put
             the machine to sleep the moment the form is saved;
           - a dynamic tariff's fetched prices are dropped and fetched again on
-            the next sample, billing at `rate` until they arrive;
+            the next sample, billing at `rate` until they arrive; a live carbon
+            source likewise, recording energy without grams until it answers;
           - the budget alert re-reads its once-a-month marker from the database,
             so it cannot fire twice in one month.
         """
@@ -3949,6 +4152,8 @@ class Monitor:
             self.cfg[section] = cfg[section]
         for name, value in policies.items():
             setattr(self, name, value)
+        # Not yet set while __init__ is still building the first policies.
+        self.carbon.offline = getattr(self, "demo", False)
 
     @property
     def rate(self) -> float:
@@ -4002,7 +4207,7 @@ class Monitor:
               "real time", file=sys.stderr, flush=True)
         self.runs.shift(step)
         for obj in (self.alert, *self.thresholds.values(), self.budget, self.suspend,
-                    self.tariff):
+                    self.tariff, self.carbon):
             shift_clock(obj, step)
         self.started += step
         self._last_prune += step
@@ -4064,7 +4269,7 @@ class Monitor:
         if self._noted_day != (day, standing) and self._write(self.store.note_day, day, standing):
             self._noted_day = (day, standing)
 
-        run_wh = run_cost = None   # stays None when the interval adds no energy
+        run_wh = run_cost = g = None   # stays None when the interval adds no energy
         # energy integration, skipping service-downtime gaps
         gap_max = float(self.cfg["sampling"]["gap_max_s"])
         if dt is not None and 0 < dt <= gap_max:
@@ -4072,7 +4277,9 @@ class Monitor:
             # Priced at the start of the interval: a sample is seconds long, so
             # at most that much energy lands on the wrong side of a price change.
             rate = self.tariff.rate_at(self._prev_ts)
-            self._pending.append((self._prev_ts, now, watts, busy, rate, gpu_known))
+            # Likewise the carbon intensity: None is unknown, and records no grams.
+            g = self.carbon.at(self._prev_ts)
+            self._pending.append((self._prev_ts, now, watts, busy, rate, gpu_known, g))
             if gpu_known:
                 wh = total_w * (now - self._prev_ts) / 3600.0
                 self.session_wh += wh
@@ -4084,7 +4291,7 @@ class Monitor:
         self._prev_ts, self._prev_steady = now, steady
 
         self._write(self.runs.observe, now, busy, run_wh, run_cost,
-                    total_w if gpu_known else None, gpu.get("procs") or [])
+                    total_w if gpu_known else None, gpu.get("procs") or [], g)
         self.suspend.observe(now, busy, util, self.runs.current() is not None)
 
         # The live view keeps numbers so the API shape is unchanged; `partial`
@@ -4184,9 +4391,17 @@ def _next_month_start(dt: datetime) -> float:
     return _month_start(dt.replace(day=1) + timedelta(days=32))
 
 
-def period_totals(store: Store, start: float, end: float | None, g: float | None) -> dict:
+def period_totals(store: Store, start: float, end: float | None, g: float | None,
+                  co2_on: bool | None = None) -> dict:
     """Energy, cost and coverage over the half-open window [start, end); `end`
-    None is open-ended. One definition, shared by totals() and the digest."""
+    None is open-ended. One definition, shared by totals() and the digest.
+
+    CO2 is read from the grams stored with each hour. An hour recorded before
+    that existed (co2_g NULL) is read at `g`, the configured fixed factor, so
+    existing installs keep their figures. `co2_on` is whether a source is
+    configured (default: whether `g` is): it only decides if a period with no
+    CO2-bearing energy says "0 % covered" or "off" (None).
+    """
     # Half-open, so "today" cannot pick up tomorrow if the clock moves.
     bound = "" if end is None else " AND hour < :end"
     args = {"start": int(start), "end": int(end or 0)}
@@ -4196,8 +4411,11 @@ def period_totals(store: Store, start: float, end: float | None, g: float | None
         # Each hour's idle energy at the price that hour was billed at.
         " COALESCE(SUM(wh_idle / 1000.0 * rate),0) idle_cost,"
         " COALESCE(MAX(max_w),0) peak, COALESCE(SUM(secs),0) secs,"
-        " COALESCE(SUM(secs_missing),0) missing"
-        " FROM hourly WHERE hour >= :start" + bound, args)[0]
+        " COALESCE(SUM(secs_missing),0) missing,"
+        " COALESCE(SUM(CASE WHEN co2_g IS NULL THEN wh / 1000.0 * :g ELSE co2_g END),0) co2_g,"
+        " COALESCE(SUM(CASE WHEN co2_g IS NULL THEN (CASE WHEN :g > 0 THEN wh ELSE 0 END)"
+        "                   ELSE co2_wh END),0) co2_wh"
+        " FROM hourly WHERE hour >= :start" + bound, {**args, "g": g or 0.0})[0]
     charges = store.query(
         "SELECT COALESCE(SUM(standing),0) standing, COUNT(*) days"
         " FROM days WHERE day >= :start" + bound.replace("hour", "day"), args)[0]
@@ -4218,7 +4436,17 @@ def period_totals(store: Store, start: float, end: float | None, g: float | None
            # Below 1.0 the figures above are an undercount, not a fall.
            "hours_missing": row["missing"] / 3600.0,
            "coverage": (row["secs"] / elapsed) if elapsed > 0 else 1.0}
-    out["co2_kg"] = _co2_kg(out["kwh"], g)
+    on = g is not None if co2_on is None else co2_on
+    # No energy at all is a known 0 kg when a source is set; energy with no
+    # intensity is unknown, never 0.
+    out["co2_kg"] = (row["co2_g"] / 1000.0 if row["co2_wh"] > 0
+                     else 0.0 if on and row["wh"] == 0 else None)
+    # The share of the energy that has a CO2 figure. Below 1 the kg above is a
+    # lower bound, not a fall. None only when no source is configured.
+    if row["co2_wh"] > 0:
+        out["co2_coverage"] = min(1.0, row["co2_wh"] / row["wh"])
+    else:
+        out["co2_coverage"] = (0.0 if row["wh"] > 0 else 1.0) if on else None
     return out
 
 
@@ -4233,10 +4461,12 @@ def totals(store: Store, cfg: dict, now: datetime | None = None) -> dict:
     """
     now = now or datetime.now()
     g = carbon_factor(cfg)
+    on = carbon_enabled(cfg)
     windows = {"today": (_day_start(now), _next_day_start(now)),
                "month": (_month_start(now), _next_month_start(now)),
                "all": (0.0, None)}
-    out = {label: period_totals(store, start, end, g) for label, (start, end) in windows.items()}
+    out = {label: period_totals(store, start, end, g, on)
+           for label, (start, end) in windows.items()}
     # Projection: the average draw over the time actually recorded, extended to a
     # 30-day month. Deliberately not scaled by elapsed calendar days -- in a month
     # where recording started on the 28th that would divide by ~28 and read near zero.
@@ -4257,7 +4487,12 @@ def totals(store: Store, cfg: dict, now: datetime | None = None) -> dict:
     else:
         out["month"]["projected_30d_kwh"] = 0.0
         out["month"]["projected_30d_cost"] = 0.0
-    out["month"]["projected_30d_co2_kg"] = _co2_kg(out["month"]["projected_30d_kwh"], g)
+    # At the month's own average intensity over the energy that had one.
+    m = out["month"]
+    covered_kwh = m["kwh"] * (m["co2_coverage"] or 0.0)
+    m["projected_30d_co2_kg"] = (None if m["co2_kg"] is None else
+                                 m["projected_30d_kwh"] * m["co2_kg"] / covered_kwh
+                                 if covered_kwh > 0 else 0.0)   # 0 kg: nothing recorded yet
     return out
 
 
@@ -4318,9 +4553,9 @@ def _duration(seconds: float) -> str:
 
 def digest_content(store: Store, cfg: dict, period: dict, now: float, test: bool = False) -> dict:
     """{"title", "lines", "data"} for `period` (a digest_period result)."""
-    kind, g = period["kind"], carbon_factor(cfg)
-    cur = period_totals(store, period["start"], period["end"], g)
-    prev = period_totals(store, period["prev_start"], period["start"], g)
+    kind, g, on = period["kind"], carbon_factor(cfg), carbon_enabled(cfg)
+    cur = period_totals(store, period["start"], period["end"], g, on)
+    prev = period_totals(store, period["prev_start"], period["start"], g, on)
     priced = Tariff(cfg).mode != "none"
     symbol = str(cfg["tariff"]["symbol"])
     cmds = bool(cfg["activity"].get("record_commands", True))
@@ -4342,7 +4577,8 @@ def digest_content(store: Store, cfg: dict, period: dict, now: float, test: bool
             "idle_pct": 100.0 * cur["idle_kwh"] / cur["kwh"] if cur["kwh"] > 0 else None,
             "runs": len(runs), "run_hours": sum(r["seconds"] for r in runs) / 3600.0,
             "top_run": None, "peak_w": cur["peak_w"], "change_pct": change,
-            "co2_kg": cur["co2_kg"], "coverage": cur["coverage"]}
+            "co2_kg": cur["co2_kg"], "co2_coverage": cur["co2_coverage"],
+            "coverage": cur["coverage"]}
     if top:
         label = top["label"] or top["cmd"] or top["name"] or "unnamed"
         data["top_run"] = {"name": label[:48], "seconds": top["seconds"],
@@ -4368,7 +4604,9 @@ def digest_content(store: Store, cfg: dict, period: dict, now: float, test: bool
                      else f"{'Up' if change > 0 else 'Down'} {abs(change):.0f} % on {before}.")
     lines.append(f"Peak draw: {cur['peak_w']:.0f} W.")
     if cur["co2_kg"] is not None:
-        lines.append(f"CO2: {cur['co2_kg']:.1f} kg.")
+        partial = cur["co2_coverage"] is not None and cur["co2_coverage"] < 0.99
+        lines.append(f"CO2: {'at least ' if partial else ''}{cur['co2_kg']:.1f} kg"
+                     + (f" ({100 * cur['co2_coverage']:.0f} % of the energy)." if partial else "."))
     if cur["coverage"] < 0.99:
         lines.append(f"Coverage was {100 * cur['coverage']:.0f} %: the figures above are "
                      "an undercount.")
@@ -4609,6 +4847,12 @@ def health(monitor: Monitor, period_totals: dict, cfg: dict,
         issues.append({"level": "warn", "code": "tariff_fallback",
                        "message": "The dynamic price could not be fetched; energy is being "
                                   "billed at the fallback tariff.rate."})
+    carbon = getattr(monitor, "carbon", None)
+    if carbon is not None and carbon.live and not carbon.offline and carbon.known(now) is None:
+        issues.append({"level": "warn", "code": "carbon_unknown",
+                       "message": "The live carbon intensity is not available; energy is "
+                                  "recorded without a CO2 figure until it is, and CO2 totals "
+                                  "show how much of the energy they cover."})
     mqtt = getattr(monitor, "mqtt", None)   # set by main() only when [mqtt] host is
     if mqtt is not None and not mqtt.connected:
         issues.append({"level": "warn", "code": "mqtt_disconnected",
@@ -4650,13 +4894,16 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
         spark["cpu"].append(r["cpu_w"])
         spark["gpu_temp"].append(r["gpu_temp"])
         spark["cpu_temp"].append(r["cpu_temp"])
+    # The intensity in force now; None when a live source has no value. The
+    # open run keeps the fixed factor only for rows without stored grams.
+    co2 = monitor.carbon.at(time.time())
     carbon = carbon_factor(cfg)
     return {
         "ts": latest["ts"],
         "power": {"total_w": latest["total_w"], "cpu_w": latest["cpu_w"],
                   "gpu_w": latest["gpu_w"], "other_w": latest["other_w"],
                   "cost_per_h": latest["total_w"] / 1000.0 * rate,
-                  "co2_g_per_h": None if carbon is None else latest["total_w"] / 1000.0 * carbon,
+                  "co2_g_per_h": None if co2 is None else latest["total_w"] / 1000.0 * co2,
                   "source": latest.get("cpu_power_source", "estimated"),
                   # True when a meter failed this sample: the total is missing
                   # that component and no energy was recorded for the interval.
@@ -4696,8 +4943,10 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
         "spark": spark,
         "meta": {"symbol": tariff["symbol"], "currency": tariff["currency"],
                  "rate": rate, "mode": tariff["mode"],
-                 # Grams per kWh as configured, or None: the dashboard shows CO2 only when set.
-                 "co2_g_per_kwh": carbon,
+                 # Grams per kWh in force now, or None when unknown or not configured.
+                 "co2_g_per_kwh": co2,
+                 # "fixed", "energy-charts", "http" or "none".
+                 "co2_source": monitor.carbon.source,
                  # "fallback" while an hourly price could not be fetched.
                  "rate_source": monitor.tariff.source,
                  "tax_pct": float(tariff.get("tax_pct", 0.0) or 0.0),
@@ -6215,7 +6464,8 @@ def seed_demo(store: Store, cfg: dict, now: float, seed: int = 7) -> None:
         w = {"total": total_ws / secs, "cpu": cpu_ws / secs, "gpu": gpu_ws / secs}
         w["other"] = w["total"] - w["cpu"] - w["gpu"]
         # The schedule's bands are whole hours, so one price holds for each.
-        store.add_energy(hour, hour + secs, w, busy, tariff.rate_at(hour))
+        store.add_energy(hour, hour + secs, w, busy, tariff.rate_at(hour),
+                         g_per_kwh=carbon_factor(cfg))
     for day in days:
         store.note_day(day, 0.0)
     # Counted from the newest run, so the labelled ones have energy on record.

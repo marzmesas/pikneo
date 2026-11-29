@@ -130,7 +130,9 @@ class CoverageInTotalsTests(unittest.TestCase):
         self.assertAlmostEqual(totals(self.store, self.cfg)["all"]["coverage"], 1.0)
 
     def test_co2_is_kwh_times_the_configured_factor(self):
-        self.store.add_energy(HOUR, HOUR + 3600, WATTS, busy=False, rate=RATE)   # 0.2 kWh
+        # CO2 is now recorded with the energy, at the intensity in force then.
+        self.store.add_energy(HOUR, HOUR + 3600, WATTS, busy=False, rate=RATE,
+                              g_per_kwh=400.0)   # 0.2 kWh
         cfg = dict(self.cfg, carbon={"g_per_kwh": 400.0})
         result = totals(self.store, cfg, now=datetime.fromtimestamp(HOUR))
 

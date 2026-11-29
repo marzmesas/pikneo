@@ -139,6 +139,9 @@ class ContentTests(Berlin):
 
     def test_co2_only_when_configured(self):
         period = self.known_week()
+        # Hours recorded before CO2 was stored with the energy (NULL) are read at
+        # the configured factor: that is the rule this test pins.
+        self.store.execute("UPDATE hourly SET co2_g = NULL")
         plain = digest_content(self.store, config(), period, local(2026, 11, 16, 8))
         self.assertFalse(any(line.startswith("CO2") for line in plain["lines"]))
         self.assertIsNone(plain["data"]["co2_kg"])

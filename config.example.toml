@@ -96,6 +96,17 @@ tax_pct = 0
 # Grams of CO2 per kWh of the electricity you buy. Your supplier or grid operator
 # publishes an average. 0 = not configured: no CO2 figure is shown anywhere.
 g_per_kwh = 0
+# Where the intensity comes from. Recorded per hour, so a change applies from then on.
+#   "fixed"          g_per_kwh above (the default when it is set)
+#   "energy-charts"  live grid data for a country, from api.energy-charts.info
+#   "http"           any JSON endpoint returning the current g/kWh
+#   "none"           no CO2 figure
+# source = "energy-charts"
+# zone = "de"                 # country code, for "energy-charts"
+# For "http" (file-only, like the tariff's dynamic_url):
+# url = "http://homeassistant.local:8123/api/states/sensor.grid_intensity"
+# json_path = "state"
+# headers = "Authorization: Bearer <token>"
 
 [power]
 # On an Apple Silicon Mac (experimental) delete these two lines: unset, they

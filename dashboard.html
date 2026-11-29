@@ -627,9 +627,20 @@ model = "model-id"</pre>
         <div class="field" data-modes="flat tou dynamic"><span class="lrow"><label for="f-tax">Tax %</label></span>
           <input id="f-tax" type="number" step="any" min="0" data-key="tariff.tax_pct">
           <span class="hint">Added to every price above. 0 if they already include it.</span></div>
-        <div class="field"><span class="lrow"><label for="f-carbon">Carbon intensity (g CO2 per kWh)</label></span>
+        <div class="field"><span class="lrow"><label for="f-co2src">Carbon intensity</label></span>
+          <select id="f-co2src" data-key="carbon.source">
+            <option value="fixed">Fixed value</option>
+            <option value="energy-charts">Live grid data (European countries)</option>
+            <option value="none">Off</option>
+            <option value="http" hidden disabled>Custom endpoint (set in config.toml)</option>
+          </select>
+          <span class="hint" id="f-co2src-hint"></span></div>
+        <div class="field" id="co2-fixed"><span class="lrow"><label for="f-carbon">Carbon intensity (g CO2 per kWh)</label></span>
           <input id="f-carbon" type="number" step="any" min="0" data-key="carbon.g_per_kwh">
           <span class="hint">Your supplier or grid operator publishes this. 0 = do not show CO2.</span></div>
+        <div class="field" id="co2-zone" hidden><span class="lrow"><label for="f-co2zone">Country code</label></span>
+          <input id="f-co2zone" type="text" maxlength="5" data-key="carbon.zone" placeholder="de">
+          <span class="hint">Two-letter country code, e.g. de or fr. Each hour is recorded at the grid's intensity then; hours with no value count as unknown.</span></div>
         <div class="field"><span class="lrow"><label for="f-symbol">Currency symbol</label></span>
           <input id="f-symbol" type="text" maxlength="8" data-key="tariff.symbol"></div>
         <div class="field"><span class="lrow"><label for="f-currency">Currency code</label></span>
@@ -1305,9 +1316,19 @@ function renderMoney(d) {
   box.textContent = "";
   // Coverage is only worth the words when it is not total.
   const cov = (p) => (p.coverage != null && p.coverage < 0.999) ? ` · ${fmt.w(100 * p.coverage)}% measured` : "";
-  // CO2 only when the server has a carbon factor; null means not configured.
-  const co2 = (kg) => (meta.co2_g_per_kwh == null || kg == null) ? ""
-    : ` · ${kg >= 100 ? kg.toFixed(0) : kg.toFixed(1)} kg CO2`;
+  // CO2 only when a source is set (an older daemon: when it sends a factor).
+  const co2On = meta.co2_source ? meta.co2_source !== "none" : meta.co2_g_per_kwh != null;
+  const live = meta.co2_source === "energy-charts" || meta.co2_source === "http";
+  const grid = live ? ` · grid now: ${meta.co2_g_per_kwh == null ? "unknown" : Math.round(meta.co2_g_per_kwh) + " g/kWh"}` : "";
+  // A period whose energy is only partly covered shows a floor, never a smaller number
+  // presented as complete.
+  const co2 = (kg, p) => {
+    if (!co2On) return "";
+    const c = p && p.co2_coverage;
+    if (kg == null) return c === 0 ? " · CO2 not known yet" : "";
+    const n = kg >= 100 ? kg.toFixed(0) : kg.toFixed(1);
+    return c != null && c < 0.99 ? ` · ≥ ${n} kg CO2 (${fmt.w(100 * c)} % of the energy)` : ` · ${n} kg CO2`;
+  };
   const kwh = (p) => `${fmt.kwh(p)} kWh`;
   const cell = (label, value, unit, sub) => {
     const c = hel("div", "mcell", box);
@@ -1319,19 +1340,19 @@ function renderMoney(d) {
   };
   if (NO_TARIFF) {
     $("money-label").textContent = "Energy";
-    $("money-note").textContent = "No tariff set, so no costs.";
-    cell("Today", fmt.kwh(today.kwh), "kWh", `peak ${fmt.w(today.peak_w)} W${cov(today)}${co2(today.co2_kg)}`);
-    cell("Month to date", fmt.kwh(month.kwh), "kWh", `${fmt.dur(month.hours * 3600)} recorded${cov(month)}${co2(month.co2_kg)}`);
+    $("money-note").textContent = "No tariff set, so no costs." + grid.replace(" · ", " ");
+    cell("Today", fmt.kwh(today.kwh), "kWh", `peak ${fmt.w(today.peak_w)} W${cov(today)}${co2(today.co2_kg, today)}`);
+    cell("Month to date", fmt.kwh(month.kwh), "kWh", `${fmt.dur(month.hours * 3600)} recorded${cov(month)}${co2(month.co2_kg, month)}`);
     cell("Projected month", fmt.kwh(month.projected_30d_kwh), "kWh", `30 days at the average draw${co2(month.projected_30d_co2_kg)}`);
-    cell("All time", fmt.kwh(all.kwh), "kWh", `over ${fmt.dur(all.hours * 3600)}${co2(all.co2_kg)}`);
+    cell("All time", fmt.kwh(all.kwh), "kWh", `over ${fmt.dur(all.hours * 3600)}${co2(all.co2_kg, all)}`);
   } else {
     $("money-label").textContent = "Cost";
     $("money-note").textContent = "";
-    cell("Now", SYM + fmt.money3(P.cost_per_h), "/h", `at ${fmt.w(P.total_w)} W`).classList.add("live");
-    cell("Today", cash(today.cost), "", `${kwh(today.kwh)} · peak ${fmt.w(today.peak_w)} W${cov(today)}${co2(today.co2_kg)}`);
-    cell("Month to date", cash(month.cost), "", `${kwh(month.kwh)} · ${fmt.dur(month.hours * 3600)} recorded${cov(month)}${co2(month.co2_kg)}`);
+    cell("Now", SYM + fmt.money3(P.cost_per_h), "/h", `at ${fmt.w(P.total_w)} W${grid}`).classList.add("live");
+    cell("Today", cash(today.cost), "", `${kwh(today.kwh)} · peak ${fmt.w(today.peak_w)} W${cov(today)}${co2(today.co2_kg, today)}`);
+    cell("Month to date", cash(month.cost), "", `${kwh(month.kwh)} · ${fmt.dur(month.hours * 3600)} recorded${cov(month)}${co2(month.co2_kg, month)}`);
     cell("Projected month", cash(month.projected_30d_cost), "", `30 days at the average draw · ${kwh(month.projected_30d_kwh)}${co2(month.projected_30d_co2_kg)}`);
-    cell("All time", cash(all.cost), "", `${kwh(all.kwh)} over ${fmt.dur(all.hours * 3600)}${co2(all.co2_kg)}`);
+    cell("All time", cash(all.cost), "", `${kwh(all.kwh)} over ${fmt.dur(all.hours * 3600)}${co2(all.co2_kg, all)}`);
   }
   const idleShare = month.kwh ? 100 * (month.idle_kwh || 0) / month.kwh : 0;
   // Older daemons do not send idle_cost; the share of the bill stands in.
@@ -2460,6 +2481,21 @@ function savedValue(key) {
   return SETTINGS.values[s][k];
 }
 
+/* "" = unset: fixed when a factor is set, otherwise off, as the daemon reads it. */
+function derivedCo2Source() {
+  const c = SETTINGS.values.carbon;
+  return c.source || (Number(c.g_per_kwh) > 0 ? "fixed" : "none");
+}
+function showCo2Source() {
+  const sel = $("f-co2src");
+  if (!sel.value) sel.value = derivedCo2Source();
+  $("co2-fixed").hidden = sel.value !== "fixed";
+  $("co2-zone").hidden = sel.value !== "energy-charts";
+  $("f-co2src-hint").textContent = sel.value === "energy-charts"
+    ? "Measured by Fraunhofer ISE (energy-charts.info), published about two hours behind."
+    : sel.value === "http" ? "Reads the URL set in config.toml." : "";
+}
+
 function showMode() {
   const mode = $("f-mode").value;
   document.querySelectorAll("#set-form [data-modes]").forEach((node) => {
@@ -2512,6 +2548,7 @@ function fillSettings(p) {
     }
   });
   showMode();
+  showCo2Source();
   showIdleAuto();
   showDigest();
   setReadOnly(p.editable ? null : (p.redacted && p.redacted.length
@@ -2588,6 +2625,7 @@ async function openSettings(tabId) {
 $("settings-btn").addEventListener("click", () => openSettings());
 $("set-cancel").addEventListener("click", () => dlg.close());
 $("f-mode").addEventListener("change", showMode);
+$("f-co2src").addEventListener("change", showCo2Source);
 $("f-idleauto").addEventListener("change", showIdleAuto);
 $("f-digest").addEventListener("change", showDigest);
 $("digest-test").addEventListener("click", async () => {
@@ -2609,7 +2647,9 @@ $("set-form").addEventListener("submit", async (ev) => {
     // A field for another pricing mode. (Fields on another tab still count.)
     const modal = inp.closest("[data-modes]");
     if (modal && modal.hidden) return;
+    if (inp.closest(".field").hidden) return;      // the carbon fields of another source
     const was = savedValue(key);
+    if (key === "carbon.source" && !was && v === derivedCo2Source()) return;   // unset, unchanged
     if (typeof v === "number" ? v === Number(was) : v === was) return;
     const [s, k] = key.split(".");
     (body[s] = body[s] || {})[k] = v;

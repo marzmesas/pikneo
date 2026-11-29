@@ -192,7 +192,8 @@ Example (the demo, arrays cut to one element):
       "hours": 0.0,
       "hours_missing": 0.0,
       "coverage": 1.0,
-      "co2_kg": 0.0
+      "co2_kg": 0.0,
+      "co2_coverage": 1.0
     },
     "month": {
       "kwh": 52.9,
@@ -208,6 +209,7 @@ Example (the demo, arrays cut to one element):
       "hours_missing": 0.0,
       "coverage": 1.0,
       "co2_kg": 20.1,
+      "co2_coverage": 1.0,
       "projected_30d_kwh": 102.38,
       "projected_30d_cost": 29.09,
       "projected_30d_co2_kg": 38.91
@@ -225,7 +227,8 @@ Example (the demo, arrays cut to one element):
       "hours": 720.0,
       "hours_missing": 0.0,
       "coverage": 1.0,
-      "co2_kg": 41.73
+      "co2_kg": 41.73,
+      "co2_coverage": 1.0
     }
   },
   "health": {
@@ -277,6 +280,7 @@ Example (the demo, arrays cut to one element):
     "rate": 0.31,
     "mode": "tou",
     "co2_g_per_kwh": 380.0,
+    "co2_source": "fixed",
     "rate_source": "tou",
     "tax_pct": 0.0,
     "baseline_w": 35.0,
@@ -512,6 +516,7 @@ Example (the demo, arrays cut to one element):
     "peak_w": 481.9,
     "change_pct": 11.33,
     "co2_kg": 9.56,
+    "co2_coverage": 1.0,
     "coverage": 1.0
   }
 }

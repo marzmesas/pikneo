@@ -351,13 +351,33 @@ operator's quota. The Docker image includes poppler-utils.
 
 ### Carbon
 
-`[carbon] g_per_kwh` is the grams of CO2 emitted per kWh of the electricity you
-buy. When it is set, the dashboard tiles and `/api/now` (`power.co2_g_per_h`,
-`totals.*.co2_kg`), `/api/runs` and `/metrics` report CO2 beside cost. The
-figure depends on the grid and on the hour, so it is a factor you supply, not
-one powermon measures. Your supplier or grid operator usually publishes an
-average. `0`, the default, reports no CO2 at all, because an unknown factor is
-not a zero.
+CO2 is recorded with the energy, hour by hour, the way the price is: each hour
+stores the grams emitted at the intensity in force then, so a later change of
+setting never rewrites a closed hour. `[carbon] source` chooses where the
+intensity comes from:
+
+- `fixed` (the default when `g_per_kwh` is set): one grams-per-kWh figure you
+  supply, from your supplier or grid operator.
+- `energy-charts`: the live emission factor of a country's grid (`zone = "de"`),
+  from Fraunhofer ISE's [Energy-Charts](https://energy-charts.info) `co2eq`
+  series, in 15-minute steps. It is published about two hours behind real time,
+  so the newest measured value stands in for the present for at most three
+  hours; past that the intensity is unknown. The data is CC BY 4.0: attribution
+  to Energy-Charts.info is required. The endpoint is not listed in the
+  service's OpenAPI document, so it may change without notice.
+- `http`: any JSON endpoint returning the current g/kWh (`url`, `json_path`,
+  `headers`, read every 15 minutes). File-only, like other URLs the daemon fetches.
+- `none`: no CO2 figure.
+
+While a live source has no value, energy is still recorded but no grams are, and
+the period reports `co2_coverage`, the share of its energy that has a figure.
+Below 99 % the dashboard shows "at least" with the share, for example
+"≥ 12.3 kg CO2 (87 % of the energy)", and the digest says "at least": a partial
+figure is a floor, never a complete number. Hours recorded before this existed
+have no stored grams and keep being read at `g_per_kwh`, so existing figures do
+not change. `0` with no source reports no CO2 at all, because an unknown factor
+is not a zero. There is no fallback to `g_per_kwh` for hours a live source misses:
+marking them as estimates would need its own record.
 
 ## Training runs
 
