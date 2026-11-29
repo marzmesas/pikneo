@@ -12,8 +12,10 @@ import sqlite3  # noqa: E402
 import tempfile  # noqa: E402
 from datetime import datetime  # noqa: E402
 
+import time  # noqa: E402
+
 from powermon import (BudgetAlert, IdleAlert, Notifier, Store,  # noqa: E402
-                      ThresholdAlert)
+                      ThresholdAlert, hour_floor)
 
 
 def make(**overrides):
@@ -276,6 +278,143 @@ class BudgetAlertTests(unittest.TestCase):
         self.cost = 1000
         self.alert(budget=0).observe(jan + 4000)
         self.assertEqual(self.ntfy, [])
+
+
+class SelfTuningTests(unittest.TestCase):
+    """alerts.idle_auto: the limit is the median idle hour plus a margin."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "p.db")
+        self.t0 = hour_floor(time.time())   # the current hour starts here
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def hour(self, back, watts, busy=False, secs=3600, complete=True):
+        start = self.t0 - back * 3600
+        w = {"total": watts, "cpu": 0.0, "gpu": 0.0, "other": watts}
+        self.store.add_energy(start, start + secs, w, busy, 0.2, complete)
+
+    def idle_hours(self, n, watts=100.0, first=1):
+        for back in range(first, first + n):
+            self.hour(back, watts)
+
+    def alert(self, **overrides):
+        sent = []
+        cfg = {"alerts": {"idle_w": 130, "after_min": 10, "remind_min": 60, "ntfy_url": "",
+                          "idle_auto": True, "idle_margin_pct": 25, **overrides}}
+        return IdleAlert(cfg, Notifier(cfg), self.store), sent
+
+    def test_learning_needs_24_idle_hours_and_stays_off(self):
+        self.idle_hours(23)
+        alert, _ = self.alert()
+        state = alert.observe(self.t0 + 60, 500, False)
+        self.assertEqual((state["threshold_w"], state["auto"]), (None, True))
+        self.assertEqual(state["learning"], {"have": 23, "need": 24})
+        feed(alert, self.t0 + 60, 7200, 500)   # far above any guess: still no alert
+        self.assertFalse(alert.entry())
+
+    def test_margin_applies_to_the_median(self):
+        self.idle_hours(24, 100.0)
+        for margin, want in ((25, 125.0), (50, 150.0)):
+            alert, _ = self.alert(idle_margin_pct=margin)
+            state = alert.observe(self.t0 + 60, 90, False)
+            self.assertAlmostEqual(state["threshold_w"], want)
+            self.assertIsNone(state["learning"])
+
+    def test_busy_partial_and_unmeasured_hours_are_excluded(self):
+        self.idle_hours(23)
+        self.hour(24, 100.0, busy=True)                 # training
+        self.hour(25, 100.0, secs=3000)                 # under 3300 s measured
+        self.hour(26, 100.0, secs=1800)
+        self.hour(26 + 0, 0.0, complete=False)          # same hour, 1 h unmeasured
+        self.hour(27, 100.0, secs=3000, complete=False) # missing time
+        alert, _ = self.alert()
+        self.assertEqual(alert.learned(self.t0 + 60), (23, None))
+        self.hour(28, 100.0)
+        alert, _ = self.alert()
+        self.assertEqual(alert.learned(self.t0 + 60)[0], 24)
+
+    def test_median_ignores_a_few_spiky_hours(self):
+        self.idle_hours(21, 100.0)
+        for back in (22, 23, 24):
+            self.hour(back, 400.0)
+        alert, _ = self.alert()
+        self.assertAlmostEqual(alert.learned(self.t0 + 60)[1], 100.0)
+
+    def test_old_hours_fall_out_of_the_window(self):
+        self.idle_hours(24, 100.0, first=14 * 24 + 1)
+        alert, _ = self.alert()
+        self.assertEqual(alert.learned(self.t0 + 60)[0], 0)
+
+    def test_recomputed_at_most_once_an_hour(self):
+        self.idle_hours(24, 100.0)
+        alert, _ = self.alert()
+        alert.learned(self.t0 + 60)
+        self.store.execute("DELETE FROM hourly")
+        self.assertEqual(alert.learned(self.t0 + 3000)[0], 24)      # cached
+        self.assertEqual(alert.learned(self.t0 + 60 + 3600)[0], 0)  # an hour later
+
+    def test_an_alert_episode_does_not_raise_the_learned_level(self):
+        self.idle_hours(24, 100.0)
+        alert, sent = self.alert(after_min=1)
+        t, state = feed(alert, self.t0 + 10, 2.5 * 3600, 150, step=30)
+        self.assertTrue(state["active"])
+        for back in (0, -1, -2):                  # the sampler records those hours at 150 W
+            self.hour(back, 150.0)
+        later = self.t0 + 3 * 3600 + 10
+        self.assertEqual(alert.learned(later), (24, 100.0))
+        # Control: an alert that never saw the episode counts the three hours.
+        naive, _ = self.alert()
+        self.assertEqual(naive.learned(later)[0], 27)
+
+    def test_the_learned_level_survives_a_settings_change(self):
+        from powermon import DEFAULTS, Monitor, build_policies
+        self.idle_hours(24, 100.0)
+        cfg = {k: dict(v) for k, v in DEFAULTS.items()}
+        cfg["alerts"].update(idle_auto=True)
+        holder = type("M", (), {"cfg": {}, "apply_settings": Monitor.apply_settings})()
+        holder.apply_settings(cfg, build_policies(cfg, self.store))
+        holder.alert.observe(self.t0 + 60, 90, False)
+        holder.alert._tainted.add(123)
+        learned = holder.alert._learned
+        cfg2 = {k: dict(v) for k, v in cfg.items()}
+        cfg2["alerts"]["idle_margin_pct"] = 50.0
+        holder.apply_settings(cfg2, build_policies(cfg2, self.store))
+        self.assertEqual((holder.alert._tainted, holder.alert._learned), ({123}, learned))
+        self.assertAlmostEqual(holder.alert.threshold(self.t0 + 61), 150.0)
+
+    def test_auto_off_behaves_as_before(self):
+        self.idle_hours(24, 100.0)
+        alert, sent = self.alert(idle_auto=False, ntfy_url="")
+        state = alert.observe(self.t0, 120, False)
+        self.assertEqual((state["threshold_w"], state["auto"], state["learning"]),
+                         (130.0, False, None))
+        state = alert.observe(self.t0 + 1, 120, False)
+        self.assertFalse(state["active"])
+        _, state = feed(alert, self.t0 + 2, 700, 140)
+        self.assertTrue(state["active"])
+        # Manual limit 0 = off, and says so.
+        off, _ = self.alert(idle_auto=False, idle_w=0)
+        self.assertEqual(off.observe(self.t0, 500, False)["threshold_w"], None)
+
+    def test_now_payload_fields_in_each_state(self):
+        from powermon import build_demo
+        with tempfile.TemporaryDirectory() as tmp:
+            monitor = build_demo(Path(tmp))
+            alert = monitor.latest["alert"]
+            self.assertTrue(alert["auto"])
+            self.assertIsNone(alert["learning"])             # the seeded history is enough
+            self.assertGreater(alert["threshold_w"], 100)
+            self.assertEqual(set(alert), {"active", "since", "threshold_w", "auto", "learning"})
+            monitor.store.execute("DELETE FROM hourly")
+            monitor.alert._learned = None
+            alert = monitor.alert.observe(time.time(), 100, False)
+            self.assertEqual((alert["threshold_w"], alert["learning"]),
+                             (None, {"have": 0, "need": 24}))
+            monitor.store.close()
 
 
 if __name__ == "__main__":

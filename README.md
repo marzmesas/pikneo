@@ -387,6 +387,16 @@ sensor that cannot be read neither trips nor clears an alert.
 | `disk` | `disk_pct` | disk usage is above `disk_pct` percent, immediately |
 | `budget` | `month_budget` | this calendar month's cost so far first exceeds `month_budget` (tariff currency); once per month, and a restart does not repeat it |
 
+The `idle` limit can learn itself: tick *Learn the idle level automatically*
+in Settings (or `idle_auto = true`) and the limit becomes the median wall draw
+of the hours in which the GPU was idle for the whole hour, over the last 14
+days, plus `idle_margin_pct` (25 by default). It needs 24 such hours and stays
+off until then (`/api/now` reports `alert.learning`, for example 9 of 24). The
+median is not moved by a few spiky hours, and hours spent above the limit are
+left out, so a long episode cannot become the new normal. The level is
+recomputed hourly. A slow drift upward that stays within the margin is learned
+as normal.
+
 Pushes go to an [ntfy](https://ntfy.sh) topic: install the app, subscribe to a
 long random topic name, and put its URL in `alerts.ntfy_url`. Set
 `alerts.webhook_url` as well (or instead) and every alert is also sent there as
@@ -662,17 +672,40 @@ than on every sample, so it costs nothing while it is down.
 
 ### Calibrating against reality
 
-If you have a plug meter (a €15 one is plenty), calibrate once and every number
-below gets better:
+Without a wall meter the wall figure is a model with two constants, the
+baseline and the PSU efficiency. With a plug-in meter (a €15 one is plenty) the
+dashboard fits both: **Settings, Accuracy**.
 
-1. Idle, nothing running. Read the meter, then `pwr`.
-   Set `baseline_w = meter_watts * psu_efficiency - cpu_w - gpu_w`.
-2. Under a full training load, read both again. If they still disagree, adjust
-   `cpu.rapl_scale` (RAPL slightly under-reads socket draw on Zen 2) or
-   `power.psu_efficiency`.
+1. Let the machine sit idle for a minute, type what the plug meter shows and
+   press *Take reading*. The daemon pairs it with its own CPU and GPU watts,
+   averaged over the last 30 seconds.
+2. Optional, and more accurate: start a heavy job, wait until the draw is
+   steady, and take a second reading.
+3. Press *Apply*, then *Save*. Both constants, and the date, are ordinary
+   settings; they apply from the next sample.
 
-Restart after editing (`systemctl --user restart powermon`). Past costs are
-**not** retroactively rewritten — each hour stores the tariff it was billed at.
+One reading keeps the efficiency and solves the baseline. Two readings solve
+both. The result is refused, with the reason, and the one-reading answer used
+instead, when the two readings are under 50 W apart (too close to tell the
+unknowns apart), when the efficiency comes out outside 0.60 to 0.99, or when
+the baseline would be negative or above 500 W. Those almost always mean a
+mistyped reading, or a CPU figure that is only estimated: without RAPL the CPU
+term is off by up to ±20 W and the result inherits that, so run
+`install.sh --rapl` first if you can. With a `[meter]` configured the wall
+figure is already measured, and the helper tunes the constants from the meter's
+own value. Past hours are **not** rewritten: each hour keeps the watts and the
+price it was recorded with.
+
+<details><summary>The same thing by hand</summary>
+
+Idle, nothing running: read the meter, then `pwr`, and set
+`baseline_w = meter_watts * psu_efficiency - cpu_w - gpu_w`. Under full load,
+`psu_efficiency = (change in cpu_w + gpu_w) / (change at the meter)`. If CPU
+power still disagrees, adjust `cpu.rapl_scale` (RAPL slightly under-reads
+socket draw on Zen 2). Edit `config.toml` and restart
+(`systemctl --user restart powermon`).
+
+</details>
 
 ### Supported hosts
 
@@ -708,6 +741,8 @@ prefers. On a host with no GPU and no readable RAPL, every term is modelled.
 | `GET /api/settings` | the settings the dashboard can change: `{"values": {section: {key: value}}, "overridden": ["tariff.rate", …], "editable": bool, "redacted": [...]}`. A `read` key gets the ntfy and webhook URLs as `""`, listed in `redacted` |
 | `POST /api/settings` | partial update, e.g. `{"tariff": {"rate": 0.31}}`. Admin only; requires `Content-Type: application/json` and `X-Powermon-Write: 1`, and refuses a cross-origin `Origin`. The whole resulting configuration is validated before anything is saved; errors are `400 {"error": "..."}` naming the key. Returns the new `GET` payload |
 | `DELETE /api/settings?key=tariff.rate` | drops one override so the `config.toml` value applies again. Same rules as `POST` |
+| `GET /api/calibration` | what the Accuracy helper needs, averaged over the last 30 s: `cpu_w`, `gpu_w`, `wall_w`, `modelled_w`, `baseline_w`, `psu_efficiency`, `busy`, `cpu_source`, `samples`, `meter` (a `[meter]` is configured); the watts are `null` with no samples. Same access as `/api/now` |
+| `POST /api/calibration` | body `{"idle": {cpu_w, gpu_w, wall_w}, "load": {...} or null}`. Returns the proposal `{baseline_w, psu_efficiency, warnings, modelled_idle_w, current}` and saves nothing. Admin only, same guards as `POST /api/settings` |
 | `GET /api/settings` → `contract` | for an admin, whether the [contract reader](#from-your-contract) can run: `{"llm": bool, "host", "model", "local": bool, "pdf": "pdftotext"\|"pypdf"\|null}`; `null` for a `read` key |
 | `POST /api/contract/text` | body: the PDF (`Content-Type: application/pdf`, up to 10 MiB). Returns the redacted text, extracted on this machine: `{"text", "chars" (before the 60,000-character cut), "truncated", "redactions": {"iban", "bic", "email", "phone", "number"}, "extractor"}`. `422` when there is no text layer or no extractor. Same guards as `POST /api/settings` |
 | `POST /api/contract/analyse` | body: `{"text": "..."}` (up to 60,000 characters). Sends the text to the `[llm]` endpoint and returns a proposal that is not saved: `{"proposal": {"tariff": {...}}, "evidence": [{"key", "value", "from", "quote"}], "warnings", "model", "host"}`. `409` when no model is configured, `429` while another analysis runs or after six in a minute, `502`/`504` when the model fails. Same guards as `POST /api/settings` |

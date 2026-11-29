@@ -70,7 +70,8 @@ DEFAULTS = {
                "dynamic_headers": ""},
     # 0 = not configured: no CO2 figure anywhere. An unknown is not a zero.
     "carbon": {"g_per_kwh": 0.0},
-    "power": {"psu_efficiency": 0.90, "baseline_w": 35.0},
+    # calibrated = the ISO date Apply in Settings > Accuracy last wrote these two; "" = never.
+    "power": {"psu_efficiency": 0.90, "baseline_w": 35.0, "calibrated": ""},
     "cpu": {"rapl_scale": 1.0, "idle_w": 30.0, "max_w": 142.0, "curve_exp": 1.25},
     "gpu": {"enabled": True},
     "meter": {"type": "none", "timeout": 1.0,
@@ -83,7 +84,9 @@ DEFAULTS = {
     # The same goes for every other limit below: 0 = off.
     "alerts": {"idle_w": 0.0, "after_min": 10.0, "remind_min": 60.0, "ntfy_url": "",
                "webhook_url": "", "gpu_temp_c": 0.0, "cpu_temp_c": 0.0, "temp_after_min": 5.0,
-               "disk_pct": 0.0, "month_budget": 0.0},
+               "disk_pct": 0.0, "month_budget": 0.0,
+               # idle_auto: the threshold is learned idle draw x (1 + margin %), not idle_w.
+               "idle_auto": False, "idle_margin_pct": 25.0},
     # after_idle_min = 0 leaves the machine alone: sleeping is the user's call.
     "suspend": {"after_idle_min": 0.0, "command": "systemctl suspend",
                 "max_cpu_pct": 20.0, "skip_if_logged_in": True},
@@ -1268,6 +1271,12 @@ CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts);
 """
 
 
+def hour_floor(t: float) -> int:
+    """Start of the local clock hour holding `t`: the key the hourly table uses."""
+    off = time.localtime(t).tm_gmtoff
+    return int((t + off) // 3600) * 3600 - off
+
+
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1385,8 +1394,7 @@ class Store:
         """
         with self._writing() as db:
             while t0 < t1:
-                off = time.localtime(t0).tm_gmtoff
-                hour = int((t0 + off) // 3600) * 3600 - off
+                hour = hour_floor(t0)
                 seg_end = min(t1, hour + 3600)
                 dt = seg_end - t0
                 factor = dt / 3600.0 if complete else 0.0
@@ -1804,10 +1812,23 @@ class IdleAlert:
     """
     CLEAR_S = 60.0   # below the threshold this long before the episode is over
     CLOCKS = ("_over_since", "_under_since")
+    LEARN_NEED = 24          # entirely idle hours before the learned level is trusted
+    LEARN_DAYS = 14
+    LEARN_MIN_SECS = 3300.0  # an hour counts only when at least this much of it was measured
+    LEARN_REFRESH_S = 3600.0
 
-    def __init__(self, cfg: dict, notifier: "Notifier"):
+    def __init__(self, cfg: dict, notifier: "Notifier", store=None):
         alerts = cfg["alerts"]
         self.idle_w = float(alerts["idle_w"])
+        self.auto = bool(alerts.get("idle_auto", False))
+        self.margin = float(alerts.get("idle_margin_pct", 25.0))
+        self._store = store
+        # Hours (hourly-table keys) in which the draw was over the threshold with
+        # the GPU idle. In memory only: an episode that spans a restart loses its
+        # earlier hours, and the median below is what still protects the level.
+        self._tainted: set[int] = set()
+        self._learned: tuple | None = None   # (computed at, hours seen, median W or None)
+        self._thr = self.idle_w
         self.after_s = float(alerts["after_min"]) * 60.0
         self.remind_s = float(alerts["remind_min"]) * 60.0
         self._notifier = notifier
@@ -1817,13 +1838,64 @@ class IdleAlert:
         self._alerted = False
         self._reminded = False
 
+    @property
+    def enabled(self) -> bool:
+        return self.auto or self.idle_w > 0
+
+    def learned(self, now: float) -> tuple[int, float | None]:
+        """(idle hours seen, median hourly wall watts or None until enough).
+
+        Hours that were entirely idle (no busy energy), fully covered and not
+        under an idle alert, from the last LEARN_DAYS days; asked of SQL at most
+        once an hour. The MEDIAN, not the mean: a stuck process or a long spike
+        is exactly what this alert exists to catch, and a mean would let it raise
+        its own bar, where a median needs more than half of the hours to be bad.
+        Hours that were over the threshold are excluded as well, so an episode
+        that lasts days cannot become the new normal.
+        """
+        if self._learned is None or not 0 <= now - self._learned[0] < self.LEARN_REFRESH_S:
+            have, median = self._learned[1:] if self._learned else (0, None)
+            if self._store is not None:
+                end = hour_floor(now)
+                start = end - self.LEARN_DAYS * 86400
+                self._tainted = {h for h in self._tainted if h >= start}
+                try:
+                    rows = self._store.query(
+                        "SELECT hour, wh, secs FROM hourly WHERE hour >= ? AND hour < ?"
+                        " AND wh_busy = 0 AND secs >= ? AND secs_missing = 0",
+                        (start, end, self.LEARN_MIN_SECS))
+                except sqlite3.Error:
+                    rows = None   # keep the last answer and try again next hour
+                if rows is not None:
+                    watts = [r["wh"] * 3600.0 / r["secs"] for r in rows
+                             if r["hour"] not in self._tainted]
+                    have = len(watts)
+                    median = statistics.median(watts) if have >= self.LEARN_NEED else None
+            self._learned = (now, have, median)
+        return self._learned[1], self._learned[2]
+
+    def threshold(self, now: float) -> float:
+        """The one place the limit comes from; 0 = off (including still learning)."""
+        if not self.auto:
+            return self.idle_w
+        median = self.learned(now)[1]
+        return median * (1.0 + self.margin / 100.0) if median is not None else 0.0
+
+    def state(self, now: float) -> dict:
+        thr = self.threshold(now)
+        have = self.learned(now)[0] if self.auto else 0
+        return {"threshold_w": thr if thr > 0 else None, "auto": self.auto,
+                "learning": {"have": have, "need": self.LEARN_NEED}
+                if self.auto and thr <= 0 else None}
+
     def observe(self, now: float, total_w: float | None, busy: bool, detail=str) -> dict:
         """Feed one sample; returns the state published in /api/now.
 
         `detail` is called only when a push is actually sent, so describing the
         cause can afford to take a moment.
         """
-        over = self.idle_w > 0 and not busy and total_w is not None and total_w > self.idle_w
+        self._thr = thr = self.threshold(now)
+        over = thr > 0 and not busy and total_w is not None and total_w > thr
         if over:
             self._under_since = None
             if self._over_since is None:
@@ -1832,13 +1904,13 @@ class IdleAlert:
             if not self._alerted and now - self._over_since >= self.after_s:
                 self._alerted = True
                 self._push(f"{self._host} idle at {total_w:.0f} W",
-                           f"GPU idle, but the wall draw has been above {self.idle_w:.0f} W "
+                           f"GPU idle, but the wall draw has been above {thr:.0f} W "
                            f"for {minutes:.0f} min. {detail()}", "default", "warning")
             elif (self._alerted and not self._reminded and self.remind_s > 0
                   and now - self._over_since >= self.remind_s):
                 self._reminded = True
                 self._push(f"{self._host} still idle at {total_w:.0f} W",
-                           f"Above {self.idle_w:.0f} W with the GPU idle for {minutes:.0f} min. "
+                           f"Above {thr:.0f} W with the GPU idle for {minutes:.0f} min. "
                            f"{detail()}", "urgent", "rotating_light")
         elif self._over_since is not None:
             if self._under_since is None:
@@ -1848,18 +1920,21 @@ class IdleAlert:
                     minutes = (self._under_since - self._over_since) / 60.0
                     watts = f"{total_w:.0f} W" if total_w is not None else "normal"
                     self._push(f"{self._host} back to {watts}",
-                               f"Idle draw was above {self.idle_w:.0f} W for {minutes:.0f} min.",
+                               f"Idle draw was above {thr:.0f} W for {minutes:.0f} min.",
                                "low", "white_check_mark")
                 self._over_since = self._under_since = None
                 self._alerted = self._reminded = False
-        return {"active": self._alerted, "since": self._over_since if self._alerted else None}
+        if self._over_since is not None:
+            self._tainted.add(hour_floor(now))
+        return {"active": self._alerted, "since": self._over_since if self._alerted else None,
+                **self.state(now)}
 
     def entry(self) -> dict | None:
         """This alert as one /api/now `alerts` row, or None while quiet."""
         if not self._alerted:
             return None
         return {"kind": "idle", "since": self._over_since,
-                "message": f"Wall draw above {self.idle_w:.0f} W while the GPU is idle"}
+                "message": f"Wall draw above {self._thr:.0f} W while the GPU is idle"}
 
     def _push(self, title: str, body: str, priority: str, tags: str) -> None:
         self._notifier.push("idle", title, body, priority, tags)
@@ -2177,8 +2252,15 @@ class IdleSuspend:
 #   [meter], [sampling]       URLs fetched with headers again; the database path
 #   [llm]                     a URL the daemon posts contract text to, and its key
 
-# float = a number, 0 or more; "signed" = any number; a tuple = one of those
-# strings; "url" = http(s) or empty.
+class Range(tuple):
+    """A number within [lo, hi], inclusive."""
+    def __new__(cls, lo: float, hi: float):
+        return super().__new__(cls, (lo, hi))
+
+
+# float = a number, 0 or more; "signed" = any number; Range = a number within
+# bounds; a tuple = one of those strings; "url" = http(s) or empty; "date" = an
+# ISO date (YYYY-MM-DD) or empty.
 EDITABLE = {
     "tariff": {"mode": Tariff.MODES, "rate": float, "standing_charge_per_day": float,
                "tax_pct": float, "currency": str, "symbol": str, "tou_weekday": str,
@@ -2186,7 +2268,12 @@ EDITABLE = {
                "dynamic_source": ("",) + Tariff.SOURCES, "dynamic_zone": str,
                "dynamic_scale": float, "dynamic_surcharge": "signed"},
     "carbon": {"g_per_kwh": float},
-    "alerts": {"idle_w": float, "after_min": float, "remind_min": float, "ntfy_url": "url",
+    # Both are read from cfg["power"] on every sample, so a change applies to the
+    # next one; recorded hours keep the watts they were integrated with.
+    "power": {"baseline_w": Range(0.0, 2000.0), "psu_efficiency": Range(0.5, 1.0),
+              "calibrated": "date"},
+    "alerts": {"idle_auto": bool, "idle_margin_pct": Range(5.0, 200.0), "idle_w": float,
+               "after_min": float, "remind_min": float, "ntfy_url": "url",
                "webhook_url": "url", "gpu_temp_c": float, "cpu_temp_c": float,
                "temp_after_min": float, "disk_pct": float, "month_budget": float},
     "suspend": {"after_idle_min": float, "max_cpu_pct": float, "skip_if_logged_in": bool},
@@ -2247,13 +2334,17 @@ def coerce_setting(name: str, value):
         if isinstance(value, bool):
             return value
         raise ValueError(f"{name} must be true or false")
-    if kind in (float, "signed"):
+    if kind in (float, "signed") or isinstance(kind, Range):
         number = None
         if not isinstance(value, bool):   # float(True) is 1.0
             try:
                 number = float(value)
             except (TypeError, ValueError):
                 pass
+        if isinstance(kind, Range):
+            if number is not None and kind[0] <= number <= kind[1]:   # NaN fails both
+                return number
+            raise ValueError(f"{name} must be a number from {kind[0]:g} to {kind[1]:g}")
         if number is not None and math.isfinite(number) and (kind == "signed" or number >= 0):
             return number
         raise ValueError(f"{name} must be a number" + ("" if kind == "signed" else ", 0 or more"))
@@ -2265,6 +2356,14 @@ def coerce_setting(name: str, value):
         # Notifier ignores anything else, and urlopen would read file:// too.
         if text and (parts.scheme not in ("http", "https") or not parts.netloc):
             raise ValueError(f"{name} must be an http:// or https:// URL, or empty")
+    elif kind == "date":
+        try:
+            if text:
+                if len(text) != 10:
+                    raise ValueError
+                datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"{name} must be a date such as 2026-11-29, or empty") from None
     elif isinstance(kind, tuple):
         text = text.lower()
         if text not in kind:
@@ -2302,7 +2401,7 @@ def build_policies(cfg: dict, store) -> dict:
     temp_s = float(a["temp_after_min"]) * 60.0
     return {
         "tariff": Tariff(cfg),
-        "alert": IdleAlert(cfg, notifier),
+        "alert": IdleAlert(cfg, notifier, store),
         "thresholds": {
             "gpu_temp": ThresholdAlert("gpu_temp", "GPU temperature", " °C",
                                        a["gpu_temp_c"], temp_s, notifier),
@@ -3411,7 +3510,10 @@ class Monitor:
         pairs += [(getattr(self, "thresholds", {}).get(k), new)
                   for k, new in policies["thresholds"].items()]
         for old, new in pairs:
-            enabled = (new.idle_w if isinstance(new, IdleAlert) else new.limit) > 0
+            enabled = new.enabled if isinstance(new, IdleAlert) else new.limit > 0
+            if isinstance(new, IdleAlert) and old is not None:
+                # What was learned and which hours were alerting outlive any edit.
+                new._tainted, new._learned = old._tainted, old._learned
             if old is not None and enabled:
                 for name in ("_over_since", "_under_since", "_alerted", "_reminded"):
                     if hasattr(old, name):
@@ -3586,6 +3688,7 @@ class Monitor:
             # No fabricated point: the sparkline shows a shorter series rather
             # than a dip that never happened.
             self.recent.append({"ts": now, "total_w": total_w, "cpu_w": cpu_w, "gpu_w": gpu_w,
+                                "busy": busy,
                                 "gpu_temp": gpu.get("temp"), "cpu_temp": row["cpu_temp"],
                                 "cpu_pct": util, "gpu_util": row["gpu_util"]})
             del self.recent[:-180]
@@ -3914,7 +4017,8 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
                 "count": gpu.get("count", 0), "devices": gpu.get("devices", [])},
         "mem": latest.get("mem", {}), "disk": latest.get("disk", {}),
         "net": latest.get("net", {}), "busy": bool(latest["busy"]),
-        "alert": latest.get("alert") or {"active": False, "since": None},
+        "alert": latest.get("alert") or {"active": False, "since": None, "threshold_w": None,
+                                         "auto": False, "learning": None},
         "alerts": latest.get("alerts", []),
         "run": monitor.runs.current(carbon),
         "suspend": {"enabled": monitor.suspend.enabled,
@@ -3933,6 +4037,7 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
                  "tax_pct": float(tariff.get("tax_pct", 0.0) or 0.0),
                  "baseline_w": float(cfg["power"]["baseline_w"]),
                  "psu_efficiency": float(cfg["power"]["psu_efficiency"]),
+                 "calibrated": cfg["power"].get("calibrated") or "",
                  "interval": float(cfg["sampling"]["interval"]),
                  "host": monitor.system["host"] or socket.gethostname(),
                  "uptime_s": monitor.system["uptime"](), "demo": monitor.demo,
@@ -3942,6 +4047,122 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
                  # a field that may not exist in an older daemon.
                  "version": __version__},
     }
+
+
+# --------------------------------------------------------------------------- calibration
+#
+# Without a wall meter the wall figure is (cpu + gpu + baseline) / efficiency.
+# Two readings at a plug meter pin down the two constants; the arithmetic lives
+# here once, and the dashboard only asks for it (POST /api/calibration).
+
+CAL_WINDOW_S = 30.0
+CAL_MIN_SPAN_W = 50.0            # below this the two readings cannot separate the unknowns
+CAL_EFF_RANGE = (0.60, 0.99)
+CAL_BASELINE_MAX_W = 500.0
+
+
+def calibrate(idle: dict, load: dict | None, current: dict, cpu_source: str | None = None) -> dict:
+    """Proposed {baseline_w, psu_efficiency, warnings} from meter readings.
+
+    Each reading is {cpu_w, gpu_w, wall_w}: the daemon's CPU and GPU watts and
+    what the plug meter showed at the same time. The model is
+        wall = (cpu + gpu + baseline) / eff
+    One reading cannot give both constants, so the efficiency stays as it is and
+        baseline = wall * eff - cpu - gpu.
+    Two readings at different loads give two equations:
+        eff = (cpu + gpu at load - at idle) / (wall at load - at idle),
+    then the baseline from the idle reading with that efficiency. The slope is a
+    small difference of large numbers, so it is refused (with the reason, and the
+    one-reading answer instead) when the readings are under 50 W apart, when the
+    efficiency comes out outside 0.60-0.99, or when the baseline is negative or
+    above 500 W: each means a mistyped reading or a CPU figure that is only an
+    estimate, not a PSU that really is that poor.
+    """
+    def reading(r, name):
+        try:
+            out = {k: float(r[k]) for k in ("cpu_w", "gpu_w", "wall_w")}
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"{name} needs cpu_w, gpu_w and wall_w as numbers") from None
+        if not all(math.isfinite(v) and v >= 0 for v in out.values()) or out["wall_w"] <= 0:
+            raise ValueError(f"{name}: watts must be finite, and the meter reading above 0")
+        return out
+    idle = reading(idle, "idle")
+    load = reading(load, "load") if load is not None else None
+    eff = float(current["psu_efficiency"])
+    base = float(current["baseline_w"])
+    warnings: list[str] = []
+    idle_dc = idle["cpu_w"] + idle["gpu_w"]
+    if load is not None:
+        d_wall = load["wall_w"] - idle["wall_w"]
+        d_dc = load["cpu_w"] + load["gpu_w"] - idle_dc
+        why = None
+        if d_wall < CAL_MIN_SPAN_W:
+            why = (f"The two meter readings are only {d_wall:.0f} W apart; under "
+                   f"{CAL_MIN_SPAN_W:.0f} W the difference is too small to tell the PSU "
+                   "efficiency from the baseline, so a mistyped watt would swing the result.")
+        else:
+            solved = round(d_dc / d_wall, 2)
+            if not CAL_EFF_RANGE[0] <= solved <= CAL_EFF_RANGE[1]:
+                why = (f"The readings imply a PSU efficiency of {solved:.2f}, outside "
+                       f"{CAL_EFF_RANGE[0]:.2f}-{CAL_EFF_RANGE[1]:.2f}. Real supplies are not that "
+                       "good or bad, so a meter reading was probably mistyped, or the CPU "
+                       "figure is wrong (it is an estimate without RAPL).")
+            elif not 0 <= idle["wall_w"] * solved - idle_dc <= CAL_BASELINE_MAX_W:
+                why = (f"With an efficiency of {solved:.2f} the baseline would be "
+                       f"{idle['wall_w'] * solved - idle_dc:.0f} W, which is not a plausible "
+                       "board, RAM and drives figure; a reading is probably mistyped.")
+            else:
+                eff = solved
+        if why:
+            warnings.append(why + f" Kept the efficiency at {eff:.2f} and used the idle reading only.")
+    baseline = round(idle["wall_w"] * eff - idle_dc)
+    if not 0 <= baseline <= CAL_BASELINE_MAX_W:
+        warnings.append(f"The idle reading gives a baseline of {baseline:.0f} W, which is not "
+                        "plausible (below 0 or above 500 W): check the meter reading, which "
+                        f"should be the whole machine's draw. Baseline left at {base:.0f} W.")
+        baseline = base
+    if cpu_source == "estimated":
+        warnings.append("CPU power is estimated from utilisation (about +/-20 W), and the "
+                        "result inherits that error. Enable measured CPU power with "
+                        "install.sh --rapl, then calibrate again.")
+    return {"baseline_w": float(baseline), "psu_efficiency": round(eff, 2), "warnings": warnings}
+
+
+def calibration_payload(monitor: Monitor, cfg: dict, now: float) -> dict:
+    """What the helper needs, averaged over the last 30 s of samples so one noisy
+    reading does not decide it. Nulls (not zeros) when there are no samples."""
+    rows = [r for r in list(monitor.recent) if r["ts"] >= now - CAL_WINDOW_S]
+
+    def mean(key):
+        return sum(r[key] for r in rows) / len(rows) if rows else None
+    cpu_w, gpu_w, wall_w = mean("cpu_w"), mean("gpu_w"), mean("total_w")
+    p = cfg["power"]
+    eff = max(0.5, min(1.0, float(p["psu_efficiency"])))
+    return {"cpu_w": cpu_w, "gpu_w": gpu_w, "wall_w": wall_w,
+            "modelled_w": None if cpu_w is None else (cpu_w + gpu_w + float(p["baseline_w"])) / eff,
+            "baseline_w": float(p["baseline_w"]), "psu_efficiency": float(p["psu_efficiency"]),
+            "calibrated": p.get("calibrated") or "",
+            "busy": any(r["busy"] for r in rows), "cpu_source": monitor.cpu.source,
+            "samples": len(rows), "meter": monitor.meter.meter is not None,
+            "residual_w": monitor.latest.get("residual_w")}
+
+
+def calibration_proposal(cfg: dict, raw: bytes) -> dict:
+    """POST /api/calibration: computes and returns, stores nothing."""
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise ValueError("the body is not valid JSON") from None
+    if not isinstance(body, dict) or "idle" not in body:
+        raise ValueError('expected {"idle": {cpu_w, gpu_w, wall_w}, "load": {...} or null}')
+    cur = {"baseline_w": float(cfg["power"]["baseline_w"]),
+           "psu_efficiency": float(cfg["power"]["psu_efficiency"])}
+    out = calibrate(body["idle"], body.get("load"), cur, body.get("cpu_source"))
+    idle = body["idle"]
+    dc = float(idle["cpu_w"]) + float(idle["gpu_w"])
+    return {**out, "current": cur,
+            # What the proposed constants make the model say for the idle reading.
+            "modelled_idle_w": (dc + out["baseline_w"]) / out["psu_efficiency"]}
 
 
 # --------------------------------------------------------------------------- peers
@@ -4290,6 +4511,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/metrics":
                 self._send(200, prometheus_text(now_payload(self.monitor, self.store, self.cfg)).encode(),
                            "text/plain; version=0.0.4; charset=utf-8")
+            elif path == "/api/calibration":
+                self._json(calibration_payload(self.monitor, self.cfg, time.time()))
             elif path == "/api/settings":
                 self._json(settings_payload(self.cfg, self.cfg_path, self._settings_admin()))
             elif path == "/healthz":
@@ -4320,6 +4543,7 @@ class Handler(BaseHTTPRequestHandler):
     # one runs a parser on an upload and the other sends text off the machine
     # at the operator's expense, so they pass every guard a settings write does.
     WRITE_ROUTES = {"/api/settings": ("application/json", SETTINGS_BODY_MAX),
+                    "/api/calibration": ("application/json", SETTINGS_BODY_MAX),
                     "/api/contract/text": ("application/pdf", CONTRACT_PDF_MAX),
                     "/api/contract/analyse": ("application/json", CONTRACT_BODY_MAX)}
 
@@ -4350,6 +4574,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": refusal[1]}, refusal[0])
             if not self._settings_admin():
                 return self._json({"error": "changing settings needs an admin key"}, 403)
+            if path == "/api/calibration":   # computes only: nothing is saved
+                return self._json(calibration_proposal(
+                    self.cfg, self.rfile.read(int(self.headers["Content-Length"]))))
             if path != "/api/settings":
                 return self._contract(path, client)
             changes = reset = None
@@ -4731,6 +4958,7 @@ currency = "EUR"
 g_per_kwh = 380.0
 [alerts]
 idle_w = 150.0
+idle_auto = true
 [activity]
 run_gap_s = 60.0
 """   # run_gap_s below the 90 s idle phase, so each live "training" is its own run.

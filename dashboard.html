@@ -388,6 +388,15 @@
   #ct-evidence { margin: 8px 0 0; padding-left: 18px; }
   #ct-evidence li { margin-bottom: 4px; }
   #ct-evidence q { color: var(--ink-3); font-style: italic; }
+  .cal { grid-column: 1 / -1; font-size: var(--fs-sm); color: var(--ink-2); margin: 0 0 14px; }
+  .cal ol { margin: 0; padding-left: 20px; display: grid; gap: 12px; }
+  .cal .cal-row { display: flex; gap: 8px 10px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+  .cal .cal-row input { width: 9em; font: 13px/1.3 var(--mono); color: var(--ink); background: var(--panel-2);
+    border: 1px solid var(--rule-strong); border-radius: var(--r-sm); padding: 8px 10px; }
+  .cal-result { margin: 12px 0 0; padding: 8px 12px; border-left: 3px solid var(--power); color: var(--ink); }
+  .cal-result[hidden], .cal[hidden] { display: none; }
+  .cal-warn { color: var(--warn); margin: 8px 0 0; padding-left: 18px; }
+  .cal-warn:empty { display: none; }
   .set-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 18px;
                  padding-top: 14px; border-top: 1px solid var(--rule); }
   #set-err { color: var(--crit); font-size: var(--fs-sm); }
@@ -463,6 +472,7 @@
     <button type="button" role="tab" id="tab-price" aria-controls="pane-price" aria-selected="true">Price</button>
     <button type="button" role="tab" id="tab-alerts" aria-controls="pane-alerts" aria-selected="false" tabindex="-1">Alerts</button>
     <button type="button" role="tab" id="tab-sleep" aria-controls="pane-sleep" aria-selected="false" tabindex="-1">Sleep</button>
+    <button type="button" role="tab" id="tab-accuracy" aria-controls="pane-accuracy" aria-selected="false" tabindex="-1">Accuracy</button>
   </div>
   <fieldset id="set-fields">
     <fieldset class="pane" id="pane-price" role="tabpanel" aria-labelledby="tab-price">
@@ -555,9 +565,14 @@ model = "model-id"</pre>
       <legend class="sr-only">Alerts</legend>
       <p class="hint pane-intro">Empty or 0 turns each one off.</p>
       <div class="fields">
+        <div class="field check"><input id="f-idleauto" type="checkbox" data-key="alerts.idle_auto">
+          <span class="lrow"><label for="f-idleauto">Learn the idle level automatically</label></span></div>
+        <div class="field"><span class="lrow"><label for="f-idlemargin">Margin above the learned level (%)</label></span>
+          <input id="f-idlemargin" type="number" step="any" min="5" max="200" data-key="alerts.idle_margin_pct"></div>
+        <p class="hint" id="idle-auto-note" style="grid-column: 1 / -1; margin: 0">Off: you set the limit below. On: the limit is the median draw of the hours the GPU was idle for the whole hour, over the last 14 days, plus the margin. One long spike cannot raise it; the alert stays off until 24 such hours have been seen.</p>
         <div class="field"><span class="lrow"><label for="f-idle">Idle draw above (W)</label></span>
           <input id="f-idle" type="number" step="any" min="0" data-key="alerts.idle_w">
-          <span class="hint">Alert when the GPU is idle but the wall draw stays above this.</span></div>
+          <span class="hint" id="f-idle-hint">Alert when the GPU is idle but the wall draw stays above this.</span></div>
         <div class="field"><span class="lrow"><label for="f-after">…for (minutes)</label></span>
           <input id="f-after" type="number" step="any" min="0" data-key="alerts.after_min">
           <span class="hint">How long before the first push.</span></div>
@@ -581,6 +596,40 @@ model = "model-id"</pre>
         <div class="field"><span class="lrow"><label for="f-hook">Webhook URL</label></span>
           <input id="f-hook" type="url" data-key="alerts.webhook_url">
           <span class="hint">Receives each alert as a JSON POST.</span></div>
+      </div>
+    </fieldset>
+
+    <fieldset class="pane" id="pane-accuracy" role="tabpanel" aria-labelledby="tab-accuracy" hidden>
+      <legend class="sr-only">Accuracy</legend>
+      <p class="hint pane-intro">With a plug-in power meter, two readings fit the two constants behind the wall figure. Saving changes new samples only: hours already recorded keep the numbers they were recorded with.</p>
+      <div class="cal" id="cal-steps">
+        <ol>
+          <li>Let the machine sit idle for a minute, then type what the plug meter shows (watts).
+            <div class="cal-row"><input id="cal-idle-w" type="number" step="any" min="0" aria-label="Meter reading at idle, watts" placeholder="W at idle">
+              <button type="button" id="cal-idle-take">Take reading</button> <span class="hint" id="cal-idle-out" aria-live="polite"></span></div></li>
+          <li>Optional, and more accurate: start a heavy job, wait until the draw is steady, type the meter reading again.
+            <div class="cal-row"><input id="cal-load-w" type="number" step="any" min="0" aria-label="Meter reading under load, watts" placeholder="W under load">
+              <button type="button" id="cal-load-take">Take reading</button> <span class="hint" id="cal-load-out" aria-live="polite"></span></div></li>
+        </ol>
+      </div>
+      <div class="cal" id="cal-meter" hidden>
+        <p style="margin:0 0 8px">A wall meter is configured, so the wall figure is already measured. <b id="cal-residual"></b> That gap is the meter minus the model: it is what the baseline and PSU efficiency below are getting wrong.</p>
+        <button type="button" id="cal-tune">Tune the constants from the meter</button> <span class="hint" id="cal-meter-out" aria-live="polite"></span>
+      </div>
+      <p class="cal-result" id="cal-result" hidden aria-live="polite"></p>
+      <ul class="cal-warn" id="cal-warn"></ul>
+      <div class="cal-row cal" id="cal-apply-row" hidden style="margin-top:8px"><button type="button" id="cal-apply">Apply</button>
+        <span class="hint">Fills in the fields below. You still press Save.</span></div>
+      <div class="fields">
+        <div class="field"><span class="lrow"><label for="f-baseline">Baseline (W)</label></span>
+          <input id="f-baseline" type="number" step="any" min="0" max="2000" data-key="power.baseline_w">
+          <span class="hint">Board, RAM, drives and fans.</span></div>
+        <div class="field"><span class="lrow"><label for="f-eff">PSU efficiency</label></span>
+          <input id="f-eff" type="number" step="0.01" min="0.5" max="1" data-key="power.psu_efficiency">
+          <span class="hint">0.5 to 1.</span></div>
+        <div class="field"><span class="lrow"><label for="f-calibrated">Calibrated on</label></span>
+          <input id="f-calibrated" type="date" data-key="power.calibrated">
+          <span class="hint">Set by Apply; empty means the constants are configured guesses.</span></div>
       </div>
     </fieldset>
 
@@ -1236,6 +1285,8 @@ function renderBanners(issues) {
 function bannerItems(d) {
   const items = [...((d && d.health && d.health.issues) || []),
           ...((d && d.alerts) || []).map((a) => ({ level: "warn", title: "Alert", message: a.message }))];
+  const l = d && d.alert && d.alert.learning;
+  if (l) items.push({ level: "info", title: "Idle alert", message: `learning: ${l.have} of ${l.need} idle hours seen. It stays off until then.` });
   const s = d && d.suspend;
   if (s && s.enabled && s.in_s != null && s.in_s < 600)
     items.push({ level: "info", title: "Sleep", message: `Going to sleep in ${Math.max(1, Math.ceil(s.in_s / 60))} min (idle)` });
@@ -1246,6 +1297,7 @@ function bannerItems(d) {
 function renderLive(d) {
   NOW = d;
   const meta = d.meta || {}, P = d.power || {};
+  if (d.alert && "threshold_w" in d.alert) IDLE_W = d.alert.threshold_w > 0 ? d.alert.threshold_w : 0;
   SYM = meta.symbol || "€";
   NO_TARIFF = meta.mode === "none";
   $("demo-badge").hidden = !meta.demo;
@@ -1264,13 +1316,17 @@ function renderLive(d) {
   renderProcs(d);
   renderBanners(bannerItems(d));
 
-  $("model-note").textContent =
-    `Wall power = (CPU + GPU + ${fmt.w(meta.baseline_w)} W baseline) ÷ `
-    + `${meta.psu_efficiency} PSU efficiency. GPU watts come from the card's own sensor; `
-    + `CPU watts are ${P.source === "rapl" ? "read from the RAPL energy counter" :
-        "estimated from utilisation (see README to enable RAPL)"}; `
-    + `the baseline and PSU efficiency are configured constants, so the total is a close `
-    + `estimate, not a metered reading. Calibrate both in config.toml against a plug meter.`;
+  const formula = `(CPU + GPU + ${fmt.w(meta.baseline_w)} W baseline) ÷ ${meta.psu_efficiency} PSU efficiency`;
+  const cpuNote = P.source === "rapl" ? "read from the RAPL energy counter"
+    : "estimated from utilisation (see README to enable RAPL)";
+  $("model-note").textContent = P.wall_source === "meter"
+    ? `Wall power is read from the configured meter. The model, ${formula}, only splits it between `
+      + `CPU, GPU and the rest. GPU watts come from the card's own sensor; CPU watts are ${cpuNote}.`
+    : `Wall power = ${formula}. GPU watts come from the card's own sensor; CPU watts are ${cpuNote}; `
+      + (meta.calibrated
+        ? `the baseline and PSU efficiency were calibrated against a meter on ${meta.calibrated}, so the total is a close estimate, not a metered reading.`
+        : `the baseline and PSU efficiency are configured constants, so the total is a close estimate, not a metered reading. Calibrate them against a plug meter in Settings, Accuracy.`);
+  if ($("settings").open) showIdleAuto();
 }
 
 function renderProcs(d) {
@@ -1989,7 +2045,11 @@ const keyInputs = () => [...document.querySelectorAll("#set-form [data-key]")];
 /* The idle alert threshold marks the dial. Read quietly once at start and after
    every save; a server without the settings API simply leaves it off. */
 function noteIdleThreshold(p) {
-  const v = p && p.values && p.values.alerts ? Number(p.values.alerts.idle_w) : 0;
+  // The live alert block carries the effective limit (learned or typed); this
+  // is only the fallback for a daemon that does not send it yet, or before the first reading.
+  if (NOW && NOW.alert && "threshold_w" in NOW.alert) return;
+  const a = p && p.values && p.values.alerts;
+  const v = a && !a.idle_auto ? Number(a.idle_w) : 0;
   IDLE_W = v > 0 ? v : 0;
   if (NOW) { updateDial(NOW); applyState(Date.now() - lastOk > 12000); }
 }
@@ -2019,6 +2079,17 @@ function showMode() {
     : "Used for hours the schedule or the live price does not cover.";
 }
 
+/* Learn the idle level automatically: the typed limit is replaced by the learned one. */
+function showIdleAuto() {
+  const on = $("f-idleauto").checked, a = (NOW && NOW.alert) || {};
+  $("f-idle").disabled = on;
+  $("f-idlemargin").disabled = !on;
+  $("f-idle-hint").textContent = !on ? "Alert when the GPU is idle but the wall draw stays above this."
+    : a.learning ? `Learning: ${a.learning.have} of ${a.learning.need} idle hours seen. The alert is off until then.`
+    : a.auto && a.threshold_w > 0 ? `Learned: the alert level is now ${fmt.w(a.threshold_w)} W.`
+    : "The level is learned once the setting is saved.";
+}
+
 function setReadOnly(why) {
   $("set-fields").disabled = !!why;
   $("set-save").hidden = !!why;
@@ -2044,6 +2115,7 @@ function fillSettings(p) {
     }
   });
   showMode();
+  showIdleAuto();
   setReadOnly(p.editable ? null : (p.redacted && p.redacted.length
     ? "Read-only: this key cannot change settings (it needs admin scope)."
     : "Read-only: changing settings from the web is turned off on the server."));
@@ -2108,10 +2180,12 @@ $("settings-btn").addEventListener("click", async () => {
     renderBanners([why, ...bannerItems(NOW)]);
     return;
   }
+  calReset();
   dlg.showModal();
 });
 $("set-cancel").addEventListener("click", () => dlg.close());
 $("f-mode").addEventListener("change", showMode);
+$("f-idleauto").addEventListener("change", showIdleAuto);
 $("set-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const body = {};
@@ -2143,6 +2217,87 @@ $("bill-fill").addEventListener("click", () => {
   }
   $("bill-out").textContent = done.length ? "Filled in " + done.join(" and ") + ". Save to apply."
     : "Enter the kWh and the charge for them.";
+});
+
+/* Accuracy. The page only captures readings and shows the proposal; the
+   arithmetic is the server's (POST api/calibration computes, saves nothing),
+   so there is one implementation. Apply fills the inputs; Save is still the user's. */
+let CAL = { idle: null, load: null, src: null, proposal: null };
+const calFmt = (v) => fmt.w(v);
+function calReset() {
+  CAL = { idle: null, load: null, src: null, proposal: null };
+  ["cal-idle-w", "cal-load-w"].forEach((id) => { $(id).value = ""; });
+  ["cal-idle-out", "cal-load-out", "cal-meter-out"].forEach((id) => { $(id).textContent = ""; });
+  $("cal-result").hidden = $("cal-apply-row").hidden = true;
+  $("cal-warn").textContent = "";
+  const m = NOW && NOW.power && NOW.power.wall_source === "meter";
+  $("cal-steps").hidden = !!m;
+  $("cal-meter").hidden = !m;
+  const r = NOW && NOW.power && NOW.power.residual_w;
+  $("cal-residual").textContent = r == null ? "" : `Right now the meter reads ${r >= 0 ? "+" : "−"}${Math.abs(r).toFixed(1)} W against the model.`;
+}
+async function calGet() {
+  const r = await fetch("api/calibration", { cache: "no-store" });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const c = await r.json();
+  if (!c.samples) throw new Error("no samples yet; try again in a few seconds");
+  return c;
+}
+async function calCompute(note) {
+  try {
+    const r = await fetch("api/calibration", {
+      method: "POST", cache: "no-store",
+      body: JSON.stringify({ idle: CAL.idle, load: CAL.load, cpu_source: CAL.src }),
+      headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" },
+    });
+    const p = await r.json().catch(() => ({}));
+    if (!r.ok) { note(p.error || `The server returned HTTP ${r.status}.`); return; }
+    CAL.proposal = p;
+    $("cal-result").textContent = `Baseline ${calFmt(p.baseline_w)} W, PSU efficiency ${p.psu_efficiency.toFixed(2)} `
+      + `(was ${calFmt(p.current.baseline_w)} W, ${p.current.psu_efficiency.toFixed(2)}). `
+      + `The model now reads ${calFmt(p.modelled_idle_w)} W at idle against your meter's ${calFmt(CAL.idle.wall_w)} W.`;
+    $("cal-result").hidden = $("cal-apply-row").hidden = false;
+    const ul = $("cal-warn");
+    ul.textContent = "";
+    p.warnings.forEach((w) => hel("li", null, ul, w));
+  } catch (e) { note("Cannot reach powermon."); }
+}
+async function calTake(which) {
+  const out = $(`cal-${which}-out`), typed = parseFloat($(`cal-${which}-w`).value);
+  if (!(typed > 0)) { out.textContent = "Type the meter's watts first."; return; }
+  try {
+    const c = await calGet();
+    CAL[which] = { cpu_w: c.cpu_w, gpu_w: c.gpu_w, wall_w: typed };
+    CAL.src = c.cpu_source;
+    out.textContent = `Captured CPU ${calFmt(c.cpu_w)} W and GPU ${calFmt(c.gpu_w)} W, averaged over ${c.samples} samples.`
+      + (which === "idle" && c.busy ? " The GPU is busy, so this is not an idle reading." : "")
+      + (which === "load" && !c.busy ? " The GPU looks idle: is the job running?" : "");
+  } catch (e) { out.textContent = `Could not read the daemon: ${e.message}.`; return; }
+  if (CAL.idle) calCompute((m) => { out.textContent = m; });
+  else out.textContent += " Take the idle reading first.";
+}
+$("cal-idle-take").addEventListener("click", () => calTake("idle"));
+$("cal-load-take").addEventListener("click", () => calTake("load"));
+$("cal-tune").addEventListener("click", async () => {
+  const out = $("cal-meter-out");
+  try {
+    const c = await calGet();
+    if (c.busy) { out.textContent = "The GPU is busy. Tune while the machine is idle."; return; }
+    CAL.idle = { cpu_w: c.cpu_w, gpu_w: c.gpu_w, wall_w: c.wall_w };   // the meter's own value
+    CAL.load = null; CAL.src = c.cpu_source;
+    out.textContent = "";
+    calCompute((m) => { out.textContent = m; });
+  } catch (e) { out.textContent = `Could not read the daemon: ${e.message}.`; }
+});
+$("cal-apply").addEventListener("click", () => {
+  const p = CAL.proposal;
+  if (!p) return;
+  $("f-baseline").value = String(p.baseline_w);
+  $("f-eff").value = p.psu_efficiency.toFixed(2);
+  const d = new Date();
+  $("f-calibrated").value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  $("cal-warn").textContent = "";
+  hel("li", null, $("cal-warn"), "Filled in below. Press Save to use them for new samples; recorded history is not rewritten.");
 });
 
 /* Read it from your contract. Step 1 turns the PDF into redacted text on the

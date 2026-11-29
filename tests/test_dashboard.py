@@ -75,6 +75,10 @@ class DemoServer(unittest.TestCase):
         self.assertEqual(now["meta"]["host"], "demo-server")
         self.assertEqual(now["gpu"]["name"], "Demo GPU 24 GB")
         self.assertGreater(now["power"]["total_w"], 50)
+        self.assertTrue(now["alert"]["auto"])              # the demo learns its idle level
+        self.assertGreater(now["alert"]["threshold_w"], 100)
+        self.monitor.sample_once()      # no sampler thread here: the 30 s window needs a fresh reading
+        self.assertGreaterEqual(self.json("/api/calibration")["samples"], 1)
         self.assertGreater(now["totals"]["month"]["kwh"], 0)
         self.assertGreater(now["totals"]["all"]["cost"], 0)
         for span, minimum in (("24h", 100), ("7d", 100), ("30d", 20), ("90d", 20)):

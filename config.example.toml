@@ -103,6 +103,9 @@ baseline_w = 35.0          # DC draw of everything that is not CPU or GPU:
                            # motherboard, RAM, drives, fans, chipset, USB.
                            # Calibrate with a plug meter at idle:
                            # baseline = idle_wall*eff - cpu_w - gpu_w
+                           # Easier: Settings > Accuracy fits both constants from
+                           # one or two plug-meter readings.
+# calibrated = "2026-11-29"  # written by Settings > Accuracy; shown in the dashboard footnote
 
 [cpu]
 rapl_scale = 1.0           # RAPL package can under-read socket draw on Zen 2.
@@ -158,7 +161,11 @@ run_gap_s = 120            # seconds
 # process, a forgotten job. One push when it starts, an urgent reminder if it
 # is still going at remind_min, and one when it clears.
 idle_w = 0                 # watts; 0 = off. Set it a little above your idle draw.
-after_min = 10             # how long it must stay above idle_w before alerting
+# Or let it learn the level: the median wall draw of the hours the GPU was idle
+# all hour (last 14 days, at least 24 such hours; off until then) plus a margin.
+# idle_auto = false        # true = ignore idle_w and use the learned level
+# idle_margin_pct = 25     # 5-200, added to the learned idle draw
+after_min = 10             # how long it must stay above the limit before alerting
 remind_min = 60            # urgent reminder after this long; 0 = no reminder
 # An ntfy topic URL (https://ntfy.sh/<topic>, or your own server). Anyone who
 # knows the topic name can read it, so make it long and random. Empty = no push;
