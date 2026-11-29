@@ -4,6 +4,8 @@
 #   ./install.sh            reachable from other devices, protected by a token
 #   ./install.sh --local    this machine only (127.0.0.1, no token)
 #   ./install.sh --rapl     also install the udev rule for measured CPU power (sudo)
+#   ./install.sh --update   existing install: back up the db, git pull --ff-only,
+#                           check the config against the new code, restart
 #
 # Or without cloning first:
 #   curl -fsSL https://raw.githubusercontent.com/marzmesas/powermon/main/install.sh | bash
@@ -12,14 +14,18 @@
 set -euo pipefail
 
 REPO=https://github.com/marzmesas/powermon.git
-LOCAL=0 RAPL=0
+LOCAL=0 RAPL=0 UPDATE=0
 for arg in "$@"; do
     case "$arg" in
         --local) LOCAL=1 ;;
         --rapl) RAPL=1 ;;
-        *) echo "usage: install.sh [--local] [--rapl]" >&2; exit 2 ;;
+        --update) UPDATE=1 ;;
+        *) echo "usage: install.sh [--local] [--rapl] [--update]" >&2; exit 2 ;;
     esac
 done
+
+# USER is unset in some non-login shells (containers, cron, CI steps).
+USER=${USER:-$(id -un)}
 
 die() { echo "install: $*" >&2; exit 1; }
 
@@ -36,6 +42,83 @@ if [ ! -f "$DIR/powermon.py" ]; then
     [ -f "$DIR/powermon.py" ] || git clone --depth 1 "$REPO" "$DIR"
 fi
 cd "$DIR"
+
+# Wait for /api/now on the configured port (sets $host, $port, $token).
+wait_up() {
+    read -r host port token < <(python3 - <<'EOF'
+import powermon
+s = powermon.load_config(powermon.HERE / "config.toml")["server"]
+print(s["host"], s["port"], s.get("token") or "-")
+EOF
+)
+    local up=0
+    for _ in $(seq 15); do
+        if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$port/api/now', timeout=2)" 2>/dev/null; then
+            up=1; break
+        fi
+        sleep 1
+    done
+    [ "$up" = 1 ] || die "the service did not answer on port $port; see: journalctl --user -u powermon -n 30"
+}
+
+if [ "$UPDATE" = 1 ]; then
+    [ -d .git ] || die "--update needs a git checkout, and $DIR is not one; reinstall from a clone of $REPO"
+    [ -f config.toml ] || die "no config.toml in $DIR: not an existing install; run ./install.sh"
+    dirty=$(git status --porcelain --untracked-files=no)
+    if [ -n "$dirty" ]; then
+        echo "$dirty" >&2
+        die "tracked files have local changes (listed above); commit, stash or revert them, then retry"
+    fi
+    old=$(python3 -c 'import powermon; print(powermon.__version__)')
+
+    # Back up the database first; keep the 3 newest backups.
+    python3 - <<'EOF'
+import glob, os, sqlite3, time
+import powermon
+cfg = powermon.load_config(powermon.HERE / "config.toml")
+db = os.path.expanduser(str(cfg["sampling"].get("db") or powermon.HERE / "powermon.db"))
+if not os.path.exists(db):
+    print("update: no database yet, nothing to back up")
+else:
+    dest = f"{db}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+    src, dst = sqlite3.connect(db), sqlite3.connect(dest)
+    with dst:
+        src.backup(dst)
+    src.close(); dst.close()
+    print("update: database backed up to", dest)
+    for stale in sorted(glob.glob(glob.escape(db) + ".bak-*"))[:-3]:
+        os.remove(stale)
+EOF
+
+    git pull --ff-only || die "git pull --ff-only failed; the service was not touched"
+
+    # The checks main() runs before binding anything, against the new code.
+    python3 - <<'EOF' || die "the config fails the new version's checks (above); fix config.toml, or git checkout the old commit. The old service is still running"
+import sys
+import powermon
+path = powermon.HERE / "config.toml"
+cfg = powermon.load_config(path)
+fatal = powermon.validate_server_config(cfg, path)
+try:
+    powermon.build_policies(cfg, None)
+    powermon.peers_config(cfg)
+    powermon.mqtt_config(cfg)
+    powermon.llm_config(cfg)
+except (TypeError, ValueError) as exc:
+    fatal = fatal or str(exc)
+if fatal:
+    print(f"powermon: {fatal}", file=sys.stderr)
+    sys.exit(1)
+EOF
+
+    sed "s|/home/marzmesas/powermon|$DIR|g" systemd/powermon.service \
+        > ~/.config/systemd/user/powermon.service
+    systemctl --user daemon-reload
+    systemctl --user restart powermon
+    wait_up
+    echo "powermon updated: $old -> $(python3 -c 'import powermon; print(powermon.__version__)'), running."
+    exit 0
+fi
 
 if [ -f config.toml ]; then
     echo "Keeping the existing config.toml"
@@ -70,21 +153,7 @@ loginctl enable-linger "$USER" 2>/dev/null || sudo loginctl enable-linger "$USER
     || echo "install: could not enable linger; run: sudo loginctl enable-linger $USER" >&2
 
 # Read back what the service will actually use, so a kept config prints right.
-read -r host port token < <(python3 - <<'EOF'
-import powermon
-s = powermon.load_config(powermon.HERE / "config.toml")["server"]
-print(s["host"], s["port"], s.get("token") or "-")
-EOF
-)
-
-up=0
-for _ in $(seq 15); do
-    if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$port/api/now', timeout=2)" 2>/dev/null; then
-        up=1; break
-    fi
-    sleep 1
-done
-[ "$up" = 1 ] || die "the service did not answer on port $port; see: journalctl --user -u powermon -n 30"
+wait_up
 
 echo
 echo "powermon is running."

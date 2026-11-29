@@ -1,0 +1,93 @@
+name: Release
+
+# Push a tag like v0.3.0. The tag must equal __version__ in powermon.py.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' powermon.py)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match __version__ = $version in powermon.py" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: check-tag
+    uses: ./.github/workflows/ci.yml
+
+  docker:
+    needs: [check-tag, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: image
+        # ghcr.io names must be lower case.
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/powermon" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ needs.check-tag.outputs.version }}
+            ${{ steps.image.outputs.name }}:latest
+
+  macos:
+    needs: [check-tag, test]
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.check-tag.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install xcodegen
+      - name: Build Release
+        working-directory: macos
+        # project.yml ad-hoc signs; there is no Developer ID, so no notarisation.
+        run: |
+          xcodegen generate
+          xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon \
+            -configuration Release -derivedDataPath build build
+      - name: Zip
+        run: |
+          zip="Powermon-$VERSION-unsigned.zip"
+          ditto -c -k --keepParent macos/build/Build/Products/Release/Powermon.app "$zip"
+          shasum -a 256 "$zip" > "$zip.sha256"
+          cat "$zip.sha256"
+      - name: Create the release
+        run: |
+          cat > notes.md <<'NOTES'
+          The macOS app is ad-hoc signed and not notarised, so Gatekeeper blocks
+          the first launch. Unzip it, then either right-click `Powermon.app` and
+          choose Open, or run:
+
+              xattr -dr com.apple.quarantine Powermon.app
+
+          The SHA-256 of the zip is in the `.sha256` file attached. The Docker
+          image is `ghcr.io/${{ github.repository_owner }}/powermon`
+          (linux/amd64 and linux/arm64).
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --generate-notes --notes-file notes.md \
+            "Powermon-$VERSION-unsigned.zip" "Powermon-$VERSION-unsigned.zip.sha256"
