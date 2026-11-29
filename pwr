@@ -6,10 +6,12 @@
   pwr --no-color plain text (also when piped or NO_COLOR is set); --color forces colour
   pwr --json     raw JSON from the API
   pwr --url URL  point at a different host (default: from config.toml)
+  pwr --host H   read a server you can ssh to (H as you would give it to ssh)
   pwr run -- CMD run CMD, then print what its duration cost
 
-Reaching a remote instance needs the server's token, from POWERMON_TOKEN or
---token. Loopback needs none.
+Reaching a remote instance over HTTP needs the server's token, from
+POWERMON_TOKEN or --token. Loopback needs none, and neither does --host: that
+asks the server itself over ssh, so nothing has to be exposed on the network.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -116,6 +119,48 @@ def fetch(url: str, token: str | None = None) -> dict:
         request.add_header("X-Powermon-Token", token)
     with urllib.request.urlopen(request, timeout=8) as resp:
         return json.load(resp)
+
+
+class SshError(Exception):
+    """--host failed; the text is ready to show."""
+
+
+# What runs on the far side: Python is there wherever powermon is, curl may not be.
+REMOTE = ("import sys,urllib.request;sys.stdout.write(urllib.request.urlopen("
+          "'http://127.0.0.1:%d/api/now',timeout=8).read().decode())")
+
+
+def ssh_command(target: str) -> list:
+    """The ssh invocation for `--host target` or `--host target:port`."""
+    host, _, port = target.rpartition(":")
+    if not (host and port.isdigit()):
+        host, port = target, "8787"
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+            # One connection reused across refreshes, so -w is not a login every 2 s.
+            "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+            "-o", "ControlPath=" + os.path.expanduser("~/.ssh/pwr-%C"),
+            "--", host, "python3 -c " + shlex.quote(REMOTE % int(port))]
+
+
+def fetch_ssh(target: str, run=subprocess.run) -> dict:
+    try:
+        done = run(ssh_command(target), capture_output=True, text=True, timeout=25)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SshError(f"pwr: could not run ssh to {target} ({exc})") from None
+    if done.returncode == 255:      # ssh's own failures: unknown host, refused, no key
+        why = (done.stderr.strip().splitlines() or ["no reason given"])[-1]
+        raise SshError(f"pwr: cannot reach {target} over ssh ({why})")
+    if done.returncode != 0:
+        raise SshError(f"pwr: powermon is not answering on {target}\n"
+                       "      start it there with:  systemctl --user start powermon")
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        raise SshError(f"pwr: {target} answered, but not with a powermon reading") from None
+
+
+def read(args) -> dict:
+    return fetch_ssh(args.host) if args.host else fetch(args.url, args.token)
 
 
 MASCOT = (("money", " ϟ "), ("mint", "(◉)"), ("mint", " ‿ "))  # the Watcher: bolt, one eye, smile
@@ -389,9 +434,9 @@ def run_command(args) -> int:
     """Run a command and price its wall-clock window from the all-time totals."""
     def snapshot():
         try:
-            d = fetch(args.url, args.token)
+            d = read(args)
             return d["totals"]["all"]["kwh"], d["totals"]["all"]["cost"], d["meta"]["symbol"]
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, SshError):
             return None
 
     before, t0 = snapshot(), time.time()
@@ -424,6 +469,8 @@ def main() -> int:
     ap.add_argument("--no-color", action="store_true", help="plain text, no escape codes")
     ap.add_argument("--color", action="store_true", help="force colour even when piped (less -R)")
     ap.add_argument("--url", default=default_url(), help="powermon base URL")
+    ap.add_argument("--host", metavar="HOST[:PORT]",
+                    help="read a server over ssh instead of HTTP (no token needed)")
     ap.add_argument("--token", default=os.environ.get("POWERMON_TOKEN"),
                     help="access token for a remote instance (or POWERMON_TOKEN)")
     ap.add_argument("command", nargs=argparse.REMAINDER,
@@ -448,15 +495,15 @@ def main() -> int:
 
     try:
         if args.json:
-            print(json.dumps(fetch(args.url, args.token), indent=2))
+            print(json.dumps(read(args), indent=2))
             return 0
         if not args.watch:
-            print(render(fetch(args.url, args.token), mode, cols))
+            print(render(read(args), mode, cols))
             return 0
         print("\033[?25l", end="")  # hide cursor
         try:
             while True:
-                frame = render(fetch(args.url, args.token), mode, cols)
+                frame = render(read(args), mode, cols)
                 sys.stdout.write("\033[H\033[J" + frame + "\n")
                 sys.stdout.flush()
                 time.sleep(max(0.5, args.interval))
@@ -464,6 +511,8 @@ def main() -> int:
             return 0
         finally:
             print("\033[?25h", end="")
+    except SshError as exc:
+        return fail(str(exc))
     except urllib.error.HTTPError as exc:
         # A rejected token and an absent server need different fixes, so they
         # get different messages.

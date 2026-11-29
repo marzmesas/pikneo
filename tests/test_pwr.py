@@ -212,3 +212,42 @@ class Width(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SshHostTests(unittest.TestCase):
+    """`pwr --host`: ask the server itself over ssh."""
+
+    class Done:
+        def __init__(self, code, out="", err=""):
+            self.returncode, self.stdout, self.stderr = code, out, err
+
+    def test_the_command_cannot_be_turned_into_ssh_options_or_shell(self):
+        cmd = pwr.ssh_command("-oProxyCommand=evil")
+        self.assertEqual(cmd[0], "ssh")
+        self.assertEqual(cmd[cmd.index("--") + 1], "-oProxyCommand=evil")   # after --, so a host name
+        self.assertIn("BatchMode=yes", cmd)                                 # never waits for a password
+        self.assertIn("127.0.0.1:8787", cmd[-1])
+
+    def test_a_port_can_follow_the_host(self):
+        self.assertIn("127.0.0.1:8799", pwr.ssh_command("me@box:8799")[-1])
+        self.assertEqual(pwr.ssh_command("me@box:8799")[-2], "me@box")
+        self.assertEqual(pwr.ssh_command("box")[-2], "box")
+
+    def test_a_reading_comes_back_as_the_same_payload(self):
+        seen = []
+        def run(cmd, **kw):
+            seen.append(cmd)
+            return self.Done(0, '{"power": {"total_w": 102}}')
+        self.assertEqual(pwr.fetch_ssh("box", run)["power"]["total_w"], 102)
+        self.assertEqual(seen[0][-2], "box")
+
+    def test_ssh_failure_and_a_stopped_daemon_are_told_apart(self):
+        with self.assertRaises(pwr.SshError) as unreachable:
+            pwr.fetch_ssh("box", lambda cmd, **kw: self.Done(255, "", "ssh: connect to host box: timed out"))
+        self.assertIn("cannot reach box over ssh", str(unreachable.exception))
+        self.assertIn("timed out", str(unreachable.exception))
+        with self.assertRaises(pwr.SshError) as stopped:
+            pwr.fetch_ssh("box", lambda cmd, **kw: self.Done(1, "", "Traceback ..."))
+        self.assertIn("not answering", str(stopped.exception))
+        with self.assertRaises(pwr.SshError):
+            pwr.fetch_ssh("box", lambda cmd, **kw: self.Done(0, "motd banner, not json"))

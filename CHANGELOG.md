@@ -6,6 +6,11 @@ still change shape between minor versions.
 
 ## Unreleased
 
+- **`pwr --host`.** `pwr --host my-server` (or `my-server:PORT`) reads a
+  server over ssh, the same as running `pwr` on it. It needs no token and no
+  exposed port, works with `-w`, `--json` and `pwr run`, and reuses one ssh
+  connection between refreshes.
+
 - **Price from a contract.** The Settings page can read the price out of a
   contract PDF. The text is extracted and redacted on the machine
   (`POST /api/contract/text`, using `pdftotext` or optional `pypdf`). The

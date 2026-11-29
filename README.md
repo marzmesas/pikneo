@@ -98,7 +98,7 @@ GPU and RAPL passthrough are documented but untested on real hardware.
 | Client | What it is |
 |---|---|
 | **Web dashboard** | served by powermon itself; the full view, including history |
-| **`pwr`** | terminal readout in the dashboard's colours: `pwr` (snapshot), `pwr -w` (live), `pwr --json`, `pwr run -- <command>` ([prices one command](#training-runs)). `--no-color` (or `NO_COLOR`, or piping) gives plain text; `--color` forces colour for `less -R`. For a remote instance set `POWERMON_TOKEN` or pass `--token` |
+| **`pwr`** | terminal readout in the dashboard's colours: `pwr` (snapshot), `pwr -w` (live), `pwr --json`, `pwr run -- <command>` ([prices one command](#training-runs)). `--no-color` (or `NO_COLOR`, or piping) gives plain text; `--color` forces colour for `less -R`. For a remote instance set `POWERMON_TOKEN` or pass `--token`. `pwr --host my-server` reads a server over ssh, as if `pwr` had been run on it: no token and no open port needed |
 | **macOS menu bar app** | wall watts in the menu bar, and a panel with meters, totals, the run in progress, active alerts and GPU processes. See [`macos/`](macos/README.md) |
 
 Plain-text output of `pwr --no-color`:
