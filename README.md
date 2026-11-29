@@ -786,6 +786,52 @@ totals period. A silently cheaper month would be worse than a visible hole. A
 machine with no GPU is not a failure: that is a known zero and is billed
 normally.
 
+**When storage fails.** If writes fail (disk full, read-only filesystem, a
+locked or failing disk), sampling carries on and the live reading stays
+current. Each write is one transaction, committed whole or rolled back whole,
+so an interval split across an hour boundary is never half-recorded. Energy for
+intervals that could not be written is held in memory, up to `gap_max_s` worth,
+and written once storage recovers; time beyond that is recorded as missing
+(`secs_missing`), not as consumption. `/api/now` and `/healthz` report a
+`storage_failing` error with the first error message and its duration, and
+stderr gets one line when it starts and one when it ends.
+
+**A damaged database.** At startup the file gets `PRAGMA quick_check`. A file
+that is not a database, or fails the check, is never deleted and never silently
+replaced: it is moved to `powermon.db.corrupt-YYYYmmdd-HHMMSS` (with its `-wal`
+and `-shm`), a new database is started, stderr names both paths, and a
+`database_replaced` error stays in the health block until the moved file is
+removed. If it cannot be moved, the daemon refuses to start rather than run
+without storage. On SIGTERM or Ctrl-C the WAL is checkpointed into the
+database and the file closed.
+
+```sh
+./powermon.py --check [config.toml]   # validate config and database; opens no socket, creates nothing
+./powermon.py --backup FILE           # consistent online copy, safe while running; never overwrites FILE
+./powermon.py --restore FILE          # service stopped: verifies FILE, keeps the current
+                                      # database as powermon.db.before-restore-<stamp>
+```
+
+`--restore` refuses while any process has the database open, detected by
+asking SQLite for an exclusive lock (a running daemon holds a lock on its WAL
+database even when idle), which also catches a daemon started on another port.
+
+**Time.** Energy is bucketed by local clock hour, keyed by the hour's start in
+epoch seconds; "today" and "this month" run from local midnight. In zones with
+a whole-hour UTC offset a local hour is a UTC hour. In half-hour zones (India,
+parts of Australia) the buckets start at :30 UTC, so local midnight is always a
+bucket edge and no half hour lands on the wrong day; rows written before this
+version are UTC hours, which totals still count exactly once, but which can put
+up to 30 minutes on the neighbouring day. On daylight-saving days "today" has 23
+or 25 hours and each is counted once, the standing charge is applied once per
+local day, and time-of-use prices follow the local wall clock: on the fall-back
+day both occurrences of 02:00–03:00 are billed at that hour's price, and on the
+spring-forward day nothing is billed at the skipped hour's price. Durations come from a
+clock the wall clock cannot step (`CLOCK_BOOTTIME` on Linux), so an NTP
+correction or a manual clock change neither adds nor removes energy, and alert,
+run and suspend timers keep counting real time; waking from suspend is a gap,
+as a stopped service is.
+
 </details>
 
 <details>

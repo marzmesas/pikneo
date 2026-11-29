@@ -46,6 +46,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1269,18 +1270,85 @@ CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts);
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         self.lock = threading.Lock()
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        try:
+            self._open()
+        except sqlite3.OperationalError:
+            raise     # locked, unreadable, out of space: a condition, not damage
+        except sqlite3.DatabaseError as exc:
+            # Not a database, or one that fails its own check. Starting empty
+            # in its place would silently zero every total, and deleting it
+            # would destroy what may still be recoverable: keep it, say so.
+            moved = self._set_aside(str(exc))
+            print(f"powermon: {path} is damaged ({exc}); moved it to {moved} and started a "
+                  f"new database. Remove {moved} once it has been dealt with.",
+                  file=sys.stderr, flush=True)
+            self._open()
+
+    def _open(self) -> None:
+        self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        try:
+            with self.lock:
+                check = check_database(self.db)
+                if check:
+                    raise sqlite3.DatabaseError(check)
+                self.db.executescript(SCHEMA)
+                self._migrate()
+                self.db.execute("PRAGMA journal_mode=WAL")
+                # ~43k commits/day: NORMAL skips an fsync per commit, risking only the
+                # last few seconds of samples on a power cut. Right trade for telemetry.
+                self.db.execute("PRAGMA synchronous=NORMAL")
+                self.db.execute("PRAGMA wal_autocheckpoint=256")
+                self.db.commit()
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _set_aside(self, why: str) -> Path:
+        moved = self.path.with_name(f"{self.path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}")
+        try:
+            if moved.exists():
+                raise FileExistsError(f"{moved} already exists")
+            os.replace(self.path, moved)
+            # The -wal goes with it: left behind, SQLite would replay the old
+            # file's pages into the new one.
+            for suffix in ("-wal", "-shm"):
+                if Path(f"{self.path}{suffix}").exists():
+                    os.replace(f"{self.path}{suffix}", f"{moved}{suffix}")
+        except OSError as exc:
+            raise RuntimeError(f"{self.path} is damaged ({why}) and could not be moved "
+                               f"aside: {exc}") from None
+        return moved
+
+    def replaced(self) -> list[Path]:
+        """Damaged databases moved aside and not yet removed by the operator."""
+        prefix = self.path.name + ".corrupt-"
+        try:
+            return sorted(p for p in self.path.parent.iterdir()
+                          if p.name.startswith(prefix) and not p.name.endswith(("-wal", "-shm")))
+        except OSError:
+            return []
+
+    @contextmanager
+    def _writing(self):
+        """One transaction: committed whole or rolled back whole.
+
+        Without the rollback, a write that failed halfway stayed pending on the
+        shared connection and the next successful commit published it -- half
+        an interval, which the retry then added again in full.
+        """
         with self.lock:
-            self.db.executescript(SCHEMA)
-            self._migrate()
-            self.db.execute("PRAGMA journal_mode=WAL")
-            # ~43k commits/day: NORMAL skips an fsync per commit, risking only the
-            # last few seconds of samples on a power cut. Right trade for telemetry.
-            self.db.execute("PRAGMA synchronous=NORMAL")
-            self.db.execute("PRAGMA wal_autocheckpoint=256")
-            self.db.commit()
+            try:
+                yield self.db
+                self.db.commit()
+            except BaseException:
+                try:
+                    self.db.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
 
     def _migrate(self) -> None:
         """Add columns that CREATE TABLE IF NOT EXISTS will not add to an old file."""
@@ -1293,12 +1361,12 @@ class Store:
                 "ALTER TABLE hourly ADD COLUMN secs_missing REAL NOT NULL DEFAULT 0")
 
     def add_sample(self, s: dict) -> None:
-        with self.lock:
-            self.db.execute(
+        # OR REPLACE: after the clock steps back, a timestamp can recur.
+        with self._writing() as db:
+            db.execute(
                 "INSERT OR REPLACE INTO samples VALUES "
                 "(:ts,:total_w,:cpu_w,:gpu_w,:other_w,:cpu_pct,:ram_pct,"
                 ":gpu_util,:gpu_mem_pct,:cpu_temp,:gpu_temp,:busy)", s)
-            self.db.commit()
 
     def add_energy(self, t0: float, t1: float, watts: dict, busy: bool, rate: float,
                    complete: bool = True) -> None:
@@ -1308,15 +1376,21 @@ class Store:
         energy, no cost and no peak, and is recorded as missing time instead.
         Substituting zero would quietly lower the recorded consumption, and a
         silently cheaper month is worse than a visible gap.
+
+        Buckets are local clock hours, keyed by their start in epoch seconds.
+        Where the UTC offset is whole hours that is the UTC hour; in a
+        half-hour zone it is not, and a UTC bucket would straddle local
+        midnight and put half an hour in the wrong day.
         """
-        with self.lock:
+        with self._writing() as db:
             while t0 < t1:
-                hour = int(t0 // 3600) * 3600
+                off = time.localtime(t0).tm_gmtoff
+                hour = int((t0 + off) // 3600) * 3600 - off
                 seg_end = min(t1, hour + 3600)
                 dt = seg_end - t0
                 factor = dt / 3600.0 if complete else 0.0
                 wh = watts["total"] * factor
-                self.db.execute(
+                db.execute(
                     "INSERT INTO hourly (hour, wh, wh_busy, wh_idle, gpu_wh, cpu_wh, other_wh,"
                     " cost, rate, secs, max_w, secs_missing) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(hour) DO UPDATE SET "
@@ -1333,13 +1407,10 @@ class Store:
                      watts["total"] if complete else 0.0,
                      0.0 if complete else dt))
                 t0 = seg_end
-            self.db.commit()
 
     def execute(self, sql: str, args: tuple = ()) -> int:
-        with self.lock:
-            cur = self.db.execute(sql, args)
-            self.db.commit()
-            return cur.lastrowid
+        with self._writing() as db:
+            return db.execute(sql, args).lastrowid
 
     def note_day(self, day_start: float, standing: float) -> None:
         """Record the standing charge in effect for a day being sampled.
@@ -1347,26 +1418,50 @@ class Store:
         Called only for the current day. Yesterday's row is never revisited, so
         editing the tariff cannot change what a closed day already cost.
         """
-        with self.lock:
-            self.db.execute(
+        with self._writing() as db:
+            db.execute(
                 "INSERT INTO days (day, standing) VALUES (?,?) "
                 "ON CONFLICT(day) DO UPDATE SET standing=excluded.standing",
                 (int(day_start), float(standing)))
-            self.db.commit()
 
     def prune(self, older_than_ts: float) -> None:
-        with self.lock:
-            self.db.execute("DELETE FROM samples WHERE ts < ?", (older_than_ts,))
-            self.db.commit()
+        with self._writing() as db:
+            db.execute("DELETE FROM samples WHERE ts < ?", (older_than_ts,))
 
     def set_budget_alert(self, month: str, since: float) -> None:
-        with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO budget_alert VALUES (1, ?, ?)", (month, since))
-            self.db.commit()
+        with self._writing() as db:
+            db.execute("INSERT OR REPLACE INTO budget_alert VALUES (1, ?, ?)", (month, since))
 
     def query(self, sql: str, args: tuple | dict = ()) -> list[sqlite3.Row]:
+        # fetchall inside the lock: no cursor, and so no read snapshot, outlives
+        # the call to hold back the WAL checkpoint.
         with self.lock:
             return self.db.execute(sql, args).fetchall()
+
+    def close(self) -> None:
+        """Fold the WAL back into the database file and close it."""
+        with self.lock:
+            try:
+                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error as exc:
+                print(f"powermon: checkpoint on close failed: {exc!r}", file=sys.stderr, flush=True)
+            self.db.close()
+
+
+def check_database(db: sqlite3.Connection, tables: tuple = ()) -> str | None:
+    """None when `db` passes quick_check and has `tables`, otherwise what is
+    wrong. quick_check skips the index cross-checks that make integrity_check
+    slow on a large file, and stops after five findings."""
+    rows = [r[0] for r in db.execute("PRAGMA quick_check(5)").fetchall()]
+    if rows != ["ok"]:
+        return "quick_check: " + "; ".join(rows)
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    missing = [t for t in tables if t not in have]
+    return f"not a powermon database (no {', '.join(missing)} table)" if missing else None
+
+
+# The tables a backup must have to be restored; Store creates the rest.
+CORE_TABLES = ("samples", "hourly")
 
 
 # --------------------------------------------------------------------------- tariff
@@ -1412,6 +1507,7 @@ class Tariff:
     for, are billed at `rate`, so that is worth keeping realistic in every mode.
     """
     MODES = ("none", "flat", "tou", "dynamic")
+    CLOCKS = ("_tried",)    # wall-clock moments shift_clock() moves with a clock step
     SOURCES = ("energy-charts", "pvpc", "http")
     ENERGY_CHARTS_URL = "https://api.energy-charts.info/price?bzn={zone}&start={day}&end={day}"
     PVPC_URL = ("https://apidatos.ree.es/es/datos/mercados/precios-mercados-tiempo-real"
@@ -1628,6 +1724,20 @@ def top_cpu_process(window: float = 0.5, proc: Path = Path("/proc"), sleep=time.
         return ""
 
 
+def shift_clock(obj, step: float, names: tuple | None = None) -> None:
+    """Move the wall-clock moments an object remembers by a clock step.
+
+    A timer started before the system clock was stepped would otherwise read
+    the step as elapsed time: an hour forward fires an alert at once, an hour
+    back holds it for an extra hour. Shifting keeps the real duration and puts
+    the start on the corrected clock.
+    """
+    for name in (names if names is not None else obj.CLOCKS):
+        value = getattr(obj, name, None)
+        if value is not None:
+            setattr(obj, name, value + step)
+
+
 class IdleAlert:
     """Notices the box drawing real power while the GPU is doing nothing.
 
@@ -1636,6 +1746,7 @@ class IdleAlert:
     process cannot turn into a stream of notifications.
     """
     CLEAR_S = 60.0   # below the threshold this long before the episode is over
+    CLOCKS = ("_over_since", "_under_since")
 
     def __init__(self, cfg: dict, notifier: "Notifier"):
         alerts = cfg["alerts"]
@@ -1704,6 +1815,7 @@ class ThresholdAlert:
     between. A None reading (sensor unknown) is neither: it leaves the state and
     both timers as they were, because unknown is not a cool reading.
     """
+    CLOCKS = ("_over_since", "_under_since")
 
     def __init__(self, kind: str, label: str, unit: str, limit: float, after_s: float,
                  notifier: "Notifier"):
@@ -1756,6 +1868,7 @@ class BudgetAlert:
     notification rather than sending two. totals() runs SQL, hence CHECK_S.
     """
     CHECK_S = 300.0
+    CLOCKS = ("_checked",)
 
     def __init__(self, budget: float, symbol: str, store: "Store", notifier: "Notifier", cost_of):
         self.budget, self.symbol = float(budget), symbol
@@ -1777,8 +1890,10 @@ class BudgetAlert:
         cost = self._cost_of(when)
         if cost <= self.budget:
             return
-        self._fired = (month, now)
+        # Remembered only once stored: if the write fails it is retried at the
+        # next check, so the push is late rather than lost.
         self._store.set_budget_alert(month, now)
+        self._fired = (month, now)
         self._notifier.push("budget", f"{self._notifier.host} over its monthly budget",
                             f"This month's electricity is {self.symbol} {cost:.2f}, past the "
                             f"{self.symbol} {self.budget:.2f} budget.", "default", "moneybag")
@@ -1800,6 +1915,7 @@ class RunTracker:
     and energy spent in the closing gap is not charged to it.
     """
     FLUSH_S = 30.0   # how often the open row is rewritten
+    MAX_NAMES = 64   # distinct process names counted per run; a weeks-long run stays bounded
 
     def __init__(self, cfg: dict, store: Store):
         act = cfg["activity"]
@@ -1846,7 +1962,8 @@ class RunTracker:
             r["wh"] += wh; r["cost"] += cost; r["secs"] += now - prev
             r["peak"] = total_w if r["peak"] is None else max(r["peak"], total_w)
         for name in {p.get("name") for p in procs if p.get("name")}:
-            r["names"][name] = r["names"].get(name, 0) + 1
+            if name in r["names"] or len(r["names"]) < self.MAX_NAMES:
+                r["names"][name] = r["names"].get(name, 0) + 1
         if self._id is None:
             if now - r["start"] >= self.min_s:
                 self._id = self.store.execute(
@@ -1863,9 +1980,18 @@ class RunTracker:
         r = self._run
         self._flushed = now if now is not None else end
         self.store.execute(
-            "UPDATE runs SET end_ts=?, updated_ts=?, wh=?, cost=?, peak_w=?, secs_known=?, name=?"
-            " WHERE id=?", (end, self._flushed, r["wh"], r["cost"], r["peak"], r["secs"],
-                            self._name(), self._id))
+            "UPDATE runs SET start_ts=?, end_ts=?, updated_ts=?, wh=?, cost=?, peak_w=?,"
+            " secs_known=?, name=? WHERE id=?",
+            (r["start"], end, self._flushed, r["wh"], r["cost"], r["peak"], r["secs"],
+             self._name(), self._id))
+
+    def shift(self, step: float) -> None:
+        """Follow a wall-clock step (see shift_clock); the open run keeps its real length."""
+        shift_clock(self, step, ("_prev", "_flushed"))
+        if self._run is not None:
+            for key in ("start", "last_busy"):
+                if key in self._run:
+                    self._run[key] += step
 
     def current(self, g_per_kwh: float | None = None) -> dict | None:
         """The open run in the same shape as /api/runs, or None."""
@@ -1917,6 +2043,7 @@ class IdleSuspend:
     GAP_S (the machine was asleep or the sampler stalled), restarts the clock.
     """
     GAP_S = 60.0
+    CLOCKS = ("_since", "_prev")
 
     SEND_GRACE_S = 4.0   # how long a push gets to leave before the suspend
 
@@ -2994,7 +3121,25 @@ def prometheus_text(payload: dict) -> str:
 # --------------------------------------------------------------------------- sampler
 
 
+_BOOTTIME = getattr(time, "CLOCK_BOOTTIME", None)
+ZERO_WATTS = {"total": 0.0, "cpu": 0.0, "gpu": 0.0, "other": 0.0}
+
+
+def steady_clock() -> float:
+    """Seconds of real elapsed time, immune to the wall clock being stepped.
+
+    CLOCK_BOOTTIME (Linux) keeps counting through suspend, so waking from
+    sleep still reads as a gap rather than as a clock step. Elsewhere
+    time.monotonic stands in.
+    """
+    return time.clock_gettime(_BOOTTIME) if _BOOTTIME is not None else time.monotonic()
+
+
 class Monitor:
+    # Wall and steady clocks disagreeing by more than this between two samples
+    # is a clock step (NTP correction, manual change), not scheduling jitter.
+    CLOCK_STEP_S = 1.0
+
     def __init__(self, cfg: dict, store: Store, cpu=None, gpu=None, system: dict | None = None):
         self.cfg = cfg
         self.store = store
@@ -3016,6 +3161,15 @@ class Monitor:
         self.session_wh = 0.0
         self.session_cost = 0.0
         self._prev_ts: float | None = None
+        self._prev_steady: float | None = None
+        # Energy intervals whose write failed, oldest first, waiting to be
+        # written; and the span dropped from them once they held more than
+        # gap_max_s, to be recorded as missing time.
+        self._pending: list[tuple] = []
+        self._lost: list[float] | None = None
+        # (since, first error) while database writes are failing.
+        self.storage_error: tuple[float, str] | None = None
+        self._write_errors: list[str] = []
         self._noted_day: tuple[float, float] | None = None
         self._last_prune = 0.0
         self._stop = threading.Event()
@@ -3056,10 +3210,68 @@ class Monitor:
     def rate(self) -> float:
         return self.tariff.rate_at(time.time())
 
+    def _write(self, fn, *args) -> bool:
+        """Run one storage write; a failure is noted for health, never raised.
+
+        The sampler must outlive a full disk or a locked file: the live reading
+        is served from memory either way.
+        """
+        try:
+            fn(*args)
+            return True
+        except sqlite3.Error as exc:
+            self._write_errors.append(f"{type(exc).__name__}: {exc}")
+            return False
+
+    def _storage_verdict(self, now: float) -> None:
+        """One stderr line when writes start failing, one when they recover."""
+        errors, self._write_errors = self._write_errors, []
+        if errors and self.storage_error is None:
+            self.storage_error = (now, errors[0])
+            print(f"powermon: database writes failing: {errors[0]}; holding energy in "
+                  "memory until they work again", file=sys.stderr, flush=True)
+        elif not errors and self.storage_error is not None:
+            print(f"powermon: database writes working again after "
+                  f"{now - self.storage_error[0]:.0f} s", file=sys.stderr, flush=True)
+            self.storage_error = None
+
+    def _flush_energy(self, gap_max: float) -> None:
+        """Write held energy oldest first. Each interval is its own transaction
+        and leaves the queue only once committed, so a retry neither loses nor
+        repeats it. What cannot be held becomes missing time, as a gap would."""
+        if self._lost and self._write(self.store.add_energy, *self._lost, ZERO_WATTS,
+                                      False, 0.0, False):
+            self._lost = None
+        while self._pending and self._lost is None:
+            if not self._write(self.store.add_energy, *self._pending[0]):
+                break
+            self._pending.pop(0)
+        while self._pending and sum(i[1] - i[0] for i in self._pending) > gap_max:
+            t0, t1 = self._pending.pop(0)[:2]
+            if self._lost and abs(self._lost[1] - t0) < 1e-6:
+                self._lost[1] = t1
+            else:
+                self._lost = [t0, t1]   # an older, separate lost span is dropped like a gap
+
+    def _clock_stepped(self, step: float) -> None:
+        print(f"powermon: system clock stepped {step:+.0f} s; durations keep counting "
+              "real time", file=sys.stderr, flush=True)
+        self.runs.shift(step)
+        for obj in (self.alert, *self.thresholds.values(), self.budget, self.suspend,
+                    self.tariff):
+            shift_clock(obj, step)
+        self.started += step
+        self._last_prune += step
+
     def sample_once(self) -> dict:
-        now = time.time()
+        now, steady = time.time(), steady_clock()
+        # dt is real elapsed time; the wall clock only says where it falls.
+        dt = None if self._prev_steady is None else steady - self._prev_steady
+        if dt is not None and abs((now - self._prev_ts) - dt) > self.CLOCK_STEP_S:
+            self._clock_stepped((now - self._prev_ts) - dt)
+            self._prev_ts = now - dt
         util = self.cpu.util()
-        cpu_w = self.cpu.power(util, now)
+        cpu_w = self.cpu.power(util, steady)
         gpu = self.gpu.sample()
         raw_gpu_w = gpu.get("power_w")
         # A machine with no GPU contributes a known zero. A GPU whose sensor
@@ -3099,25 +3311,24 @@ class Monitor:
                "gpu_util": gpu.get("util") or 0.0, "gpu_mem_pct": gpu_mem_pct,
                "cpu_temp": self.cpu.temp(), "gpu_temp": gpu.get("temp"),
                "busy": int(busy)}
-        self.store.add_sample(row)
+        self._write(self.store.add_sample, row)
 
         # Stamp today with the standing charge now in effect. Once per day, or
         # again if the tariff is edited while the day is still open.
         standing = self.tariff.standing
         day = _day_start(datetime.fromtimestamp(now))
-        if self._noted_day != (day, standing):
-            self.store.note_day(day, standing)
+        if self._noted_day != (day, standing) and self._write(self.store.note_day, day, standing):
             self._noted_day = (day, standing)
 
         run_wh = run_cost = None   # stays None when the interval adds no energy
         # energy integration, skipping service-downtime gaps
         gap_max = float(self.cfg["sampling"]["gap_max_s"])
-        if self._prev_ts is not None and 0 < now - self._prev_ts <= gap_max:
+        if dt is not None and 0 < dt <= gap_max:
             watts = {"total": total_w, "cpu": cpu_w, "gpu": gpu_w, "other": other_w}
             # Priced at the start of the interval: a sample is seconds long, so
             # at most that much energy lands on the wrong side of a price change.
             rate = self.tariff.rate_at(self._prev_ts)
-            self.store.add_energy(self._prev_ts, now, watts, busy, rate, complete=gpu_known)
+            self._pending.append((self._prev_ts, now, watts, busy, rate, gpu_known))
             if gpu_known:
                 wh = total_w * (now - self._prev_ts) / 3600.0
                 self.session_wh += wh
@@ -3125,10 +3336,11 @@ class Monitor:
                 # whole session is wrong the moment the price moves.
                 self.session_cost += wh / 1000.0 * rate
                 run_wh, run_cost = wh, wh / 1000.0 * rate
-        self._prev_ts = now
+        self._flush_energy(gap_max)
+        self._prev_ts, self._prev_steady = now, steady
 
-        self.runs.observe(now, busy, run_wh, run_cost, total_w if gpu_known else None,
-                          gpu.get("procs") or [])
+        self._write(self.runs.observe, now, busy, run_wh, run_cost,
+                    total_w if gpu_known else None, gpu.get("procs") or [])
         self.suspend.observe(now, busy, util, self.runs.current() is not None)
 
         # The live view keeps numbers so the API shape is unchanged; `partial`
@@ -3142,7 +3354,8 @@ class Monitor:
         for key, value in (("gpu_temp", gpu.get("temp")), ("cpu_temp", row["cpu_temp"]),
                            ("disk", disk["pct"])):
             self.thresholds[key].observe(now, value)
-        self.budget.observe(now)
+        self._write(self.budget.observe, now)
+        self._storage_verdict(now)
         detail["alerts"] = [e for e in (self.alert.entry(),
                                         *(t.entry() for t in self.thresholds.values()),
                                         self.budget.entry(now)) if e]
@@ -3150,7 +3363,7 @@ class Monitor:
                        "partial": not gpu_known,
                        "wall_source": wall_source, "meter_w": meter_w,
                        "modelled_w": modelled_w, "residual_w": residual_w,
-                       "gpu": gpu, "mem": mem, "net": self.system["net"](now),
+                       "gpu": gpu, "mem": mem, "net": self.system["net"](steady),
                        "load": self.system["load"](), "cpu_freq": self.cpu.freq_mhz(),
                        "disk": disk, "cpu_power_source": self.cpu.source})
         self.latest = detail
@@ -3181,14 +3394,18 @@ class Monitor:
                 self.sample_once()
             except Exception as exc:  # a bad sample must never kill the loop
                 print(f"powermon: sample failed: {exc!r}", file=sys.stderr, flush=True)
-            if cycle_start - self._last_prune > 3600:
-                self._last_prune = cycle_start
-                try:
-                    days = float(self.cfg["sampling"]["raw_retention_days"])
-                    self.store.prune(cycle_start - days * 86400)
-                except Exception as exc:
-                    print(f"powermon: prune failed: {exc!r}", file=sys.stderr, flush=True)
+            self.prune_due(cycle_start)
             self._stop.wait(max(0.05, interval - (time.time() - cycle_start)))
+
+    def prune_due(self, now: float) -> None:
+        """Drop raw samples past raw_retention_days, at most once an hour."""
+        if now - self._last_prune > 3600:
+            self._last_prune = now
+            try:
+                days = float(self.cfg["sampling"]["raw_retention_days"])
+                self.store.prune(now - days * 86400)
+            except Exception as exc:
+                print(f"powermon: prune failed: {exc!r}", file=sys.stderr, flush=True)
 
     def stop(self) -> None:
         self._stop.set()
@@ -3300,6 +3517,11 @@ def history(store: Store, monitor: Monitor, span: str) -> dict:
         bucket = 300.0  # 5 min -> 288 points
         buckets: dict[int, dict] = {}
         for r in rows:
+            if r["total_w"] is None:
+                # A sample whose meter failed is stored as NULL. It used to
+                # reach the sums below and fail the whole request with a
+                # TypeError; skipped, the chart shows a gap, not a dip.
+                continue
             key = int(r["ts"] // bucket)
             b = buckets.setdefault(key, {"n": 0, "total": 0.0, "cpu": 0.0, "gpu": 0.0,
                                          "other": 0.0, "gt": [], "ct": [], "busy": 0})
@@ -3388,6 +3610,20 @@ def health(monitor: Monitor, period_totals: dict, cfg: dict,
         issues.append({"level": "warn", "code": "meter_unreadable",
                        "message": "The wall meter is configured but not responding; "
                                   "power is modelled instead."})
+    storage_error = getattr(monitor, "storage_error", None)
+    if storage_error:
+        issues.append({"level": "error", "code": "storage_failing",
+                       "message": f"Database writes have been failing for "
+                                  f"{now - storage_error[0]:.0f} s ({storage_error[1]}). The "
+                                  "live reading is current; up to sampling.gap_max_s of energy "
+                                  "is held in memory, and time beyond it is recorded as "
+                                  "missing once writes work again."})
+    store = getattr(monitor, "store", None)
+    for moved in (store.replaced() if hasattr(store, "replaced") else []):
+        issues.append({"level": "error", "code": "database_replaced",
+                       "message": f"The database was damaged and replaced by an empty one at "
+                                  f"startup; history before then is in {moved}. Remove that "
+                                  "file to clear this message."})
     if monitor.tariff.source == "fallback":
         issues.append({"level": "warn", "code": "tariff_fallback",
                        "message": "The dynamic price could not be fetched; energy is being "
@@ -4429,7 +4665,145 @@ def run_demo(port: int) -> int:
         finally:
             monitor.stop()
             httpd.server_close()
-            monitor.store.db.close()
+            monitor.store.close()
+    return 0
+
+
+def config_problem(cfg: dict, cfg_path: Path) -> str | None:
+    """The checks startup runs before anything is opened, sampled or bound."""
+    fatal = validate_server_config(cfg, cfg_path)
+    try:
+        build_policies(cfg, None)   # the same checks a dashboard change must pass
+        peers_config(cfg)
+        mqtt_config(cfg)
+        llm_config(cfg)
+    except (TypeError, ValueError) as exc:
+        fatal = fatal or str(exc)
+    return fatal
+
+
+def database_path(cfg: dict) -> Path:
+    return Path(os.path.expanduser(str(cfg["sampling"].get("db") or HERE / "powermon.db")))
+
+
+def _read_only(path: Path) -> sqlite3.Connection:
+    """Open an existing database without the possibility of creating or changing it."""
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def _check_file(path: Path) -> str | None:
+    try:
+        db = _read_only(path)
+        try:
+            return check_database(db, CORE_TABLES)
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        return str(exc)
+
+
+def _counts(db: sqlite3.Connection) -> str:
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return ", ".join(f"{t} {db.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0]}"
+                     for t in ("samples", "hourly", "days", "runs") if t in have)
+
+
+def _copy_database(src: Path, dest: Path) -> str:
+    """Copy through SQLite's online backup, which reads one consistent snapshot
+    while the daemon keeps writing. Returns the copy's row counts."""
+    with closing(_read_only(src)) as source, closing(sqlite3.connect(dest)) as copy:
+        source.backup(copy)
+        copy.execute("PRAGMA journal_mode=DELETE")   # one self-contained file, no -wal
+        return _counts(copy)
+
+
+def database_in_use(path: Path) -> bool:
+    """True while another process has the database open.
+
+    A connection to a WAL database keeps a lock on it for as long as it is
+    open, idle or not, so asking for an exclusive lock fails exactly then.
+    Probing the configured port instead would miss a daemon started with
+    --port or another config file, and could mistake some other server for it.
+    """
+    if not path.exists():
+        return False
+    db = sqlite3.connect(path, timeout=0, isolation_level=None)
+    try:
+        db.execute("PRAGMA locking_mode=EXCLUSIVE")
+        db.execute("BEGIN EXCLUSIVE")
+        db.execute("ROLLBACK")
+        return False
+    except sqlite3.OperationalError as exc:
+        return "locked" in str(exc)
+    except sqlite3.DatabaseError:
+        return False     # damaged: nothing can be using it as a database
+    finally:
+        db.close()
+
+
+def check_command(cfg: dict, cfg_path: Path) -> int:
+    problem = config_problem(cfg, cfg_path)
+    db_path = database_path(cfg)
+    if not problem and db_path.exists():
+        problem = _check_file(db_path)
+        problem = problem and f"{db_path}: {problem}"
+    if problem:
+        print(f"powermon: {problem}", file=sys.stderr)
+        return 2
+    print(f"powermon: ok: {cfg_path}" + (f", {db_path}" if db_path.exists()
+                                          else f" (no database yet at {db_path})"))
+    return 0
+
+
+def backup_command(cfg: dict, dest: Path) -> int:
+    src = database_path(cfg)
+    if not src.exists():
+        print(f"powermon: no database at {src}", file=sys.stderr)
+        return 2
+    try:
+        os.close(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        print(f"powermon: {dest} already exists; not overwriting it", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"powermon: cannot create {dest}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        counts = _copy_database(src, dest)
+    except sqlite3.Error as exc:
+        dest.unlink(missing_ok=True)     # ours: created empty just above
+        print(f"powermon: backup of {src} failed: {exc}", file=sys.stderr)
+        return 2
+    print(f"powermon: backed up {src} to {dest} ({dest.stat().st_size} bytes; {counts})")
+    return 0
+
+
+def restore_command(cfg: dict, src: Path) -> int:
+    db_path = database_path(cfg)
+    problem = _check_file(src) if src.exists() else "no such file"
+    if problem:
+        print(f"powermon: not restoring {src}: {problem}", file=sys.stderr)
+        return 2
+    if database_in_use(db_path):
+        print(f"powermon: {db_path} is open in another process (is powermon running?); "
+              "stop it first", file=sys.stderr)
+        return 2
+    staged = db_path.with_name(db_path.name + ".restoring")
+    try:
+        staged.unlink(missing_ok=True)
+        counts = _copy_database(src, staged)
+        if db_path.exists():
+            aside = db_path.with_name(
+                f"{db_path.name}.before-restore-{time.strftime('%Y%m%d-%H%M%S')}")
+            for suffix in ("", "-wal", "-shm"):
+                if Path(f"{db_path}{suffix}").exists():
+                    os.replace(f"{db_path}{suffix}", f"{aside}{suffix}")
+            print(f"powermon: moved the current database to {aside}")
+        os.replace(staged, db_path)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"powermon: restore failed: {exc}", file=sys.stderr)
+        return 2
+    print(f"powermon: restored {src} to {db_path} ({counts})")
     return 0
 
 
@@ -4458,7 +4832,21 @@ def main() -> int:
 
     cfg_arg = next((p for p in positional if p.endswith(".toml")), None)
     cfg_path = Path(cfg_arg) if cfg_arg else HERE / "config.toml"
-    cfg = load_config(cfg_path)
+    try:
+        cfg = load_config(cfg_path)
+    except (OSError, ValueError) as exc:
+        print(f"powermon: {cfg_path}: {exc}", file=sys.stderr)
+        return 2
+
+    if "--check" in flags:
+        return check_command(cfg, cfg_path)
+    for flag, command in (("--backup", backup_command), ("--restore", restore_command)):
+        if flag in flags:
+            target = flag_value(flag)
+            if not target or target.startswith("--"):
+                print(f"powermon: {flag} needs a file", file=sys.stderr)
+                return 2
+            return command(cfg, Path(target))
 
     if "--show-config" in flags:
         shown = {section: dict(values) for section, values in cfg.items()}
@@ -4484,14 +4872,7 @@ def main() -> int:
         return revoke_key(cfg, cfg_path, name)
 
     # Before anything is opened, sampled or bound.
-    fatal = validate_server_config(cfg, cfg_path)
-    try:
-        build_policies(cfg, None)   # the same checks a dashboard change must pass
-        peers_config(cfg)
-        mqtt_config(cfg)
-        llm_config(cfg)
-    except (TypeError, ValueError) as exc:
-        fatal = fatal or str(exc)
+    fatal = config_problem(cfg, cfg_path)
     if fatal:
         print(f"powermon: {fatal}", file=sys.stderr, flush=True)
         return 2
@@ -4503,13 +4884,18 @@ def main() -> int:
         Handler.peers = PeerPoller(peer_list, poll_s, peer_timeout)
         Handler.peers.start()
 
-    db_path = Path(os.path.expanduser(
-        str(cfg["sampling"].get("db") or HERE / "powermon.db")))
-    store = Store(db_path)
+    db_path = database_path(cfg)
+    try:
+        store = Store(db_path)
+    except (RuntimeError, OSError, sqlite3.Error) as exc:
+        # No storage means no history and no totals: refuse rather than run hollow.
+        print(f"powermon: cannot use the database {db_path}: {exc}", file=sys.stderr, flush=True)
+        return 2
     monitor = Monitor(cfg, store)
 
     monitor.sample_once()  # prime deltas so the first HTTP hit has real data
-    threading.Thread(target=monitor.run, name="sampler", daemon=True).start()
+    sampler = threading.Thread(target=monitor.run, name="sampler", daemon=True)
+    sampler.start()
 
     Handler.monitor, Handler.store, Handler.cfg, Handler.cfg_path = monitor, store, cfg, cfg_path
     publisher = None
@@ -4542,6 +4928,12 @@ def main() -> int:
     gpu_src = f" via {monitor.gpu.source}" if monitor.gpu.enabled else ""
     print(f"powermon: CPU power from {src}; "
           f"GPU: {monitor.gpu.name or 'none detected'}{gpu_src}", flush=True)
+
+    def stop(*_):
+        raise KeyboardInterrupt
+    # systemd stops services with SIGTERM, whose default action skips the
+    # cleanup below: no checkpoint, and the sampler killed mid-write.
+    signal.signal(signal.SIGTERM, stop)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -4551,6 +4943,8 @@ def main() -> int:
             publisher.stop()
         monitor.stop()
         httpd.server_close()
+        sampler.join(15)     # a write in flight finishes before the file is closed
+        store.close()
     return 0
 
 

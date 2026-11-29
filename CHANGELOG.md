@@ -6,6 +6,10 @@ still change shape between minor versions.
 
 ## Unreleased
 
+- **Storage, clocks and recovery.** Failed database writes are rolled back whole, held in memory up to `gap_max_s` and written on recovery (`storage_failing` in health); a damaged database is moved aside, never deleted (`database_replaced`); SIGTERM checkpoints and closes the database; durations follow a steady clock, so clock steps neither invent nor drop energy or trip timers; half-hour time zones bucket by local hour; the 24 h history no longer fails on a sample with an unreadable meter. New `--check`, `--backup FILE` and `--restore FILE`.
+
+- **Mac app: pair by link.** The app registers `powermon://pair?url=…&token=…` and, after a Connect/Cancel confirmation (never silent), stores the server and token as Settings does.
+
 - **Release engineering.** `install.sh --update` (database backup, fast-forward pull, config check before the restart), `uninstall.sh` (with `--purge`), a CI job that installs, updates and uninstalls on a clean runner, a tag-triggered release workflow (multi-arch Docker image, unsigned macOS zip), and a Homebrew formula for `pwr`.
 
 - **Demo mode.** `python3 powermon.py --demo [--port N]` runs the daemon and

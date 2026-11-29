@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import sqlite3  # noqa: E402
 import tempfile  # noqa: E402
 from datetime import datetime  # noqa: E402
 
@@ -249,6 +250,24 @@ class BudgetAlertTests(unittest.TestCase):
         again.observe(jan + 3600)
         self.assertEqual(len(self.ntfy), 1)
         self.assertIsNotNone(again.entry(jan + 3600))
+
+    def test_a_failed_marker_write_delays_the_push_rather_than_losing_it(self):
+        jan = datetime(2026, 1, 10, 12).timestamp()
+        self.cost = 60
+        a = self.alert()
+        real = self.store.set_budget_alert
+
+        def full(*_):
+            raise sqlite3.OperationalError("database or disk is full")
+        self.store.set_budget_alert = full
+        with self.assertRaises(sqlite3.OperationalError):
+            a.observe(jan)
+        self.assertEqual(self.ntfy, [])
+        self.assertIsNone(a.entry(jan))
+        self.store.set_budget_alert = real
+        a.observe(jan + 400)                       # the next check retries
+        self.assertEqual(len(self.ntfy), 1)
+        self.assertEqual(self.store.query("SELECT month FROM budget_alert")[0][0], "2026-01")
 
     def test_under_budget_and_off(self):
         jan = datetime(2026, 1, 10, 12).timestamp()

@@ -10,13 +10,14 @@ consumption.
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import Store, load_config, totals  # noqa: E402
+from powermon import Store, history, load_config, totals  # noqa: E402
 
 WATTS = {"total": 200.0, "cpu": 50.0, "gpu": 120.0, "other": 30.0}
 HOUR = 1_786_200_000 // 3600 * 3600  # an exact hour boundary
@@ -145,6 +146,25 @@ class CoverageInTotalsTests(unittest.TestCase):
             for period in ("today", "month", "all"):
                 self.assertIsNone(result[period]["co2_kg"])
             self.assertIsNone(result["month"]["projected_30d_co2_kg"])
+
+
+class HistoryWithUnknownsTests(unittest.TestCase):
+    def test_a_sample_with_an_unreadable_meter_leaves_a_gap_not_an_error(self):
+        """A partial sample is stored with NULL watts; the 24 h chart used to
+        fail with a TypeError for the next day whenever one existed."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "h.db")
+        now = time.time()
+        base = {"cpu_w": 50.0, "cpu_pct": 5.0, "ram_pct": 30.0, "gpu_util": 0.0,
+                "gpu_mem_pct": 0.0, "cpu_temp": None, "gpu_temp": None, "busy": 0}
+        store.add_sample(dict(base, ts=now - 1000, total_w=200.0, gpu_w=120.0, other_w=30.0))
+        store.add_sample(dict(base, ts=now - 998, total_w=None, gpu_w=None, other_w=None))
+        store.add_sample(dict(base, ts=now - 2000, total_w=None, gpu_w=None, other_w=None))
+
+        series = history(store, None, "24h")
+        self.assertEqual(len(series["t"]), 1)          # the all-unknown bucket is a gap
+        self.assertAlmostEqual(series["total"][0], 200.0)   # not averaged with a zero
 
 
 class MigrationTests(unittest.TestCase):

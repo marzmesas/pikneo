@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -118,15 +119,26 @@ class DemoServer(unittest.TestCase):
 
     @unittest.skipUnless(CHROME, "no Chrome or Chromium found")
     def test_page_renders_in_a_browser(self):
-        with tempfile.TemporaryDirectory() as profile:
+        # Its own process group, so a browser that hangs can be killed whole:
+        # the helpers it leaves behind would otherwise keep writing to the
+        # profile while it is being removed.
+        profile = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, profile, ignore_errors=True)
+        chrome = subprocess.Popen(
+            [CHROME, "--headless=new", "--disable-gpu", "--no-sandbox",
+             f"--user-data-dir={profile}", "--virtual-time-budget=6000",
+             "--dump-dom", self.base + "/"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        try:
+            out = chrome.communicate(timeout=40)[0]
+        except subprocess.TimeoutExpired:
+            out = ""
+        finally:
             try:
-                out = subprocess.run(
-                    [CHROME, "--headless=new", "--disable-gpu", "--no-sandbox",
-                     f"--user-data-dir={profile}", "--virtual-time-budget=6000",
-                     "--dump-dom", self.base + "/"],
-                    capture_output=True, text=True, timeout=40).stdout
-            except subprocess.TimeoutExpired:
-                out = ""
+                os.killpg(chrome.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            chrome.wait()
         # A browser that cannot render here (no display stack, a hung headless
         # build) is a fact about this machine, not about the page: skip, so the
         # suite only fails on what the dashboard itself gets wrong.

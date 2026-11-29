@@ -2,9 +2,11 @@
 
 Run from the repository root:  python3 -m unittest discover -s tests
 """
+import os
 import sys
+import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -108,6 +110,47 @@ class TariffTests(unittest.TestCase):
         t._tried = 1e12
         t.load(1000.0)
         self.assertAlmostEqual(t.rate_at(1200.0), 0.315)
+
+
+class TimeOfUseAcrossDaylightSavingTests(unittest.TestCase):
+    """Time of use is priced by the local wall-clock hour. On the fall-back day
+    02:00-03:00 happens twice and both occurrences are that band's hour; on the
+    spring-forward day it never happens and nothing is billed at its price."""
+    BANDS = "0-2=0.10, 2-3=0.30, 3-24=0.20"
+
+    def setUp(self):
+        saved = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Berlin"
+        time.tzset()
+
+        def restore():
+            if saved is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = saved
+            time.tzset()
+        self.addCleanup(restore)
+
+    def day_cost(self, t, start, end):
+        """100 W for every UTC hour of a local day, each at its own price."""
+        return sum(0.1 * t.rate_at(h) for h in range(int(start), int(end), 3600))
+
+    def test_repeated_hour_is_priced_as_its_band_both_times(self):
+        t = tariff(mode="tou", tou_weekday=self.BANDS)
+        first = datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc).timestamp()    # 02:30 CEST
+        second = datetime(2026, 10, 25, 1, 30, tzinfo=timezone.utc).timestamp()   # 02:30 CET
+        self.assertEqual(t.rate_at(first), 0.30)
+        self.assertEqual(t.rate_at(second), 0.30)
+        self.assertAlmostEqual(self.day_cost(t, at(2026, 10, 25), at(2026, 10, 26)),
+                               0.1 * (2 * 0.10 + 2 * 0.30 + 21 * 0.20))   # 25 hours
+
+    def test_skipped_hour_is_never_billed(self):
+        t = tariff(mode="tou", tou_weekday=self.BANDS)
+        jump = datetime(2026, 3, 29, 1, 0, tzinfo=timezone.utc).timestamp()      # 01:59:59 -> 03:00
+        self.assertEqual(t.rate_at(jump - 1), 0.10)
+        self.assertEqual(t.rate_at(jump), 0.20)
+        self.assertAlmostEqual(self.day_cost(t, at(2026, 3, 29), at(2026, 3, 30)),
+                               0.1 * (2 * 0.10 + 21 * 0.20))              # 23 hours
 
 if __name__ == "__main__":
     unittest.main()
