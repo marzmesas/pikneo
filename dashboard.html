@@ -394,6 +394,20 @@
   #set-ro { font-size: var(--fs-sm); color: var(--ink-2); border-left: 3px solid var(--warn);
             padding: 4px 10px; margin: 0 0 12px; }
 
+  /* ================================================================ when to run */
+  .plan-inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px 18px; margin-top: 12px; max-width: 440px; }
+  .say.plan-say { margin: 14px 0 0; padding-top: 0; border-top: 0; }
+  .plan-say + .note { margin-top: 4px; }
+  .price-line { fill: none; stroke: var(--money); stroke-width: 2; stroke-linejoin: round; }
+  .price-fill { fill: var(--money); fill-opacity: .09; }
+  .known-end { stroke: var(--ink-3); stroke-width: 1; stroke-dasharray: 3 3; }
+  .nowline { stroke: var(--ink-2); stroke-width: 1.5; }
+  .legend .key.cheapkey { background: color-mix(in srgb, var(--power) 16%, transparent); border-top: 2px solid var(--power); }
+  .plan-cmd { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin-top: 12px;
+              padding-top: 12px; border-top: 1px solid var(--rule); }
+  .plan-cmd code { flex: 1 1 260px; font: var(--fs-sm)/1.45 var(--mono); color: var(--ink); overflow-wrap: anywhere;
+                   background: var(--panel-2); border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 6px 9px; }
+
   /* ================================================================ widths */
   @media (max-width: 860px) {
     .hero-grid { grid-template-columns: 1fr; }
@@ -640,6 +654,39 @@ model = "model-id"</pre>
   <div class="panel-head"><h2 class="title" id="money-label">Cost</h2><span class="note" id="money-note"></span></div>
   <div class="money-grid" id="tiles"></div>
   <div class="idle-call" id="idle-call"><strong id="idle-cost">-</strong><span id="idle-text">Idle cost this month appears with the first reading.</span></div>
+</section>
+
+<!-- when to run: only while the price varies over the hours it is known for -->
+<section class="panel hidden" id="plan-card" aria-labelledby="t7">
+  <div class="chart-head">
+    <h2 class="title" id="t7">When to run</h2>
+    <span class="note" id="n7">price per kWh, as far as it is published</span>
+    <span class="spacer"></span>
+    <button class="tbl-btn" data-target="tbl7" aria-pressed="false">Table</button>
+  </div>
+  <div class="plan-inputs">
+    <label class="field"><span class="lrow">Job length (hours)</span>
+      <input id="plan-h" type="number" min="0.25" max="72" step="0.25" inputmode="decimal"></label>
+    <label class="field"><span class="lrow">Draw at the wall (W)</span>
+      <input id="plan-w" type="number" min="10" max="20000" step="10" inputmode="numeric"></label>
+  </div>
+  <p class="say plan-say" id="plan-say" aria-live="polite"></p>
+  <div class="note">A continuous run at a constant draw. Energy cost only: the standing charge is not included.</div>
+  <div class="legend">
+    <span><span class="key line" style="background:var(--money)"></span>price per kWh</span>
+    <span><span class="key cheapkey"></span>cheapest window for this job</span>
+  </div>
+  <div class="plot-wrap">
+    <svg class="plot" id="plot7" viewBox="0 0 1000 200" tabindex="0" role="img"
+         aria-label="Price per kWh over the coming hours"></svg>
+    <div class="tooltip" id="tt7"></div>
+  </div>
+  <div class="table-scroll hidden" id="tbl7"></div>
+  <div class="plan-cmd">
+    <span class="lbl" id="plan-cmd-label">To start it then</span>
+    <code id="plan-cmd" aria-labelledby="plan-cmd-label">pwr run --when-cheap -- &lt;command&gt;</code>
+    <button id="plan-copy">Copy</button>
+  </div>
 </section>
 
 <!-- instruments: smaller readouts for everything that is not watts or money -->
@@ -1613,6 +1660,211 @@ function renderHistory(S) {
                         S.cpu_temp[i] == null ? "-" : fmt.n1(S.cpu_temp[i])]).reverse());
 }
 
+/* ---------------------------------------------------------------- when to run
+   The server does every sum: /api/prices says what is known, /api/prices/plan
+   where the cheapest window is. This only draws it and says it. Hidden while
+   the price does not vary, and on an older daemon that has no such routes. */
+let PRICES = null, PLAN = null, planTimer = 0;
+const PLAN_KEY = "powermon-plan";
+const planDay = (ts) => {
+  const d = new Date(ts * 1000), today = new Date();
+  const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000);
+  return days === 0 ? fmt.clock(ts) : days === 1 ? fmt.clock(ts) + " tomorrow"
+    : d.toLocaleDateString([], { weekday: "short" }) + " " + fmt.clock(ts);
+};
+const planHours = () => parseFloat($("plan-h").value);
+const planWatts = () => parseFloat($("plan-w").value);
+const planValid = (h, w) => h >= 0.25 && h <= 72 && w >= 10 && w <= 20000;
+/* The chart covers 36 hours, more for a long job, never more than is asked of the server. */
+const planSpan = (h) => Math.min(72, Math.max(36, Math.ceil((h || 0) * 1.5)));
+
+function planDefaults(typical) {
+  if ($("plan-h").value && $("plan-w").value) return;
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(PLAN_KEY) || "null"); } catch (e) { /* no storage */ }
+  const peak = NOW && NOW.totals && NOW.totals.today && NOW.totals.today.peak_w;
+  const h = saved && saved.h ? saved.h : typical ? Math.max(0.25, Math.round(typical.hours * 4) / 4) : 2;
+  const w = saved && saved.w ? saved.w : typical ? Math.round(typical.watts / 10) * 10
+    : peak ? Math.round(peak / 10) * 10 : 300;
+  $("plan-h").value = h;
+  $("plan-w").value = Math.min(20000, Math.max(10, w));
+}
+
+async function tickPlan() {
+  const h = planHours(), w = planWatts(), span = planSpan(planValid(h, w) ? h : 0);
+  try {
+    const r = await fetch("api/prices?hours=" + span, { cache: "no-store" });
+    if (r.status === 404) { PRICES = null; $("plan-card").classList.add("hidden"); return; }
+    if (!r.ok) return;                       // hold the previous render
+    PRICES = await r.json();
+    SYM = PRICES.symbol || SYM;
+    planDefaults(PRICES.typical);
+    PLAN = null;
+    const H = planHours(), W = planWatts();
+    if (PRICES.varies && planValid(H, W)) {
+      const q = await fetch(`api/prices/plan?hours=${H}&watts=${W}&within=${planSpan(H)}`, { cache: "no-store" });
+      if (q.ok) PLAN = await q.json();
+    }
+  } catch (e) { return; }                    // tickNow owns the banner
+  renderPlan();
+}
+
+function renderPlan() {
+  const P = PRICES, card = $("plan-card");
+  card.classList.toggle("hidden", !(P && P.varies));
+  if (!P || !P.varies) return;
+  const h = planHours(), w = planWatts();
+  $("plan-cmd").textContent = "pwr run --when-cheap"
+    + (planValid(h, w) ? ` --hours ${h} --watts ${w}` : "") + " -- <command>";
+  // The sentence: what starting now costs, and whether waiting is worth it.
+  const box = $("plan-say");
+  box.textContent = "";
+  const put = (s, cls) => { if (cls) hel("b", cls, box, s); else box.append(s); };
+  const pl = PLAN;
+  const hrs = (v) => `${+v.toFixed(2)}-hour`;
+  if (!planValid(h, w)) {
+    put("Enter a job between 0.25 and 72 hours long, drawing 10 to 20,000 W.");
+  } else if (!pl) {
+    put("No plan could be made for this job right now.");
+  } else if (pl.reason === "outlook_too_short" || pl.reason === "window_too_short") {
+    put(pl.known_until != null
+      ? `Prices are published until ${planDay(pl.known_until)}, which is too short for a ${hrs(h)} job.`
+      : `Prices for the coming hours are not known, so a ${hrs(h)} job cannot be planned.`);
+  } else if (pl.reason === "flat") {
+    put("The price does not change over the next " + Math.round((pl.until - pl.now) / 3600)
+      + " hours, so any time costs "); put(cash(pl.start_now.cost), "money"); put(".");
+  } else if (pl.best.start - pl.now < 60) {
+    put(`Now is the cheapest time in the next ${Math.round((pl.until - pl.now) / 3600)} hours: `);
+    put(cash(pl.start_now.cost), "money"); put(".");
+  } else if (pl.saving < 0.005) {
+    put("Starting now costs "); put(cash(pl.start_now.cost), "money");
+    put(`. The cheapest start, ${planDay(pl.best.start)}, saves less than `); put(cash(0.01), "money"); put(".");
+  } else {
+    put("Starting now costs "); put(cash(pl.start_now.cost), "money");
+    put(`. Starting at ${planDay(pl.best.start)} costs `); put(cash(pl.best.cost), "money");
+    put(", which saves "); put(cash(pl.saving), "money");
+    put(pl.saving_pct != null ? ` (${Math.round(pl.saving_pct)} %).` : ".");
+  }
+  drawPrices();
+}
+
+function drawPrices() {
+  const P = PRICES, svg = $("plot7"), tt = $("tt7");
+  svg.textContent = "";
+  const segs = P.segments || [];
+  if (!segs.length) return;
+  const H = 200, W = sizeOf(svg, H);
+  const plotW = W - PAD.l - PAD.r, plotH = H - PAD.t - PAD.b;
+  const t0 = P.now, t1 = Math.max(segs[segs.length - 1].end, t0 + 1);
+  const span = planSpan(planValid(planHours(), planWatts()) ? planHours() : 0) * 3600;
+  const tEnd = Math.max(t1, t0 + span);   // the axis runs to the window end, prices may stop short
+  const rates = segs.map((s) => s.rate);
+  const ticks = niceTicks(Math.max(...rates, 0.001) * 1.15, 3), step = ticks[1] - ticks[0];
+  const lo = Math.min(0, Math.floor(Math.min(...rates) / step) * step);
+  for (let v = -step; v >= lo - step * 1e-6; v -= step) ticks.unshift(+v.toFixed(6));
+  const hi = ticks[ticks.length - 1];
+  const X = (ts) => PAD.l + (ts - t0) / (tEnd - t0) * plotW;
+  const Y = (v) => PAD.t + plotH - (v - lo) / (hi - lo) * plotH;
+  ticks.forEach((v) => {
+    el("line", { x1: PAD.l, x2: W - PAD.r, y1: Y(v), y2: Y(v), class: v === 0 ? "axisline" : "gridline" }, svg);
+    text(svg, PAD.l - 8, Y(v) + 4, SYM + v.toFixed(2), "tick y");
+  });
+  // The cheapest window for this job, behind the price.
+  const best = PLAN && !PLAN.reason && PLAN.best;
+  if (best) {
+    const x0 = X(best.start), x1 = Math.max(x0 + 2, X(Math.min(best.end, tEnd)));
+    el("rect", { x: x0.toFixed(1), y: PAD.t, width: (x1 - x0).toFixed(1), height: plotH, class: "runband" }, svg);
+    el("line", { x1: x0.toFixed(1), x2: x1.toFixed(1), y1: PAD.t + 1, y2: PAD.t + 1, class: "runedge" }, svg);
+    if (x1 - x0 >= 70) text(svg, (x0 + 5).toFixed(1), PAD.t + 14, "CHEAPEST", "runlabel");
+  }
+  // The price as steps: flat while it holds, vertical where it changes.
+  let d = "";
+  segs.forEach((s, i) => {
+    d += (i ? "V" : `M${X(s.start).toFixed(1)} `) + Y(s.rate).toFixed(1) + "H" + X(s.end).toFixed(1);
+  });
+  el("path", { class: "price-fill", d: d + `V${Y(Math.max(lo, 0)).toFixed(1)}H${X(t0).toFixed(1)}Z` }, svg);
+  el("path", { class: "price-line", d }, svg);
+  el("line", { x1: X(t0), x2: X(t0), y1: PAD.t, y2: H - PAD.b, class: "nowline" }, svg);
+  // Where the published prices stop, when that is inside the window.
+  let endX = null;
+  if (P.known_until != null && P.known_until < tEnd - 60) {
+    endX = X(P.known_until);
+    el("line", { x1: endX, x2: endX, y1: PAD.t, y2: H - PAD.b, class: "known-end" }, svg);
+    const lab = text(svg, endX - 6, PAD.t + 30, "prices published until " + fmt.clock(P.known_until), "runlabel");
+    lab.setAttribute("text-anchor", "end");
+  }
+  // Hour ticks on round local hours, spaced so labels never meet: "now" owns the left edge.
+  const per = [1, 2, 3, 4, 6, 12, 24].find((hrs) => (tEnd - t0) / 3600 / hrs <= xTickTarget(W) + 1) || 24;
+  const first = new Date(t0 * 1000); first.setMinutes(0, 0, 0);
+  text(svg, X(t0), H - 8, "now", "tick").setAttribute("text-anchor", "start");
+  for (let ms = first.getTime() + 3600000; ms / 1000 < tEnd; ms += 3600000) {
+    const dt = new Date(ms);
+    if (dt.getHours() % per) continue;
+    const x = X(ms / 1000);
+    if (x - X(t0) < 46 || x > W - PAD.r - 4) continue;
+    const t = text(svg, x, H - 8, dt.getHours() === 0 ? dt.toLocaleDateString([], { weekday: "short" }) : fmt.clock(ms / 1000), "tick");
+    t.setAttribute("text-anchor", edgeAnchor(false, x, W));
+  }
+  const lowest = P.min, highest = P.max;
+  svg.setAttribute("aria-label", `Price per kWh from now until ${planDay(t1)}: lowest ${SYM}${fmt.money3(lowest.rate)} `
+    + `from ${planDay(lowest.start)}, highest ${SYM}${fmt.money3(highest.rate)} from ${planDay(highest.start)}.`
+    + (best ? ` Cheapest start for this job: ${planDay(best.start)}.` : ""));
+
+  // Hover and keys: one stop per price segment.
+  const line = el("line", { class: "crosshair", y1: PAD.t, y2: H - PAD.b, x1: -99, x2: -99 }, svg);
+  const hit = el("rect", { x: PAD.l, y: PAD.t, width: plotW, height: plotH, fill: "transparent" }, svg);
+  let idx = -1;
+  const show = (i) => {
+    if (i < 0 || i >= segs.length) return;
+    idx = i;
+    const s = segs[i], x = X((s.start + s.end) / 2);
+    line.setAttribute("x1", x); line.setAttribute("x2", x);
+    tt.textContent = "";
+    hel("div", "tt-when", tt, `${planDay(s.start)} – ${fmt.clock(s.end)}`);
+    ttRow(tt, "--money", SYM + fmt.money3(s.rate), "per kWh", { money: true });
+    if (planValid(planHours(), planWatts()))
+      ttRow(tt, null, cash(s.rate * planWatts() / 1000), "an hour at " + fmt.w(planWatts()) + " W", { money: true });
+    placeTip(svg, tt, x, W);
+  };
+  const hide = () => { tt.classList.remove("show"); line.setAttribute("x1", -99); line.setAttribute("x2", -99); };
+  const fromEvent = (ev) => {
+    const box = svg.getBoundingClientRect();
+    const ts = t0 + ((ev.clientX - box.left) / box.width * W - PAD.l) / plotW * (tEnd - t0);
+    const i = segs.findIndex((s) => ts < s.end);
+    if (i < 0) hide(); else show(i);
+  };
+  hit.addEventListener("pointermove", fromEvent);
+  hit.addEventListener("pointerdown", fromEvent);
+  hit.addEventListener("pointerleave", hide);
+  svg.onblur = hide;
+  svg.onfocus = () => { if (idx < 0) show(0); };
+  svg.onkeydown = (ev) => {
+    if (ev.key === "ArrowRight") { show(idx < 0 ? 0 : Math.min(segs.length - 1, idx + 1)); ev.preventDefault(); }
+    else if (ev.key === "ArrowLeft") { show(idx < 0 ? segs.length - 1 : Math.max(0, idx - 1)); ev.preventDefault(); }
+    else if (ev.key === "Escape") hide();
+  };
+
+  const minI = rates.indexOf(Math.min(...rates)), maxI = rates.indexOf(Math.max(...rates));
+  buildTable("tbl7", ["From", "To", "Per kWh", ""],
+    segs.map((s, i) => [planDay(s.start), planDay(s.end), SYM + fmt.money3(s.rate),
+                        i === minI ? "cheapest" : i === maxI ? "dearest" : ""]), { money: [2] });
+}
+
+["plan-h", "plan-w"].forEach((id) => $(id).addEventListener("input", () => {
+  const h = planHours(), w = planWatts();
+  if (planValid(h, w)) {
+    try { localStorage.setItem(PLAN_KEY, JSON.stringify({ h, w })); } catch (e) { /* private window */ }
+  }
+  clearTimeout(planTimer);
+  planTimer = setTimeout(() => (planValid(h, w) ? tickPlan() : renderPlan()), 350);
+}));
+$("plan-copy").addEventListener("click", async () => {
+  const cmd = $("plan-cmd").textContent;
+  try { await navigator.clipboard.writeText(cmd); $("plan-copy").textContent = "Copied"; }
+  catch (e) { getSelection().selectAllChildren($("plan-cmd")); $("plan-copy").textContent = "Selected"; }
+  setTimeout(() => { $("plan-copy").textContent = "Copy"; }, 1500);
+});
+
 /* ---------------------------------------------------------------- fetching */
 let lastOk = 0;
 /* Why the last fetch failed, so the banner can say something useful instead of
@@ -2021,6 +2273,7 @@ addEventListener("resize", () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     if (SERIES) renderHistory(SERIES);
+    if (PRICES && PRICES.varies) drawPrices();
   }, 180);
 });
 
@@ -2031,6 +2284,8 @@ tickRuns();
 setTimeout(tickDay, 800);   // after the first reading, so the bars share the dial's scale
 tickPeers();
 peekSettings();
+setTimeout(tickPlan, 600);  // after the first reading, so a missing typical job can fall back to its peak
+setInterval(tickPlan, 300000);
 setInterval(tickPeers, 15000);
 setInterval(tickNow, 2000);
 setInterval(tickHistory, 60000);

@@ -41,6 +41,7 @@ import socket
 import urllib.error
 import urllib.request
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -1507,7 +1508,7 @@ class Tariff:
     for, are billed at `rate`, so that is worth keeping realistic in every mode.
     """
     MODES = ("none", "flat", "tou", "dynamic")
-    CLOCKS = ("_tried",)    # wall-clock moments shift_clock() moves with a clock step
+    CLOCKS = ("_tried", "_tried_ahead")    # wall-clock moments shift_clock() moves with a clock step
     SOURCES = ("energy-charts", "pvpc", "http")
     ENERGY_CHARTS_URL = "https://api.energy-charts.info/price?bzn={zone}&start={day}&end={day}"
     PVPC_URL = ("https://apidatos.ree.es/es/datos/mercados/precios-mercados-tiempo-real"
@@ -1534,6 +1535,7 @@ class Tariff:
         self._points: list[tuple[float, float]] = []    # (valid from, price per kWh), sorted
         self._valid_s = 3600.0  # how long one point holds; the series' own step once known
         self._tried = 0.0
+        self._tried_ahead = 0.0     # the next-day fetch has its own timer
         self._source = str(t.get("dynamic_source") or "").strip().lower()
         if self.mode == "dynamic":
             self._configure_source(t)
@@ -1565,7 +1567,10 @@ class Tariff:
         """`rate` with tax: the whole tariff in flat mode, the fallback otherwise."""
         return 0.0 if self.mode == "none" else self._rate * self._tax
 
-    def rate_at(self, ts: float) -> float:
+    def known_rate(self, ts: float) -> float | None:
+        """What a kWh costs at `ts`, with no side effects: the one formula that
+        billing and the price outlook share. None only for a dynamic moment no
+        loaded price covers, which billing then charges at `rate`."""
         if self.mode == "tou":
             when = datetime.fromtimestamp(ts)
             off = when.weekday() >= 5 or when.strftime("%Y-%m-%d") in self._holidays
@@ -1576,18 +1581,70 @@ class Tariff:
         elif self.mode == "dynamic":
             points = self._points
             i = bisect.bisect_right(points, (ts, float("inf"))) - 1
-            known = i >= 0 and ts - points[i][0] < self._valid_s
-            # A miss retries every 10 minutes; a "now"-only source is re-read on its own clock.
-            # ponytail: a day-ahead source is fetched on the first miss, so the
-            # first samples after midnight bill at `rate`. Prefetch tomorrow if that matters.
-            if (not known or self._poll) and ts - self._tried >= (self._poll if known else 600.0):
-                self._tried = ts
-                threading.Thread(target=self.load, args=(ts,), daemon=True).start()
-            if known:
-                self.source = self._source
+            if i >= 0 and ts - points[i][0] < self._valid_s:
                 return (points[i][1] * self._scale + self._surcharge) * self._tax
-            self.source = "fallback"
+            return None
         return self.flat_rate
+
+    def rate_at(self, ts: float) -> float:
+        rate = self.known_rate(ts)
+        if self.mode == "dynamic":
+            # A miss retries every 10 minutes; a "now"-only source is re-read on its own clock.
+            timer = "_tried"
+            if rate is None:
+                due = (ts, 600.0)
+            elif self._poll:
+                due = (ts, self._poll)
+            else:
+                # Its own timer: sharing one with today's fetch made a fresh
+                # start wait half an hour before it even asked for tomorrow.
+                timer = "_tried_ahead"
+                # Day-ahead markets publish tomorrow around midday. Once the
+                # loaded prices run out within 12 hours, ask for the next day
+                # every 30 minutes until it is there: the outlook can then see
+                # it, and midnight does not bill at `rate` while it is fetched.
+                end = self._points[-1][0] + self._valid_s
+                due = (end, 1800.0) if end - ts < 12 * 3600 else None
+            if due and ts - getattr(self, timer) >= due[1]:
+                setattr(self, timer, ts)
+                threading.Thread(target=self.load, args=(due[0],), daemon=True).start()
+            self.source = self._source if rate is not None else "fallback"
+        return self.flat_rate if rate is None else rate
+
+    def outlook(self, now: float, end: float) -> list[tuple[float, float, float]]:
+        """[(start, end, price)] from `now` towards `end`: contiguous, equal
+        neighbours merged, and stopping where the price stops being known.
+
+        Each price is known_rate() at its segment's start, so this is the
+        billing formula itself rather than a copy of it; the cuts are every
+        moment that formula can change its answer. No network: it reads only
+        what load() has already fetched.
+        """
+        if self.mode == "none" or (self.mode == "dynamic" and self._poll):
+            return []   # a "now"-only source knows nothing about the next minute
+        if self.mode == "dynamic":
+            cuts = {c for start, _ in self._points for c in (start, start + self._valid_s)}
+        elif self.mode == "tou":
+            # The schedule is read by local hour and minute, so the price can
+            # only change on a minute boundary, and every zone's UTC offset is
+            # whole minutes, so those are real minutes too. Testing each one
+            # follows weekends, holidays and daylight saving with no calendar
+            # arithmetic of its own: a repeated hour is walked twice, a skipped
+            # one never, and no later segment can drift.
+            cuts = range(int(now // 60 + 1) * 60, math.ceil(end), 60)
+        else:
+            cuts = ()
+        edges = [now, *sorted(c for c in cuts if now < c < end), end]
+        out: list[tuple[float, float, float]] = []
+        for a, b in zip(edges, edges[1:]):
+            price = self.known_rate(a)
+            if price is None:
+                break
+            if out and out[-1][2] == price:
+                out[-1] = (out[-1][0], b, price)
+            else:
+                out.append((a, b, price))
+        return out
 
     def load(self, ts: float) -> None:
         """Fetch the prices covering `ts`. Runs off the sampler thread."""
@@ -3118,6 +3175,164 @@ def prometheus_text(payload: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# --------------------------------------------------------------------------- prices
+#
+# When is it cheapest to run a job? Only as far as prices are actually known:
+# a schedule is known indefinitely, a day-ahead market until what it has
+# published, a "now"-only source not at all. Nothing here is extrapolated.
+
+PRICES_MAX_H = 72.0
+ENERGY_ONLY = "Energy cost only: the standing charge is not included."
+
+
+def price_outlook(tariff: "Tariff", now: float, hours: float) -> dict:
+    """The /api/prices payload, minus the configuration fields."""
+    segs = tariff.outlook(now, now + hours * 3600.0)
+    current = None if tariff.mode == "none" else tariff.known_rate(now)
+    # Billing at `rate` because no fetched price covers now: say so, and claim
+    # nothing about the hours ahead.
+    fallback = tariff.mode == "dynamic" and current is None
+    known_until = None
+    if tariff.mode == "dynamic" and current is not None:
+        if tariff._poll:
+            known_until = now
+        else:
+            ahead = tariff.outlook(now, tariff._points[-1][0] + tariff._valid_s)
+            known_until = ahead[-1][1] if ahead else None
+    pick = lambda fn: (None if not segs else
+                       dict(zip(("start", "end", "rate"), fn(segs, key=lambda s: s[2]))))
+    return {"mode": tariff.mode, "varies": len({s[2] for s in segs}) > 1,
+            "now": now, "known_until": known_until,
+            "current_rate": tariff.flat_rate if fallback else current, "fallback": fallback,
+            "segments": [{"start": a, "end": b, "rate": r} for a, b, r in segs],
+            "min": pick(min), "max": pick(max),   # the earliest, on a tie
+            "source": tariff.source}
+
+
+def plan_window(segments: list, now: float, hours: float, watts: float,
+                within: float | None = None, deadline: float | None = None) -> dict:
+    """The cheapest moment to start a continuous `hours`-long job drawing `watts`.
+
+    `segments` is an outlook, [(start, end, price per kWh)] contiguous from
+    `now`. The job must finish inside it, and within `within` hours of now and
+    by `deadline` when given.
+
+    Exact, not sampled: the cost of starting at s is F(s + D) - F(s), where F is
+    the running integral of the price. F is piecewise linear, so the cost is
+    piecewise linear in s, with a break wherever s or s + D crosses a segment
+    boundary; a piecewise-linear function takes its extremes at its breaks or
+    at the ends of its domain. Those are all the candidates tested.
+    """
+    dur = hours * 3600.0
+    out = {"hours": hours, "watts": watts, "kwh": watts * hours / 1000.0, "reason": None,
+           "until": None, "start_now": None, "best": None, "worst": None,
+           "saving": None, "saving_pct": None, "energy_only": True, "note": ENERGY_ONLY}
+    if not segments or segments[0][0] > now:
+        out["reason"] = "outlook_too_short"
+        return out
+    limit, reason = segments[-1][1], "outlook_too_short"
+    for user in (None if within is None else now + within * 3600.0, deadline):
+        if user is not None and user < limit:
+            limit, reason = user, "window_too_short"
+    out["until"] = limit
+    if now + dur > limit + 1e-6:
+        out["reason"] = reason
+        return out
+
+    starts = [s for s, _, _ in segments]
+    acc = [0.0]
+    for s, e, r in segments:
+        acc.append(acc[-1] + r * (e - s))
+
+    def integral(t: float) -> float:          # price x seconds from segments[0] to t
+        i = min(max(bisect.bisect_right(starts, t) - 1, 0), len(segments) - 1)
+        return acc[i] + segments[i][2] * (t - starts[i])
+
+    def window(s: float) -> dict:
+        cost = (integral(s + dur) - integral(s)) / 3600.0 * watts / 1000.0
+        return {"start": s, "end": s + dur, "cost": cost}
+
+    latest = max(now, limit - dur)
+    out["start_now"] = window(now)
+    if len({r for s, e, r in segments if s < limit}) == 1:
+        out["reason"] = "flat"
+    else:
+        edges = {e for _, e, _ in segments} | set(starts)
+        cands = {now, latest} | {t for b in edges for t in (b, b - dur) if now < t < latest}
+        best = worst = None
+        for c in sorted(cands):               # earliest first, so a tie keeps the earliest
+            w = window(c)
+            if best is None or w["cost"] < best["cost"] - 1e-9:
+                best = w
+            if worst is None or w["cost"] > worst["cost"] + 1e-9:
+                worst = w
+        out["best"], out["worst"] = best, worst
+        out["saving"] = out["start_now"]["cost"] - best["cost"]
+        if out["start_now"]["cost"] > 0:
+            out["saving_pct"] = out["saving"] / out["start_now"]["cost"] * 100.0
+    for key in ("start_now", "best", "worst"):
+        if out[key]:
+            out[key]["cost"] = round(out[key]["cost"], 6)
+    if out["saving"] is not None:
+        out["saving"] = round(out["saving"], 6)
+        if out["saving_pct"] is not None:
+            out["saving_pct"] = round(out["saving_pct"], 1)
+    return out
+
+
+def typical_job(store: "Store") -> dict | None:
+    """The user's own usual run: medians over the last 20 closed runs of at
+    least 10 minutes, or None with fewer than 3 to go on."""
+    rows = store.query("SELECT * FROM runs WHERE end_ts IS NOT NULL AND end_ts - start_ts >= 600"
+                       " ORDER BY start_ts DESC LIMIT 20")
+    runs = [r for r in (shape_run(row, 0.0) for row in rows) if r["avg_w"] is not None]
+    if len(runs) < 3:
+        return None
+    return {"hours": statistics.median(r["seconds"] for r in runs) / 3600.0,
+            "watts": statistics.median(r["avg_w"] for r in runs), "runs": len(runs)}
+
+
+def query_number(q: dict, name: str, lo: float, hi: float, default=None):
+    """A numeric query parameter in [lo, hi], or `default` when absent.
+    ValueError carries the message for a 400."""
+    raw = (q.get(name) or [""])[0].strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, not {raw[:24]!r}") from None
+    if not (math.isfinite(value) and lo <= value <= hi):
+        raise ValueError(f"{name} must be between {lo:g} and {hi:g}")
+    return value
+
+
+def prices_payload(path: str, q: dict, tariff: "Tariff", store: "Store", cfg: dict,
+                   now: float) -> dict:
+    """GET /api/prices and /api/prices/plan. ValueError means a bad parameter."""
+    t = cfg["tariff"]
+    head = {"currency": t["currency"], "symbol": t["symbol"]}
+    if path == "/api/prices":
+        hours = query_number(q, "hours", 1, PRICES_MAX_H, 36.0)
+        return {**price_outlook(tariff, now, hours), **head, "typical": typical_job(store)}
+    hours = query_number(q, "hours", 0.25, PRICES_MAX_H)
+    watts = query_number(q, "watts", 10, 20000)
+    within = query_number(q, "within", 0.25, PRICES_MAX_H)
+    deadline = query_number(q, "deadline", 0, 1e11)
+    for name, value in (("hours", hours), ("watts", watts)):
+        if value is None:
+            raise ValueError(f"{name} is required")
+    if deadline is not None and deadline <= now:
+        raise ValueError("deadline is in the past")
+    outlook = price_outlook(tariff, now, PRICES_MAX_H)
+    plan = plan_window([(s["start"], s["end"], s["rate"]) for s in outlook["segments"]],
+                       now, hours, watts, within, deadline)
+    if tariff.mode == "none":
+        plan.update(reason="no_tariff", until=None, start_now=None)
+    return {"mode": tariff.mode, **head, "now": now, "known_until": outlook["known_until"],
+            "fallback": outlook["fallback"], **plan}
+
+
 # --------------------------------------------------------------------------- sampler
 
 
@@ -4061,6 +4276,14 @@ class Handler(BaseHTTPRequestHandler):
                                        'attachment; filename="powermon-runs.csv"')])
                 else:
                     self._json({"runs": runs})
+            elif path in ("/api/prices", "/api/prices/plan"):
+                try:
+                    payload = prices_payload(path, parse_qs(route.query), self.monitor.tariff,
+                                             self.store, self.cfg, time.time())
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, 400)
+                else:
+                    self._json(payload)
             elif path == "/api/peers":
                 self._json(peers_payload(now_payload(self.monitor, self.store, self.cfg),
                                          self.peers, time.time()))
@@ -4498,8 +4721,10 @@ class MqttPublisher:
 
 DEMO_TOML = """\
 [tariff]
-mode = "flat"
+mode = "tou"
 rate = 0.30
+tou_weekday = "0-6=0.22, 6-17=0.31, 17-21=0.38, 21-24=0.28"
+tou_weekend = "0-6=0.22, 6-24=0.26"
 symbol = "€"
 currency = "EUR"
 [carbon]
@@ -4508,7 +4733,9 @@ g_per_kwh = 380.0
 idle_w = 150.0
 [activity]
 run_gap_s = 60.0
-"""   # run_gap_s below the 90 s idle phase, so each live "training" is its own run
+"""   # run_gap_s below the 90 s idle phase, so each live "training" is its own run.
+# A time-of-use tariff, so "When to run" has something to show; the night band
+# on weekends too, so any outlook from any moment has a price that varies.
 DEMO_WATTS = {False: (32.5, 25.0), True: (75.0, 320.0)}   # (CPU, GPU) idle / training
 DEMO_NAMES = ("python train.py", "python finetune.py")
 
@@ -4578,10 +4805,10 @@ def seed_demo(store: Store, cfg: dict, now: float, seed: int = 7) -> None:
     """30 days of hourly energy, 40-odd closed runs and 24 h of raw samples, all
     from one minute-by-minute model so the tables agree with each other."""
     rng = random.Random(seed)
-    rate, base = float(cfg["tariff"]["rate"]), float(cfg["power"]["baseline_w"])
+    tariff, base = Tariff(cfg), float(cfg["power"]["baseline_w"])
     eff = float(cfg["power"]["psu_efficiency"])
     today = datetime.fromtimestamp(now)
-    runs, days = [], []     # runs: [start, end, name, gpu factor, wh, peak_w, secs]
+    runs, days = [], []     # runs: [start, end, name, gpu factor, wh, peak_w, secs, cost]
     for back in range(30, -1, -1):
         day = _day_start(today - timedelta(days=back))
         days.append(day)
@@ -4591,7 +4818,7 @@ def seed_demo(store: Store, cfg: dict, now: float, seed: int = 7) -> None:
             start = day + rng.randint(lo, hi) * 3600 + rng.randint(0, 3) * 900
             end = start + rng.randint(4, 16) * 900                  # 1 to 4 h
             if end < now - 600:
-                runs.append([start, end, rng.choice(DEMO_NAMES), rng.uniform(0.95, 1.05), 0.0, 0.0, 0.0])
+                runs.append([start, end, rng.choice(DEMO_NAMES), rng.uniform(0.95, 1.05), 0.0, 0.0, 0.0, 0.0])
     acc: dict[tuple[int, bool], list[float]] = {}
     i, end = 0, int(now) // 60 * 60
     for t in range(int(now - 30 * 86400) // 3600 * 3600, end, 60):
@@ -4607,6 +4834,7 @@ def seed_demo(store: Store, cfg: dict, now: float, seed: int = 7) -> None:
             a[k] += v if k == 0 else v * 60.0   # watt-seconds
         if run:
             run[4] += total / 60.0
+            run[7] += total / 60.0 / 1000.0 * tariff.rate_at(t)   # each minute at its own price
             run[5], run[6] = max(run[5], total), run[6] + 60.0
         if t >= now - 86400:
             store.add_sample({"ts": float(t), "total_w": total, "cpu_w": cpu_w, "gpu_w": gpu_w,
@@ -4617,13 +4845,14 @@ def seed_demo(store: Store, cfg: dict, now: float, seed: int = 7) -> None:
     for (hour, busy), (secs, cpu_ws, gpu_ws, total_ws) in sorted(acc.items()):
         w = {"total": total_ws / secs, "cpu": cpu_ws / secs, "gpu": gpu_ws / secs}
         w["other"] = w["total"] - w["cpu"] - w["gpu"]
-        store.add_energy(hour, hour + secs, w, busy, rate)
+        # The schedule's bands are whole hours, so one price holds for each.
+        store.add_energy(hour, hour + secs, w, busy, tariff.rate_at(hour))
     for day in days:
         store.note_day(day, 0.0)
-    for start, stop, name, _, wh, peak, secs in runs:
+    for start, stop, name, _, wh, peak, secs, cost in runs:
         store.execute("INSERT INTO runs (start_ts, end_ts, updated_ts, wh, cost, peak_w, secs_known,"
                       " name) VALUES (?,?,?,?,?,?,?,?)",
-                      (start, stop, stop, wh, wh / 1000.0 * rate, peak, secs, name))
+                      (start, stop, stop, wh, cost, peak, secs, name))
 
 
 def build_demo(tmp: Path) -> Monitor:

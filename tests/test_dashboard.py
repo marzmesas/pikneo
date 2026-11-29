@@ -160,6 +160,10 @@ class DemoServer(unittest.TestCase):
         self.assertGreaterEqual(len(re.findall(r"<tr", re.search(
             r'id="runs".*?id="t4"', out, re.S).group(0))), 5)
         self.assertRegex(out, r'id="demo-badge"(?![^>]*hidden)')
+        # The demo's tariff varies by time of day, so "When to run" is shown and says something.
+        self.assertRegex(out, r'<section class="panel" id="plan-card"')
+        self.assertRegex(inner("plan-say"), r"\w")
+        self.assertIn("pwr run --when-cheap", inner("plan-cmd"))
         self.assertNotIn("banner error", out)
 
 

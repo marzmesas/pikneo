@@ -8,6 +8,9 @@
   pwr --url URL  point at a different host (default: from config.toml)
   pwr --host H   read a server you can ssh to (H as you would give it to ssh)
   pwr run -- CMD run CMD, then print what its duration cost
+  pwr prices     what a kWh costs over the coming hours, as far as it is known
+  pwr run --when-cheap [--hours H] [--watts W] [--within N] [--max-wait N] -- CMD
+                 wait for the cheapest time to run CMD, then run it as above
 
 Reaching a remote instance over HTTP needs the server's token, from
 POWERMON_TOKEN or --token. Loopback needs none, and neither does --host: that
@@ -112,8 +115,8 @@ def default_url() -> str:
     return f"http://{host}:{port}"
 
 
-def fetch(url: str, token: str | None = None) -> dict:
-    request = urllib.request.Request(url + "/api/now")
+def fetch(url: str, token: str | None = None, path: str = "/api/now") -> dict:
+    request = urllib.request.Request(url + path)
     if token:
         # A header, never the query string: that ends up in logs and history.
         request.add_header("X-Powermon-Token", token)
@@ -127,10 +130,10 @@ class SshError(Exception):
 
 # What runs on the far side: Python is there wherever powermon is, curl may not be.
 REMOTE = ("import sys,urllib.request;sys.stdout.write(urllib.request.urlopen("
-          "'http://127.0.0.1:%d/api/now',timeout=8).read().decode())")
+          "'http://127.0.0.1:%d%s',timeout=8).read().decode())")
 
 
-def ssh_command(target: str) -> list:
+def ssh_command(target: str, path: str = "/api/now") -> list:
     """The ssh invocation for `--host target` or `--host target:port`."""
     host, _, port = target.rpartition(":")
     if not (host and port.isdigit()):
@@ -139,12 +142,12 @@ def ssh_command(target: str) -> list:
             # One connection reused across refreshes, so -w is not a login every 2 s.
             "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
             "-o", "ControlPath=" + os.path.expanduser("~/.ssh/pwr-%C"),
-            "--", host, "python3 -c " + shlex.quote(REMOTE % int(port))]
+            "--", host, "python3 -c " + shlex.quote(REMOTE % (int(port), path))]
 
 
-def fetch_ssh(target: str, run=subprocess.run) -> dict:
+def fetch_ssh(target: str, run=subprocess.run, path: str = "/api/now") -> dict:
     try:
-        done = run(ssh_command(target), capture_output=True, text=True, timeout=25)
+        done = run(ssh_command(target, path), capture_output=True, text=True, timeout=25)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SshError(f"pwr: could not run ssh to {target} ({exc})") from None
     if done.returncode == 255:      # ssh's own failures: unknown host, refused, no key
@@ -159,8 +162,8 @@ def fetch_ssh(target: str, run=subprocess.run) -> dict:
         raise SshError(f"pwr: {target} answered, but not with a powermon reading") from None
 
 
-def read(args) -> dict:
-    return fetch_ssh(args.host) if args.host else fetch(args.url, args.token)
+def read(args, path: str = "/api/now") -> dict:
+    return fetch_ssh(args.host, path=path) if args.host else fetch(args.url, args.token, path)
 
 
 MASCOT = (("money", " ϟ "), ("mint", "(◉)"), ("mint", " ‿ "))  # the Watcher: bolt, one eye, smile
@@ -430,6 +433,166 @@ def render(d: dict, mode: str | None = None, cols: int = 64, now: float | None =
     return "\n".join(paint(r, mode) for r in rows)
 
 
+DAYS = "Mon Tue Wed Thu Fri Sat Sun".split()
+
+
+def clock(ts: float, now: float) -> str:
+    """HH:MM, with the weekday when it is not today."""
+    t, n = time.localtime(ts), time.localtime(now)
+    hm = f"{t.tm_hour:02d}:{t.tm_min:02d}"
+    return hm if t[:3] == n[:3] else f"{DAYS[t.tm_wday]} {hm}"
+
+
+def span(secs: float) -> str:
+    """3 h 20 m, 45 m."""
+    mins = max(0, r0(secs / 60))
+    return f"{mins // 60} h {mins % 60} m" if mins >= 60 else f"{mins} m"
+
+
+def price(v: float, sym: str) -> str:
+    return f"{sym}{v:.3f}"
+
+
+def render_prices(d: dict, mode: str | None = None, cols: int = 64) -> str:
+    """`pwr prices`: one line of what matters, then one row per price segment."""
+    width = max(44, min(64, cols))
+    sym, now = d.get("symbol") or "", d.get("now") or time.time()
+    segs = d.get("segments") or []
+    kind = {"flat": "flat rate", "tou": "time of use", "dynamic": "market price"}.get(d.get("mode"), "")
+    rows = [[("plain", " "), ("title", "Prices")]
+            + ([("muted", f"  {kind} · {d.get('currency') or ''} per kWh")] if kind else [])]
+    say: list = []
+    put = lambda text, role="plain": say.append((role, text))
+    if d.get("mode") == "none":
+        put("No tariff is configured, so there are no prices to show.")
+    elif d.get("fallback"):
+        put("No published price covers now, so it is billed at the fallback ")
+        put(price(d.get("current_rate") or 0, sym), "money")
+        put(". Nothing is known about the hours ahead.")
+    elif not segs:
+        put("Only the current price is known: ")
+        put(price(d.get("current_rate") or 0, sym), "money")
+        put(" a kWh.")
+    else:
+        put("Now ")
+        put(price(segs[0]["rate"], sym), "money")
+        put(" a kWh.")
+        lo, hi = d.get("min"), d.get("max")
+        if d.get("varies") and lo and hi:
+            put(" Cheapest ")
+            put(price(lo["rate"], sym), "money")
+            put(f" from {clock(lo['start'], now)}, dearest ")
+            put(price(hi["rate"], sym), "money")
+            put(f" from {clock(hi['start'], now)}.")
+        known = d.get("known_until")
+        if known is not None and segs[-1]["end"] >= known:
+            put(f" Prices are published until {clock(known, now)}.")
+    rows += [[("plain", " ")] + line for line in wrap(say, width - 1)]
+    if segs and d.get("varies"):
+        rows.append([])
+        top = max(s["rate"] for s in segs)
+        lo_i = min(range(len(segs)), key=lambda i: segs[i]["rate"])
+        hi_i = max(range(len(segs)), key=lambda i: segs[i]["rate"])
+        on, off = ("▮", "▮") if mode else ("█", "░")
+        pw = max(len(price(s["rate"], sym)) for s in segs)
+        bw = width - 1 - 15 - 2 - 2 - pw - 9
+        for i, s in enumerate(segs):
+            a, b = time.localtime(s["start"]), time.localtime(s["end"])
+            label = f"{DAYS[a.tm_wday]} {a.tm_hour:02d}:{a.tm_min:02d}–{b.tm_hour:02d}:{b.tm_min:02d}"
+            n = bar_cells(s["rate"], top, bw) if top > 0 else 0
+            tag = [("mint", " cheapest")] if i == lo_i else [("warn", " dearest")] if i == hi_i else []
+            rows.append([("plain", " "), ("muted", label), ("plain", "  "), ("money", on * n),
+                         ("unlit", off * (bw - n)), ("plain", "  "),
+                         ("money", price(s["rate"], sym).rjust(pw))] + tag)
+    for r in rows:
+        while r and not r[-1][1].strip():
+            r.pop()
+    return "\n".join(paint(r, mode) for r in rows)
+
+
+def plan_path(hours: float, watts: float, within: float | None) -> str:
+    return (f"/api/prices/plan?hours={hours:g}&watts={watts:g}"
+            + (f"&within={within:g}" if within else ""))
+
+
+def when_to_start(plan: dict | None, now: float, give_up: float) -> tuple:
+    """(when to start, or None for now; what to say). Every doubt starts now:
+    a scheduling helper must never be the reason a job did not run."""
+    if not isinstance(plan, dict):
+        return None, [("plain", "pwr: could not get prices from powermon; starting now.")]
+    sym, reason, best = plan.get("symbol") or "", plan.get("reason"), plan.get("best")
+    if reason == "flat":
+        return None, [("plain", "pwr: the price does not vary; starting now.")]
+    if reason == "no_tariff":
+        return None, [("plain", "pwr: no tariff is configured; starting now.")]
+    if reason == "window_too_short":
+        return None, [("plain", "pwr: the --within window is too short for this job; starting now.")]
+    if reason or not best:
+        known = plan.get("known_until")
+        if known is None:
+            return None, [("plain", "pwr: no price outlook is available; starting now.")]
+        return None, [("plain", f"pwr: prices are published until {clock(known, now)}, too short "
+                                f"for a {plan.get('hours', 0):g}-hour job; starting now.")]
+    then = cash(best["cost"], sym)
+    if best["start"] - now < 60:
+        return None, [("plain", "pwr: now is the cheapest time to start, at "),
+                      ("money", then), ("plain", ".")]
+    if best["start"] > give_up:
+        return None, [("plain", f"pwr: the cheapest start, {clock(best['start'], now)}, is "
+                                "past --max-wait; starting now.")]
+    first = plan.get("start_now") or {}
+    return best["start"], [
+        ("plain", f"pwr: waiting until {clock(best['start'], now)} "
+                  f"(in {span(best['start'] - now)}) to start: "),
+        ("money", then), ("plain", " then versus "),
+        ("money", cash(first.get("cost", 0), sym)), ("plain", " now.")]
+
+
+def wait_until_cheap(args, sleep=time.sleep, now=time.time) -> None:
+    """Sleep until the cheapest start, re-planning every 15 minutes in case
+    prices or the outlook changed. KeyboardInterrupt is the caller's."""
+    mode = color_mode(sys.stderr.isatty(), os.environ, args.no_color, args.color)
+    hours, watts = args.hours, args.watts
+    if hours is None or watts is None:
+        try:
+            typical = read(args, "/api/prices").get("typical") or {}
+        except (OSError, ValueError, AttributeError, SshError):
+            typical = {}
+        hours = hours or min(72.0, max(0.25, typical.get("hours") or 2.0))
+        watts = watts or min(20000.0, max(10.0, typical.get("watts") or 300.0))
+    give_up, said = now() + args.max_wait * 3600, None
+    while True:
+        try:
+            plan = read(args, plan_path(hours, watts, args.within))
+        except (OSError, ValueError, SshError):
+            plan = None
+        start, segs = when_to_start(plan, now(), give_up)
+        if start is None or start != said:
+            print(paint(segs, mode), file=sys.stderr, flush=True)
+            said = start
+        if start is None:
+            return
+        sleep(max(1.0, min(900.0, start - now())))
+
+
+def run_options(argv: list) -> argparse.Namespace:
+    """The options between `pwr run` and `--`."""
+    def bounded(lo, hi):
+        def parse(text):
+            value = float(text)
+            if not (math.isfinite(value) and lo <= value <= hi):
+                raise argparse.ArgumentTypeError(f"must be between {lo:g} and {hi:g}")
+            return value
+        return parse
+    ap = argparse.ArgumentParser(prog="pwr run", description="wait for the cheapest time, then run")
+    ap.add_argument("--when-cheap", action="store_true", required=True)
+    ap.add_argument("--hours", type=bounded(0.25, 72), help="how long the job runs (default: typical)")
+    ap.add_argument("--watts", type=bounded(10, 20000), help="its draw at the wall (default: typical)")
+    ap.add_argument("--within", type=bounded(0.25, 72), help="finish within N hours")
+    ap.add_argument("--max-wait", type=bounded(0, 72), default=24.0, help="never wait longer (h)")
+    return ap.parse_args(argv)
+
+
 def run_command(args) -> int:
     """Run a command and price its wall-clock window from the all-time totals."""
     def snapshot():
@@ -474,14 +637,30 @@ def main() -> int:
     ap.add_argument("--token", default=os.environ.get("POWERMON_TOKEN"),
                     help="access token for a remote instance (or POWERMON_TOKEN)")
     ap.add_argument("command", nargs=argparse.REMAINDER,
-                    help="'run -- CMD...': run CMD and report its energy and cost")
+                    help="'run -- CMD...': run CMD and report its energy and cost; "
+                         "'prices': the price outlook")
     args = ap.parse_args()
+    rest = args.command[1:]
+    if args.command[:1] == ["run"] and "--" in rest and "--when-cheap" in rest[:rest.index("--")]:
+        vars(args).update(vars(run_options(rest[:rest.index("--")])))
+        args.command = rest[rest.index("--") + 1:]
+        if not args.command:
+            ap.error("run needs a command, e.g.  pwr run --when-cheap -- python train.py")
+        try:
+            wait_until_cheap(args)
+        except KeyboardInterrupt:
+            print("\npwr: interrupted while waiting; the command was not run.", file=sys.stderr)
+            return 130
+        return run_command(args)
+    if args.command[:1] == ["prices"]:
+        args = ap.parse_args(rest, namespace=args)   # options may follow the word, too
+        args.command = ["prices"] if not args.command else args.command
     if args.command and args.command[0] == "run":
         args.command = [a for i, a in enumerate(args.command[1:]) if i or a != "--"]
         if not args.command:
             ap.error("run needs a command, e.g.  pwr run -- python train.py")
         return run_command(args)
-    if args.command:
+    if args.command and args.command != ["prices"]:
         ap.error(f"unrecognised arguments: {' '.join(args.command)}")
 
     mode = color_mode(sys.stdout.isatty(), os.environ, args.no_color, args.color)
@@ -494,6 +673,10 @@ def main() -> int:
         return 1
 
     try:
+        if args.command == ["prices"]:
+            d = read(args, "/api/prices")
+            print(json.dumps(d, indent=2) if args.json else render_prices(d, mode, cols))
+            return 0
         if args.json:
             print(json.dumps(read(args), indent=2))
             return 0

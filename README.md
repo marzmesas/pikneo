@@ -341,6 +341,37 @@ includes anything else running meanwhile. The command's exit code is passed
 through; if the daemon cannot be reached the command still runs and `pwr` says
 the cost could not be measured.
 
+## When to run
+
+With a time-of-use or market price, the dashboard has a **When to run** card and
+`pwr` can wait for the cheapest time to start a job. Enter how long the job runs
+and what it draws at the wall (pre-filled with the median of your own recent
+runs); it shows the price over the coming hours, shades the cheapest window and
+says what starting now costs against starting then.
+
+It only knows prices as far as they are actually known: a schedule
+indefinitely, a day-ahead market until what it has published (tomorrow's prices
+usually appear around midday, and powermon fetches them once they do), an
+`http` source that only reports the current price not at all. Nothing is
+extrapolated, and while a dynamic source is unreachable it says so instead of
+planning on the fallback `rate`. The plan assumes one continuous run at a
+constant draw, and the figures are energy cost only: the standing charge is the
+same whenever you start. With a flat tariff the card is not shown.
+
+```sh
+pwr prices                                   # the outlook, cheapest and dearest marked
+pwr run --when-cheap -- python train.py      # wait for the cheapest start, then run
+pwr run --when-cheap --hours 6 --watts 450 --within 24 --max-wait 12 -- make
+```
+
+`--hours` and `--watts` default to your typical run (2 h and 300 W without
+one), `--within` limits the search to the next N hours and `--max-wait`
+(default 24) caps the wait. While waiting it re-checks the plan every 15
+minutes. If the price does not vary, the server cannot be reached or the plan
+says now, the command starts at once: the scheduler is never the reason a job
+did not run. Ctrl-C while waiting exits without running it. Once started, it
+behaves exactly like `pwr run`.
+
 ## Alerts
 
 All off until you set a limit, from **Settings** or `[alerts]`. Each alert sends
@@ -669,6 +700,8 @@ prefers. On a host with no GPU and no readable RAPL, every term is modelled.
 |---|---|
 | `GET /api/now` | current sample, period totals, 3-minute sparklines, metadata. `gpu.*` is the host aggregate across every card; `gpu.devices[]` carries each one separately |
 | `GET /api/runs?limit=50` (`&format=csv` for CSV) | training runs, newest first: `id`, `start`, `end` (null while running), `seconds`, `kwh`, `cost`, `peak_w`, `avg_w`, `name`, `running`. `/api/now` also carries the open one as `run` |
+| `GET /api/prices?hours=36` (1-72) | the price per kWh over the coming hours, as far as it is known: `mode`, `varies`, `currency`, `symbol`, `now`, `known_until` (where a day-ahead series ends; null for a schedule), `current_rate`, `fallback` (true while a dynamic source is unreachable: then no segments), `segments[]` of `{start, end, rate}` (contiguous, merged, rates exactly as billed), `min`, `max`, `source`, and `typical` (`{hours, watts, runs}` from the median of the last 20 closed runs of at least 10 minutes, or null with fewer than 3) |
+| `GET /api/prices/plan?hours=H&watts=W[&within=N][&deadline=TS]` | the cheapest start for a continuous job of H hours (0.25-72) at W watts (10-20000) inside the known outlook: `start_now`, `best` and `worst` as `{start, end, cost}`, `saving`, `saving_pct`, `kwh`, `until`, `energy_only: true`. When no plan makes sense, `reason` says why: `flat`, `outlook_too_short`, `window_too_short` (the `within`/`deadline` limit) or `no_tariff`. A bad parameter is a 400 with an `error` message |
 | `GET /api/peers` | this machine first, then each configured peer: `name`, `self`, `ok`, `error`, `age_s`, `url`, `total_w`, `cost_per_h`, `busy`, `today_cost`, `month_cost`, `month_kwh`, `symbol` (null while a peer has never answered); `total` sums the reachable ones, with `mixed_currency` and null cost sums when currencies differ |
 | `GET /api/history?range=24h\|7d\|30d\|90d` (`&format=csv` for CSV) | time series (24 h = 5-min averages from raw samples; longer = hourly totals) |
 | `GET /healthz` | the same `health` block as `/api/now`: `ok`, `last_sample_age_s`, `coverage_today`, the live CPU/GPU sources, and an `issues` list at `error` / `warn` / `info` |
@@ -874,6 +907,7 @@ service, and systemd restarts the process if it ever does die.
 | `README.md` | this file |
 | `CHANGELOG.md` | what changed per release |
 | `CONTRIBUTING.md` | how to run the tests, and the two constraints to know first |
+| `PRIVACY.md` | what the software stores and what can leave the machine |
 | `LICENSE` | MIT |
 
 </details>
@@ -882,3 +916,5 @@ service, and systemd restarts the process if it ever does die.
 
 [MIT](LICENSE). See [CONTRIBUTING.md](CONTRIBUTING.md) for running the tests
 and [CHANGELOG.md](CHANGELOG.md) for what changed.
+
+See [PRIVACY.md](PRIVACY.md) for what the software stores and what can leave the machine.
