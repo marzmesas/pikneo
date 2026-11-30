@@ -34,10 +34,10 @@ enum AlertNotifier {
         let watts = Int(snapshot.power.totalW.rounded())
         switch transition {
         case .raised:
-            content.title = "Powermon: idle but drawing power"
+            content.title = "Pikneo: idle but drawing power"
             content.body = "\(snapshot.meta.host) is drawing \(watts) W at the wall."
         case .cleared:
-            content.title = "Powermon: back to normal"
+            content.title = "Pikneo: back to normal"
             content.body = "\(snapshot.meta.host) is at \(watts) W."
         }
         content.sound = .default

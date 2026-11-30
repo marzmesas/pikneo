@@ -8,15 +8,17 @@ umask 077
 CONFIG=/data/config.toml
 
 if [ ! -e "$CONFIG" ]; then
-    if [ -n "${POWERMON_TOKEN:-}" ]; then
-        token="$POWERMON_TOKEN"
+    # POWERMON_TOKEN: the name from before the rename to Pikneo, still honoured
+    # (compatibility; can be removed in a later release).
+    if [ -n "${PIKNEO_TOKEN:-${POWERMON_TOKEN:-}}" ]; then
+        token="${PIKNEO_TOKEN:-$POWERMON_TOKEN}"
     else
         token=$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')
         # Printed once, on the first start only, so the operator can find it.
         # Whoever can read this container's log can run commands in it too,
         # so this adds nobody; but a log shipped elsewhere carries it: set
-        # POWERMON_TOKEN instead if logs leave the host. See SECURITY.md.
-        echo "powermon: generated access token: $token"
+        # PIKNEO_TOKEN instead if logs leave the host. See SECURITY.md.
+        echo "pikneo: generated access token: $token"
     fi
 
     # Escape backslash and double quote so the value is a valid TOML string.
@@ -25,14 +27,14 @@ if [ ! -e "$CONFIG" ]; then
 
     # Only the first "host =" and first "token =" lines are the [server] keys
     # (the example has other token-like keys later). The db key goes under [sampling].
-    POWERMON_TOKEN_TOML="$token_toml" awk '
+    PIKNEO_TOKEN_TOML="$token_toml" awk '
         BEGIN { hd = 0; td = 0 }
         !hd && /^host = /  { print "host = \"0.0.0.0\""; hd = 1; next }
-        !td && /^token = / { print "token = \"" ENVIRON["POWERMON_TOKEN_TOML"] "\""; td = 1; next }
-        /^\[sampling\][ \t]*$/ { print; print "db = \"/data/powermon.db\""; next }
+        !td && /^token = / { print "token = \"" ENVIRON["PIKNEO_TOKEN_TOML"] "\""; td = 1; next }
+        /^\[sampling\][ \t]*$/ { print; print "db = \"/data/pikneo.db\""; next }
         { print }
     ' /app/config.example.toml > "$CONFIG.tmp"
     mv "$CONFIG.tmp" "$CONFIG"
 fi
 
-exec python3 /app/powermon.py /data/config.toml
+exec python3 /app/pikneo.py /data/config.toml

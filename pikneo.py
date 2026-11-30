@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""powermon - real-time power, resource and cost monitor for a single training box.
+"""Pikneo - real-time power, resource and cost monitor for a single training box.
 
 One process: a sampler thread writing to SQLite, plus an HTTP server exposing a
 JSON API and the dashboard. Standard library only.
@@ -59,6 +59,32 @@ from urllib.parse import parse_qs, urlparse
 __version__ = "0.2.0"
 
 HERE = Path(__file__).resolve().parent
+
+# ---- Old names: the project was called powermon until 0.2.0 -----------------
+# COMPATIBILITY. What a client, peer, browser or script may still send under
+# the old name is accepted alongside the new one for this release, so that
+# nothing that worked before the rename stops working. Responses use the new
+# names, and OLD_API_HEADER is still sent as well. This block, and the lines
+# that read it, can be removed in a later release; tests/test_rename.py covers
+# every entry. (The data-file names further down are a different matter: see
+# default_file.)
+OLD_TOKEN_HEADER = "X-Powermon-Token"     # accepted besides X-Pikneo-Token
+OLD_WRITE_HEADER = "X-Powermon-Write"     # accepted besides X-Pikneo-Write
+OLD_API_HEADER = "X-Powermon-Api"         # sent besides X-Pikneo-Api
+OLD_COOKIE = "powermon_token"             # accepted, and replaced by pikneo_token
+OLD_ACCESS_LOG_ENV = "POWERMON_ACCESS_LOG"  # honoured besides PIKNEO_ACCESS_LOG
+
+# Data files keep the names they were created with. An install from before the
+# rename has powermon.db (and perhaps powermon-keys.json) next to the daemon;
+# when only the old file exists it is used where it is, never moved or copied
+# at startup. This is permanent, not part of the block above.
+OLD_DB, OLD_KEYS_FILE = "powermon.db", "powermon-keys.json"
+
+
+def default_file(new: str, old: str, base: Path) -> Path:
+    """`base/new`, unless that does not exist and `base/old` does: then the old one."""
+    path = base / new
+    return base / old if not path.exists() and (base / old).exists() else path
 DEFAULTS = {
     "server": {"host": "127.0.0.1", "port": 8787, "token": "",
                "trusted_proxies": "", "require_token_always": False,
@@ -107,7 +133,7 @@ DEFAULTS = {
     # Empty host = off. Not editable from the dashboard: it holds a credential and
     # names a host to connect to.
     "mqtt": {"host": "", "port": 1883, "username": "", "password": "", "tls": False,
-             "topic": "powermon", "discovery_prefix": "homeassistant", "interval_s": 30.0},
+             "topic": "pikneo", "discovery_prefix": "homeassistant", "interval_s": 30.0},
     # An OpenAI-compatible chat endpoint that reads prices out of a contract.
     # Empty base_url or model = off. File-only for the same reason as [mqtt].
     "llm": {"base_url": "", "api_key": "", "model": "", "timeout": 60.0, "extra_body": ""},
@@ -307,7 +333,7 @@ def authorize(*, client: str, token_supplied: str | None, keys: list[dict],
               required_scope: str = "read") -> tuple[bool, dict | None]:
     """Returns (allowed, the key that opened it).
 
-    Loopback is exempt so `pwr` and SSH tunnels need no configuration. Every
+    Loopback is exempt so `pikneo` and SSH tunnels need no configuration. Every
     other client must present a key. No keys configured denies remote access
     rather than granting it: no credential means no way in, not a way in for
     everyone.
@@ -388,7 +414,7 @@ def validate_server_config(cfg: dict, cfg_path: Path | None = None) -> str | Non
         "  Anyone able to reach the port would have full access to your data.\n"
         "  Generate a token with:  python3 -c \"import secrets; "
         "print(secrets.token_urlsafe(18))\"\n"
-        "  or add a named key with:  ./powermon.py --add-key NAME\n"
+        "  or add a named key with:  ./pikneo.py --add-key NAME\n"
         "  Or set host = \"127.0.0.1\" and reach it through an SSH tunnel."
     )
 
@@ -1495,7 +1521,7 @@ class Store:
             # in its place would silently zero every total, and deleting it
             # would destroy what may still be recoverable: keep it, say so.
             moved = self._set_aside(str(exc))
-            print(f"powermon: {path} is damaged ({exc}); moved it to {moved} and started a "
+            print(f"pikneo: {path} is damaged ({exc}); moved it to {moved} and started a "
                   f"new database. Remove {moved} once it has been dealt with.",
                   file=sys.stderr, flush=True)
             self._open()
@@ -1699,7 +1725,7 @@ class Store:
             try:
                 self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error as exc:
-                print(f"powermon: checkpoint on close failed: {exc!r}", file=sys.stderr, flush=True)
+                print(f"pikneo: checkpoint on close failed: {exc!r}", file=sys.stderr, flush=True)
             self.db.close()
 
 
@@ -1712,7 +1738,7 @@ def check_database(db: sqlite3.Connection, tables: tuple = ()) -> str | None:
         return "quick_check: " + "; ".join(rows)
     have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     missing = [t for t in tables if t not in have]
-    return f"not a powermon database (no {', '.join(missing)} table)" if missing else None
+    return f"not a Pikneo database (no {', '.join(missing)} table)" if missing else None
 
 
 # The tables a backup must have to be restored; Store creates the rest.
@@ -1940,7 +1966,7 @@ class Tariff:
             fresh = self._fetch(ts)
         except Exception as exc:
             if not (ahead and self._not_published(exc)):
-                print(f"powermon: tariff fetch failed: {exc!r}", file=sys.stderr, flush=True)
+                print(f"pikneo: tariff fetch failed: {exc!r}", file=sys.stderr, flush=True)
             return
         fresh = {float(s): float(p) for s, p in (fresh or {}).items()
                  if _num(s) is not None and _num(p) is not None}
@@ -2086,7 +2112,7 @@ class Carbon:
             fresh = self._fetch(ts)
         except Exception as exc:
             if not self._failing:
-                print(f"powermon: carbon fetch failed: {exc!r}", file=sys.stderr, flush=True)
+                print(f"pikneo: carbon fetch failed: {exc!r}", file=sys.stderr, flush=True)
             self._failing = True
             return
         self._failing = False
@@ -2141,7 +2167,7 @@ def ntfy_send(url: str, title: str, body: str, priority: str, tags: str) -> None
                 headers={"Title": title, "Priority": priority, "Tags": tags})
             _open(request, 5).close()
         except Exception as exc:
-            print(f"powermon: alert push failed: {exc!r}", file=sys.stderr, flush=True)
+            print(f"pikneo: alert push failed: {exc!r}", file=sys.stderr, flush=True)
     threading.Thread(target=post, daemon=True).start()
 
 
@@ -2154,7 +2180,7 @@ def webhook_send(url: str, payload: dict) -> None:
                 headers={"Content-Type": "application/json"})
             _open(request, 5).close()
         except Exception as exc:
-            print(f"powermon: alert webhook failed: {exc!r}", file=sys.stderr, flush=True)
+            print(f"pikneo: alert webhook failed: {exc!r}", file=sys.stderr, flush=True)
     threading.Thread(target=post, daemon=True).start()
 
 
@@ -2174,7 +2200,7 @@ class Notifier:
 
     def push(self, kind: str, title: str, body: str, priority: str, tags: str) -> None:
         # A title that already names the product (the digest's) is not prefixed twice.
-        title, body = title if title.startswith("powermon ") else f"powermon: {title}", body.strip()
+        title, body = title if title.startswith("Pikneo ") else f"Pikneo: {title}", body.strip()
         if self.ntfy:
             self._send(self.ntfy, title, body, priority, tags)
         if self.webhook:
@@ -2673,7 +2699,7 @@ class IdleSuspend:
         try:
             self._runner(self.command)
         except Exception as exc:
-            print(f"powermon: suspend command failed: {exc!r}", file=sys.stderr, flush=True)
+            print(f"pikneo: suspend command failed: {exc!r}", file=sys.stderr, flush=True)
 
     def remaining(self, now: float) -> float | None:
         """Seconds until suspend, None while the countdown is not running."""
@@ -2753,7 +2779,7 @@ def read_overrides(path: Path) -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        print(f"powermon: ignoring {path}: {exc}", file=sys.stderr, flush=True)
+        print(f"pikneo: ignoring {path}: {exc}", file=sys.stderr, flush=True)
         return {}
     out: dict = {}
     for section, values in (raw.items() if isinstance(raw, dict) else ()):
@@ -2761,7 +2787,7 @@ def read_overrides(path: Path) -> dict:
             if key in EDITABLE.get(section, {}):
                 out.setdefault(section, {})[key] = value
             else:
-                print(f"powermon: ignoring {section}.{key} in {path}: it can only be set "
+                print(f"pikneo: ignoring {section}.{key} in {path}: it can only be set "
                       "in config.toml", file=sys.stderr, flush=True)
     return out
 
@@ -2987,7 +3013,7 @@ def write_refusal(method: str, headers, keyless: bool, names=(),
     CSRF. Any web page open in a browser on this machine can send a request
     to http://localhost:8787. An HTML form can only send "simple" requests:
     POST with a form or text/plain body and no custom headers. Requiring
-    Content-Type: application/json *and* X-Powermon-Write: 1 means a
+    Content-Type: application/json *and* X-Pikneo-Write: 1 means a
     cross-origin page must use fetch() with those headers, which makes the
     browser send a CORS preflight (OPTIONS) first. This server never answers
     OPTIONS (501), so the real request is never sent. DELETE always preflights,
@@ -3012,8 +3038,8 @@ def write_refusal(method: str, headers, keyless: bool, names=(),
     """
     if (headers.get("Content-Type") or "").strip().lower() != ctype:
         return 403, f"Content-Type must be {ctype}"
-    if (headers.get("X-Powermon-Write") or "").strip() != "1":
-        return 403, "the X-Powermon-Write: 1 header is required"
+    if (headers.get("X-Pikneo-Write") or headers.get(OLD_WRITE_HEADER) or "").strip() != "1":
+        return 403, "the X-Pikneo-Write: 1 header is required"
     host = (headers.get("Host") or "").strip().lower()
     origin = headers.get("Origin")
     if origin is not None and urlparse(origin.strip()).netloc.lower() != host:
@@ -3068,7 +3094,7 @@ def extract_pdf_text(data: bytes, which=shutil.which, run=subprocess.run) -> tup
     how = pdf_extractor(which)
     if how == "pdftotext":
         # Deleted on close, whatever happens; 0600 like every mkstemp file.
-        with tempfile.NamedTemporaryFile(prefix="powermon-contract-", suffix=".pdf") as f:
+        with tempfile.NamedTemporaryFile(prefix="pikneo-contract-", suffix=".pdf") as f:
             f.write(data)
             f.flush()
             try:
@@ -3855,36 +3881,36 @@ def prometheus_text(payload: dict) -> str:
     mem, disk = payload.get("mem") or {}, payload.get("disk") or {}
     alltime = payload["totals"]["all"]
     metrics = [
-        ("powermon_power_watts", "gauge", "Power draw in watts, by component.",
+        ("pikneo_power_watts", "gauge", "Power draw in watts, by component.",
          [({"component": "total"}, power["total_w"]), ({"component": "cpu"}, power["cpu_w"]),
           ({"component": "gpu"}, power["gpu_w"]), ({"component": "other"}, power["other_w"])]),
-        ("powermon_cost_per_hour", "gauge", "Cost of the current draw per hour.",
+        ("pikneo_cost_per_hour", "gauge", "Cost of the current draw per hour.",
          [({}, power["cost_per_h"])]),
-        ("powermon_energy_kwh_total", "counter", "Energy recorded in total, in kWh.",
+        ("pikneo_energy_kwh_total", "counter", "Energy recorded in total, in kWh.",
          [({}, alltime["kwh"])]),
-        ("powermon_cost_total", "counter", "Cost recorded in total.",
+        ("pikneo_cost_total", "counter", "Cost recorded in total.",
          [({}, alltime["cost"])]),
-        ("powermon_co2_kg_total", "counter", "CO2 recorded in total, in kg.",
+        ("pikneo_co2_kg_total", "counter", "CO2 recorded in total, in kg.",
          [({}, alltime["co2_kg"])]),
-        ("powermon_energy_idle_kwh_total", "counter", "Energy recorded while idle, in kWh.",
+        ("pikneo_energy_idle_kwh_total", "counter", "Energy recorded while idle, in kWh.",
          [({}, alltime["idle_kwh"])]),
-        ("powermon_busy", "gauge", "1 while the machine is busy, 0 while idle.",
+        ("pikneo_busy", "gauge", "1 while the machine is busy, 0 while idle.",
          [({}, int(payload["busy"]))]),
-        ("powermon_alert_active", "gauge", "1 while the idle-draw alert is active.",
+        ("pikneo_alert_active", "gauge", "1 while the idle-draw alert is active.",
          [({}, int(payload["alert"]["active"]))]),
-        ("powermon_cpu_utilization_percent", "gauge", "CPU utilisation.", [({}, cpu["pct"])]),
-        ("powermon_cpu_temperature_celsius", "gauge", "CPU temperature.", [({}, cpu["temp"])]),
-        ("powermon_gpu_utilization_percent", "gauge", "GPU utilisation, host total.",
+        ("pikneo_cpu_utilization_percent", "gauge", "CPU utilisation.", [({}, cpu["pct"])]),
+        ("pikneo_cpu_temperature_celsius", "gauge", "CPU temperature.", [({}, cpu["temp"])]),
+        ("pikneo_gpu_utilization_percent", "gauge", "GPU utilisation, host total.",
          [({}, gpu.get("util"))]),
-        ("powermon_gpu_temperature_celsius", "gauge", "GPU temperature.", [({}, gpu.get("temp"))]),
-        ("powermon_gpu_memory_used_mib", "gauge", "GPU memory in use, host total.",
+        ("pikneo_gpu_temperature_celsius", "gauge", "GPU temperature.", [({}, gpu.get("temp"))]),
+        ("pikneo_gpu_memory_used_mib", "gauge", "GPU memory in use, host total.",
          [({}, gpu.get("mem_used"))]),
-        ("powermon_memory_used_percent", "gauge", "System memory in use.", [({}, mem.get("pct"))]),
-        ("powermon_disk_used_percent", "gauge", "Disk space in use.", [({}, disk.get("pct"))]),
-        ("powermon_tariff_rate", "gauge", "Price per kWh now.", [({}, meta["rate"])]),
-        ("powermon_last_sample_age_seconds", "gauge", "Seconds since the last sample.",
+        ("pikneo_memory_used_percent", "gauge", "System memory in use.", [({}, mem.get("pct"))]),
+        ("pikneo_disk_used_percent", "gauge", "Disk space in use.", [({}, disk.get("pct"))]),
+        ("pikneo_tariff_rate", "gauge", "Price per kWh now.", [({}, meta["rate"])]),
+        ("pikneo_last_sample_age_seconds", "gauge", "Seconds since the last sample.",
          [({}, payload["health"]["last_sample_age_s"])]),
-        ("powermon_info", "gauge", "Build information; always 1.",
+        ("pikneo_info", "gauge", "Build information; always 1.",
          [({"version": meta["version"], "host": meta["host"]}, 1)]),
     ]
     lines = []
@@ -4177,10 +4203,10 @@ class Monitor:
         errors, self._write_errors = self._write_errors, []
         if errors and self.storage_error is None:
             self.storage_error = (now, errors[0])
-            print(f"powermon: database writes failing: {errors[0]}; holding energy in "
+            print(f"pikneo: database writes failing: {errors[0]}; holding energy in "
                   "memory until they work again", file=sys.stderr, flush=True)
         elif not errors and self.storage_error is not None:
-            print(f"powermon: database writes working again after "
+            print(f"pikneo: database writes working again after "
                   f"{now - self.storage_error[0]:.0f} s", file=sys.stderr, flush=True)
             self.storage_error = None
 
@@ -4203,7 +4229,7 @@ class Monitor:
                 self._lost = [t0, t1]   # an older, separate lost span is dropped like a gap
 
     def _clock_stepped(self, step: float) -> None:
-        print(f"powermon: system clock stepped {step:+.0f} s; durations keep counting "
+        print(f"pikneo: system clock stepped {step:+.0f} s; durations keep counting "
               "real time", file=sys.stderr, flush=True)
         self.runs.shift(step)
         for obj in (self.alert, *self.thresholds.values(), self.budget, self.suspend,
@@ -4310,7 +4336,7 @@ class Monitor:
             try:
                 self._write(self.digest.observe, now, steady)
             except Exception as exc:   # a digest bug must not stop the sampling
-                print(f"powermon: digest failed: {exc!r}", file=sys.stderr, flush=True)
+                print(f"pikneo: digest failed: {exc!r}", file=sys.stderr, flush=True)
         self._storage_verdict(now)
         detail["alerts"] = [e for e in (self.alert.entry(),
                                         *(t.entry() for t in self.thresholds.values()),
@@ -4350,7 +4376,7 @@ class Monitor:
             try:
                 self.sample_once()
             except Exception as exc:  # a bad sample must never kill the loop
-                print(f"powermon: sample failed: {exc!r}", file=sys.stderr, flush=True)
+                print(f"pikneo: sample failed: {exc!r}", file=sys.stderr, flush=True)
             self.prune_due(cycle_start)
             self._stop.wait(max(0.05, interval - (time.time() - cycle_start)))
 
@@ -4362,7 +4388,7 @@ class Monitor:
                 days = float(self.cfg["sampling"]["raw_retention_days"])
                 self.store.prune(now - days * 86400)
             except Exception as exc:
-                print(f"powermon: prune failed: {exc!r}", file=sys.stderr, flush=True)
+                print(f"pikneo: prune failed: {exc!r}", file=sys.stderr, flush=True)
 
     def stop(self) -> None:
         self._stop.set()
@@ -4585,7 +4611,7 @@ def digest_content(store: Store, cfg: dict, period: dict, now: float, test: bool
                            "kwh": top["kwh"], "cost": top["cost"] if priced else None}
     mark = " (test)" if test else ""
     if empty:
-        return {"title": f"powermon {word}{mark}: no readings",
+        return {"title": f"Pikneo {word}{mark}: no readings",
                 "lines": [f"No readings were recorded in that {kind}."], "data": data}
     lines = []
     idle = f"{cur['idle_kwh']:.1f} kWh" + (f", {_money(symbol, cur['idle_cost'])}" if priced else "")
@@ -4611,7 +4637,7 @@ def digest_content(store: Store, cfg: dict, period: dict, now: float, test: bool
         lines.append(f"Coverage was {100 * cur['coverage']:.0f} %: the figures above are "
                      "an undercount.")
     head = _money(symbol, cur["cost"]) + " for " if priced else ""
-    return {"title": f"powermon {word}{mark}: {head}{cur['kwh']:.1f} kWh",
+    return {"title": f"Pikneo {word}{mark}: {head}{cur['kwh']:.1f} kWh",
             "lines": lines, "data": data}
 
 
@@ -5082,7 +5108,7 @@ def calibration_proposal(cfg: dict, raw: bytes) -> dict:
 
 # --------------------------------------------------------------------------- peers
 #
-# Each machine runs its own powermon; this one may also read its peers'
+# Each machine runs its own Pikneo; this one may also read its peers'
 # /api/now and show them together. No protocol of its own, nothing stored.
 
 
@@ -5129,7 +5155,8 @@ def fetch_peer_now(url: str, token: str, timeout: float) -> dict:
     # The token travels in a header only, never in the URL.
     headers = {"Accept": "application/json"}
     if token:
-        headers["X-Powermon-Token"] = token
+        # Both names, so an updated peer and one from before the rename both accept it.
+        headers["X-Pikneo-Token"] = headers[OLD_TOKEN_HEADER] = token
     request = urllib.request.Request(url + "/api/now", headers=headers)
     with _open(request, timeout) as response:
         return json.loads(read_capped(response))
@@ -5143,7 +5170,7 @@ def _figure(value) -> float | None:
 def peer_summary(payload: dict) -> dict:
     """The few /api/now figures the combined view needs; missing stays None."""
     if not isinstance(payload, dict) or not isinstance(payload.get("power"), dict):
-        raise ValueError("not a powermon /api/now")
+        raise ValueError("not a Pikneo /api/now")
     tot = payload.get("totals") or {}
     return {"total_w": _figure(payload["power"].get("total_w")),
             "cost_per_h": _figure(payload["power"].get("cost_per_h")),
@@ -5151,7 +5178,7 @@ def peer_summary(payload: dict) -> dict:
             "today_cost": _figure((tot.get("today") or {}).get("cost")),
             "month_cost": _figure((tot.get("month") or {}).get("cost")),
             "month_kwh": _figure((tot.get("month") or {}).get("kwh")),
-            # A string, short: whatever a peer sends here reaches the dashboard and pwr.
+            # A string, short: whatever a peer sends here reaches the dashboard and pikneo.
             "symbol": _symbol((payload.get("meta") or {}).get("symbol"))}
 
 
@@ -5273,7 +5300,7 @@ def _p(name: str, type_: str, description: str, required: bool = False) -> dict:
 
 
 _BODY = _p("body", "json", "A JSON object.", True)
-_TOKEN = _p("token", "string", "Deprecated: use the X-Powermon-Token header. Sets the cookie.")
+_TOKEN = _p("token", "string", "Deprecated: use the X-Pikneo-Token header. Sets the cookie.")
 
 
 def _route(method: str, path: str, scope: str, summary: str, params: list | None = None,
@@ -5382,7 +5409,7 @@ ICON_SVG = (
     '<rect x="6" y="6" width="88" height="88" rx="19.69" fill="url(#t)"/>'
     f'<g transform="translate(6 6) scale(.88)">{_MASCOT_SHAPES}</g></svg>')
 WEB_MANIFEST = {
-    "name": "powermon", "short_name": "powermon", "display": "standalone",
+    "name": "Pikneo", "short_name": "Pikneo", "display": "standalone",
     "start_url": "./", "scope": "./",
     "theme_color": THEME_COLOR, "background_color": THEME_COLOR,
     # Relative, so it keeps working behind a reverse proxy's path prefix.
@@ -5406,9 +5433,9 @@ def public_asset(path: str) -> tuple[bytes, str] | None:
 # --------------------------------------------------------------------------- api docs
 
 API_INTRO = """\
-# powermon HTTP API
+# Pikneo HTTP API
 
-<!-- Generated by `python3 powermon.py --api-docs`. Do not edit: change ROUTES in powermon.py and regenerate. -->
+<!-- Generated by `python3 pikneo.py --api-docs`. Do not edit: change ROUTES in pikneo.py and regenerate. -->
 
 Everything the dashboard shows comes from this API, and anything it offers is
 open to scripts. `GET /api` returns the route list below as JSON.
@@ -5416,7 +5443,7 @@ open to scripts. `GET /api` returns the route list below as JSON.
 ## Versioning
 
 This is API version **1**. Every response from `/api/*`, `/healthz` and
-`/metrics` carries the header `X-Powermon-Api: 1`, and `/api/now` repeats it as
+`/metrics` carries the header `X-Pikneo-Api: 1`, and `/api/now` repeats it as
 `meta.api`. The daemon's own version is `meta.version`.
 
 **Compatibility rule.** Within one API version, fields are only added, never
@@ -5428,14 +5455,14 @@ fields they do not know. A breaking change bumps the API number.
 - Loopback clients need no token, as long as the `Host` header names this
   machine (an IP address, `localhost` or its host name): under any other name a
   loopback request is treated like a remote one, which stops DNS rebinding.
-  Everyone else sends a key as the `X-Powermon-Token` header (or the
-  `powermon_token` cookie the dashboard sets). A missing or wrong key gets
+  Everyone else sends a key as the `X-Pikneo-Token` header (or the
+  `pikneo_token` cookie the dashboard sets). A missing or wrong key gets
   `401`; a keyless loopback request under a foreign `Host` gets `403`.
 - Scopes: `read` sees everything except the secret URLs in `/api/settings` and
   cannot change anything. `admin` can also change settings. Routes marked
   `public` need no key at all: they hold nothing private.
 - A route marked **write** also needs `Content-Type` set to the route's type
-  (JSON unless stated), the header `X-Powermon-Write: 1` and a `Content-Length`,
+  (JSON unless stated), the header `X-Pikneo-Write: 1` and a `Content-Length`,
   and refuses a cross-origin request. See the README, "Remote access".
 - Errors are JSON, `{"error": "..."}`, with the status code that fits: `400` a
   bad parameter, `401` no key, `403` not allowed, `404` no such route, `429`
@@ -5473,7 +5500,7 @@ def _doc_examples() -> dict:
     time.tzset()
     time.time = lambda: DOCS_NOW
     try:
-        with tempfile.TemporaryDirectory(prefix="powermon-docs-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="pikneo-docs-") as tmp:
             monitor = build_demo(Path(tmp))
             monitor.mac = "aa:bb:cc:dd:ee:ff"
             store, cfg = monitor.store, monitor.cfg
@@ -5532,7 +5559,7 @@ def _anchor(route: dict) -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "powermon"
+    server_version = "pikneo"
     monitor: Monitor
     store: Store
     cfg: dict
@@ -5542,6 +5569,7 @@ class Handler(BaseHTTPRequestHandler):
     throttle: "Throttle" = None
     tls: bool = False
     peers: "PeerPoller | None" = None
+    upgrade_cookie: str | None = None   # set by _check_token: see OLD_COOKIE
     # Seconds any one read or write on the socket may take (StreamRequestHandler
     # applies it), so a client that connects and goes quiet frees its thread.
     timeout = 30
@@ -5549,12 +5577,12 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         # The TLS handshake happens here, in this connection's own thread and
-        # under the timeout above, not in the accept loop: see PowermonServer.
+        # under the timeout above, not in the accept loop: see PikneoServer.
         if isinstance(self.connection, ssl.SSLSocket):
             self.connection.do_handshake()
 
     def log_message(self, fmt: str, *args) -> None:  # quiet by default
-        if os.environ.get("POWERMON_ACCESS_LOG"):
+        if os.environ.get("PIKNEO_ACCESS_LOG") or os.environ.get(OLD_ACCESS_LOG_ENV):
             super().log_message(fmt, *(re.sub(r"token=[^&\s]*", "token=***", str(a)) for a in args))
 
     def _where(self) -> str:
@@ -5587,7 +5615,10 @@ class Handler(BaseHTTPRequestHandler):
         if ctype.startswith("text/html"):
             self.send_header("Content-Security-Policy", self.page_csp(body))
         if self._is_api():
-            self.send_header("X-Powermon-Api", str(API_VERSION))
+            self.send_header("X-Pikneo-Api", str(API_VERSION))
+            self.send_header(OLD_API_HEADER, str(API_VERSION))
+        if self.upgrade_cookie:
+            self.send_header(*self._cookie(self.upgrade_cookie))
         for key, val in (extra or []):
             self.send_header(key, val)
         self.end_headers()
@@ -5610,25 +5641,31 @@ class Handler(BaseHTTPRequestHandler):
         """Returns (authorised, token_came_from_query)."""
         self.matched_key = None
         self.presented = None
+        self.upgrade_cookie = None
         from_query = False
         supplied = None
         values = parse_qs(route.query).get("token")
         if values:
             supplied, from_query = values[0], True
         if supplied is None:
-            supplied = self.headers.get("X-Powermon-Token")
+            supplied = self.headers.get("X-Pikneo-Token")
         if supplied is None:
+            supplied = self.headers.get(OLD_TOKEN_HEADER)
+        old_cookie = None
+        if supplied is None:
+            jar: dict[str, str] = {}
             for part in (self.headers.get("Cookie") or "").split(";"):
                 key, _, val = part.strip().partition("=")
-                if key == "powermon_token":
-                    supplied = val
-                    break
+                jar.setdefault(key, val)
+            supplied = jar.get("pikneo_token")
+            if supplied is None:
+                supplied = old_cookie = jar.get(OLD_COOKIE)
 
         if from_query:
             # Deprecated: a URL token reaches browser history, proxy logs and
             # Referer headers. Kept working, but say so.
-            print("powermon: ?token= is deprecated and will be removed; use the "
-                  "X-Powermon-Token header, or open the page once to set the cookie.",
+            print("pikneo: ?token= is deprecated and will be removed; use the "
+                  "X-Pikneo-Token header, or open the page once to set the cookie.",
                   file=sys.stderr, flush=True)
 
         self.presented = supplied
@@ -5663,13 +5700,20 @@ class Handler(BaseHTTPRequestHandler):
         if not allowed:
             # The effective address, not just the peer: without it a proxy
             # misconfiguration is invisible.
-            print(f"powermon: denied {self.command} {self._where()} from {client}"
+            print(f"pikneo: denied {self.command} {self._where()} from {client}"
                   f" (peer {self.client_address[0]})"
                   + (" (Host does not name this machine)" if self.rebound else ""),
                   file=sys.stderr, flush=True)
         elif key is not None:
             self.matched_key = key
+        if old_cookie is not None and match_key(old_cookie, self.keys) is not None:
+            self.upgrade_cookie = old_cookie   # the browser gets the new cookie name
         return allowed, from_query
+
+    def _cookie(self, value: str) -> tuple[str, str]:
+        secure = "; Secure" if self.tls else ""
+        return ("Set-Cookie", f"pikneo_token={value}; Max-Age=31536000; "
+                              f"Path=/; SameSite=Lax; HttpOnly{secure}")
 
     def _deny(self, html: bool = False) -> None:
         if self.rebound:
@@ -5679,11 +5723,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, self.DENIED, "text/html; charset=utf-8")
         return self._json({"error": "unauthorised: token required"}, 401)
 
-    DENIED = (b"<!doctype html><meta charset=utf-8><title>powermon</title>"
+    DENIED = (b"<!doctype html><meta charset=utf-8><title>Pikneo</title>"
               b"<style>body{font:15px/1.5 system-ui;margin:14vh auto;max-width:30em;padding:0 1.2em;"
               b"color:#0b0b0b;background:#f9f9f7}code{background:#eee;padding:1px 5px;border-radius:4px}"
               b"@media(prefers-color-scheme:dark){body{color:#fff;background:#0d0d0d}"
-              b"code{background:#2c2c2a}}</style><h1>powermon</h1>"
+              b"code{background:#2c2c2a}}</style><h1>Pikneo</h1>"
               b"<p>This dashboard needs an access token. Open it as "
               b"<code>http://host:8787/?token=YOUR_TOKEN</code> once and the token is "
               b"remembered in a cookie.</p><p>The token is <code>server.token</code> in "
@@ -5716,10 +5760,7 @@ class Handler(BaseHTTPRequestHandler):
                     # Echo back what the client actually presented, which may be
                     # a named key rather than server.token.
                     supplied = (parse_qs(route.query).get("token") or [""])[0]
-                    secure = "; Secure" if self.tls else ""
-                    cookie = [("Set-Cookie",
-                               f"powermon_token={supplied}; Max-Age=31536000; "
-                               f"Path=/; SameSite=Lax; HttpOnly{secure}")]
+                    cookie = [self._cookie(supplied)]
                 self._send(200, page.read_bytes(), "text/html; charset=utf-8", extra=cookie)
             elif path == "/api":
                 self._json(api_index())
@@ -5734,7 +5775,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (q.get("format") or [""])[0] == "csv":
                     self._send(200, history_csv(series).encode(), "text/csv; charset=utf-8",
                                extra=[("Content-Disposition",
-                                       f'attachment; filename="powermon-history-{span}.csv"')])
+                                       f'attachment; filename="pikneo-history-{span}.csv"')])
                 else:
                     self._json({"range": span, "series": series})
             elif path == "/api/runs/summary":
@@ -5763,7 +5804,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (q.get("format") or [""])[0] == "csv":
                     self._send(200, runs_csv(runs).encode(), "text/csv; charset=utf-8",
                                extra=[("Content-Disposition",
-                                       'attachment; filename="powermon-runs.csv"')])
+                                       'attachment; filename="pikneo-runs.csv"')])
                 else:
                     self._json({"runs": runs})
             elif path in ("/api/prices", "/api/prices/plan"):
@@ -5803,7 +5844,7 @@ class Handler(BaseHTTPRequestHandler):
         except BrokenPipeError:
             pass
         except Exception as exc:
-            print(f"powermon: request {self._where()} failed: {exc!r}", file=sys.stderr, flush=True)
+            print(f"pikneo: request {self._where()} failed: {exc!r}", file=sys.stderr, flush=True)
             try:
                 # The detail goes to the log; it can name files and internals.
                 self._json({"error": "internal error; the server log has the detail"}, 500)
@@ -5881,7 +5922,7 @@ class Handler(BaseHTTPRequestHandler):
             refusal = write_refusal(self.command, self.headers, self.matched_key is None,
                                     this_host_names(), ctype, limit)
             if refusal:
-                print(f"powermon: refused {self.command} {path} from {client}: {refusal[1]}",
+                print(f"pikneo: refused {self.command} {path} from {client}: {refusal[1]}",
                       file=sys.stderr, flush=True)
                 return self._json({"error": refusal[1]}, refusal[0])
             if not self._settings_admin():
@@ -5891,7 +5932,7 @@ class Handler(BaseHTTPRequestHandler):
                 row = edit_run(self.store, int(run_id.group(1)), changes)
                 if row is None:
                     return self._json({"error": "no such run"}, 404)
-                print(f"powermon: run {run_id.group(1)} edited by {client}: "
+                print(f"pikneo: run {run_id.group(1)} edited by {client}: "
                       + ", ".join(changes), file=sys.stderr, flush=True)
                 return self._json(shape_run(row, time.time(), carbon_factor(self.cfg),
                                             self._cmds()))
@@ -5899,13 +5940,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.rfile.read(int(self.headers["Content-Length"]))
                 code, body = digest_test(self.monitor, time.time(), steady_clock())
                 if code == 200:
-                    print(f"powermon: test digest sent, asked by {client}", file=sys.stderr, flush=True)
+                    print(f"pikneo: test digest sent, asked by {client}", file=sys.stderr, flush=True)
                 return self._json(body, code)
             if path == "/api/alerts/test":
                 self.rfile.read(int(self.headers["Content-Length"]))
                 code, body = alert_test(self.monitor, steady_clock())
                 if code == 200:
-                    print(f"powermon: test notification sent, asked by {client}",
+                    print(f"pikneo: test notification sent, asked by {client}",
                           file=sys.stderr, flush=True)
                 return self._json(body, code)
             if path == "/api/calibration":   # computes only: nothing is saved
@@ -5924,7 +5965,7 @@ class Handler(BaseHTTPRequestHandler):
                                                          changes, reset)
                 self.monitor.apply_settings(cfg, policies)
             # Key names only: a value may be a secret URL.
-            print(f"powermon: settings {'reset' if reset else 'changed'} by {client}: "
+            print(f"pikneo: settings {'reset' if reset else 'changed'} by {client}: "
                   + ", ".join(touched), file=sys.stderr, flush=True)
             self._json(settings_payload(self.cfg, self.cfg_path, True, self.monitor))
         except ValueError as exc:
@@ -5932,7 +5973,7 @@ class Handler(BaseHTTPRequestHandler):
         except BrokenPipeError:
             pass
         except Exception as exc:
-            print(f"powermon: request {self._where()} failed: {exc!r}", file=sys.stderr, flush=True)
+            print(f"pikneo: request {self._where()} failed: {exc!r}", file=sys.stderr, flush=True)
             try:
                 # The detail goes to the log; it can name files and internals.
                 self._json({"error": "internal error; the server log has the detail"}, 500)
@@ -5974,7 +6015,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": f"at most {ANALYSE_PER_MINUTE} analyses a minute; "
                                                 "wait a little"}, 429)
                 # Who, where to and how much -- never the text itself.
-                print(f"powermon: contract analysis for {client} via {llm['host']}: "
+                print(f"pikneo: contract analysis for {client} via {llm['host']}: "
                       f"{len(text)} chars", file=sys.stderr, flush=True)
                 return self._json(analyse_contract(self.cfg, text))
             finally:
@@ -5983,16 +6024,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(exc)}, exc.status)
 
 
-def wrap_tls(httpd: "PowermonServer", cert: str, key: str) -> None:
+def wrap_tls(httpd: "PikneoServer", cert: str, key: str) -> None:
     """Serve HTTPS. The handshake is deferred to the connection's thread: see
-    PowermonServer and Handler.setup()."""
+    PikneoServer and Handler.setup()."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     httpd.socket = context.wrap_socket(httpd.socket, server_side=True,
                                        do_handshake_on_connect=False)
 
 
-class PowermonServer(ThreadingHTTPServer):
+class PikneoServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with a ceiling on connections in flight.
 
     Without one, every connection is a thread for as long as the client keeps
@@ -6035,12 +6076,12 @@ class PowermonServer(ThreadingHTTPServer):
 def add_key(cfg: dict, cfg_path: Path, name: str, scope: str = "read") -> int:
     """Mint a key, store only its hash, and print the token once."""
     if scope not in SCOPES:
-        print(f"powermon: scope must be one of {', '.join(SCOPES)}", file=sys.stderr)
+        print(f"pikneo: scope must be one of {', '.join(SCOPES)}", file=sys.stderr)
         return 2
     path = str(cfg["server"].get("keys_file") or "")
     if not path:
-        path = "powermon-keys.json"
-        print(f"powermon: server.keys_file is not set; using {path}.\n"
+        path = default_file("pikneo-keys.json", OLD_KEYS_FILE, cfg_path.parent).name
+        print(f"pikneo: server.keys_file is not set; using {path}.\n"
               f"          Add  keys_file = \"{path}\"  under [server] in {cfg_path}.",
               file=sys.stderr)
     full = Path(os.path.expanduser(path))
@@ -6052,7 +6093,7 @@ def add_key(cfg: dict, cfg_path: Path, name: str, scope: str = "read") -> int:
     except (OSError, ValueError):
         entries = []
     if any(e.get("name") == name for e in entries):
-        print(f"powermon: a key named {name!r} already exists; "
+        print(f"pikneo: a key named {name!r} already exists; "
               "revoke it first with --revoke-key.", file=sys.stderr)
         return 2
 
@@ -6065,26 +6106,27 @@ def add_key(cfg: dict, cfg_path: Path, name: str, scope: str = "read") -> int:
     # Only chance to see it: the file holds a hash, by design.
     print(f"key {name!r} ({scope}) added to {full}\n\n  {token}\n\n"
           "That token is not stored and cannot be shown again. "
-          "Restart powermon to load it.")
+          "Restart Pikneo to load it.")
     return 0
 
 
 def revoke_key(cfg: dict, cfg_path: Path, name: str) -> int:
-    path = str(cfg["server"].get("keys_file") or "powermon-keys.json")
+    path = str(cfg["server"].get("keys_file")
+               or default_file("pikneo-keys.json", OLD_KEYS_FILE, cfg_path.parent).name)
     full = Path(os.path.expanduser(path))
     if not full.is_absolute():
         full = cfg_path.parent / full
     try:
         entries = json.loads(full.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        print(f"powermon: no key file at {full}", file=sys.stderr)
+        print(f"pikneo: no key file at {full}", file=sys.stderr)
         return 2
     remaining = [e for e in entries if e.get("name") != name]
     if len(remaining) == len(entries):
-        print(f"powermon: no key named {name!r} in {full}", file=sys.stderr)
+        print(f"pikneo: no key named {name!r} in {full}", file=sys.stderr)
         return 2
     write_overrides(full, remaining)
-    print(f"key {name!r} revoked. Restart powermon to apply.")
+    print(f"key {name!r} revoked. Restart Pikneo to apply.")
     return 0
 
 
@@ -6170,8 +6212,8 @@ def mqtt_state(payload: dict) -> dict:
 def mqtt_discovery(m: dict, node: str, currency: str, version: str) -> list[tuple[str, dict]]:
     """Retained Home Assistant discovery configs: [(topic, payload_dict)]."""
     base = f"{m['topic']}/{node}"
-    device = {"identifiers": [f"powermon_{node}"], "name": f"powermon {node}",
-              "manufacturer": "powermon", "sw_version": version}
+    device = {"identifiers": [f"pikneo_{node}"], "name": f"Pikneo {node}",
+              "manufacturer": "Pikneo", "sw_version": version}
     power = {"device_class": "power", "unit_of_measurement": "W", "state_class": "measurement"}
     temp = {"device_class": "temperature", "unit_of_measurement": "°C",
             "state_class": "measurement"}
@@ -6197,7 +6239,7 @@ def mqtt_discovery(m: dict, node: str, currency: str, version: str) -> list[tupl
          {"unit_of_measurement": "%", "state_class": "measurement"}),
     ]
     return [(f"{m['discovery_prefix']}/{comp}/{node}/{obj}/config",
-             {"name": name, "unique_id": f"powermon_{node}_{obj}",
+             {"name": name, "unique_id": f"pikneo_{node}_{obj}",
               "state_topic": f"{base}/state",
               "value_template": "{{ value_json.%s }}" % key,
               "availability_topic": f"{base}/availability", "device": device, **extra})
@@ -6273,7 +6315,7 @@ class MqttPublisher:
         sock = self._connect(m["host"], m["port"], bool(m["tls"]))
         sock.settimeout(10)
         self._sock = sock
-        sock.sendall(mqtt_connect(f"powermon-{self.node}", self.KEEPALIVE, m["username"],
+        sock.sendall(mqtt_connect(f"pikneo-{self.node}", self.KEEPALIVE, m["username"],
                                   m["password"], f"{self.base}/availability", b"offline"))
         ack = b""
         while len(ack) < 4:
@@ -6316,7 +6358,7 @@ class MqttPublisher:
             except Exception as exc:   # the thread must outlive any broker trouble
                 self._close()
                 self.last_error = f"{type(exc).__name__}: {exc}"
-                print(f"powermon: mqtt: {self.last_error}; retrying in {delay:.0f} s",
+                print(f"pikneo: mqtt: {self.last_error}; retrying in {delay:.0f} s",
                       file=sys.stderr, flush=True)
                 if self._wait(delay):
                     return
@@ -6486,7 +6528,7 @@ def build_demo(tmp: Path) -> Monitor:
     cfg_path = tmp / "config.toml"
     cfg_path.write_text(DEMO_TOML, encoding="utf-8")
     cfg = load_config(cfg_path)
-    store = Store(tmp / "powermon.db")
+    store = Store(tmp / "pikneo.db")
     with store.lock:
         store.db.execute("PRAGMA synchronous=OFF")   # throwaway database
     seed_demo(store, cfg, time.time())
@@ -6504,14 +6546,14 @@ def run_demo(port: int) -> int:
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)       # so a kill still removes the temp dir
     try:
-        httpd = PowermonServer(("127.0.0.1", port), Handler)
+        httpd = PikneoServer(("127.0.0.1", port), Handler)
     except OSError as exc:
-        print(f"powermon: cannot listen on 127.0.0.1:{port}: {exc}", file=sys.stderr)
+        print(f"pikneo: cannot listen on 127.0.0.1:{port}: {exc}", file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory(prefix="powermon-demo-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pikneo-demo-") as tmp:
         monitor = build_demo(Path(tmp))
         threading.Thread(target=monitor.run, name="sampler", daemon=True).start()
-        print(f"powermon: http://127.0.0.1:{httpd.server_address[1]}  demo data "
+        print(f"pikneo: http://127.0.0.1:{httpd.server_address[1]}  demo data "
               "(synthetic, kept in a temporary directory)", flush=True)
         try:
             httpd.serve_forever()
@@ -6538,7 +6580,9 @@ def config_problem(cfg: dict, cfg_path: Path) -> str | None:
 
 
 def database_path(cfg: dict) -> Path:
-    return Path(os.path.expanduser(str(cfg["sampling"].get("db") or HERE / "powermon.db")))
+    if cfg["sampling"].get("db"):
+        return Path(os.path.expanduser(str(cfg["sampling"]["db"])))
+    return default_file("pikneo.db", OLD_DB, HERE)
 
 
 def _read_only(path: Path) -> sqlite3.Connection:
@@ -6603,9 +6647,9 @@ def check_command(cfg: dict, cfg_path: Path) -> int:
         problem = _check_file(db_path)
         problem = problem and f"{db_path}: {problem}"
     if problem:
-        print(f"powermon: {problem}", file=sys.stderr)
+        print(f"pikneo: {problem}", file=sys.stderr)
         return 2
-    print(f"powermon: ok: {cfg_path}" + (f", {db_path}" if db_path.exists()
+    print(f"pikneo: ok: {cfg_path}" + (f", {db_path}" if db_path.exists()
                                           else f" (no database yet at {db_path})"))
     return 0
 
@@ -6613,23 +6657,23 @@ def check_command(cfg: dict, cfg_path: Path) -> int:
 def backup_command(cfg: dict, dest: Path) -> int:
     src = database_path(cfg)
     if not src.exists():
-        print(f"powermon: no database at {src}", file=sys.stderr)
+        print(f"pikneo: no database at {src}", file=sys.stderr)
         return 2
     try:
         os.close(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     except FileExistsError:
-        print(f"powermon: {dest} already exists; not overwriting it", file=sys.stderr)
+        print(f"pikneo: {dest} already exists; not overwriting it", file=sys.stderr)
         return 2
     except OSError as exc:
-        print(f"powermon: cannot create {dest}: {exc}", file=sys.stderr)
+        print(f"pikneo: cannot create {dest}: {exc}", file=sys.stderr)
         return 2
     try:
         counts = _copy_database(src, dest)
     except sqlite3.Error as exc:
         dest.unlink(missing_ok=True)     # ours: created empty just above
-        print(f"powermon: backup of {src} failed: {exc}", file=sys.stderr)
+        print(f"pikneo: backup of {src} failed: {exc}", file=sys.stderr)
         return 2
-    print(f"powermon: backed up {src} to {dest} ({dest.stat().st_size} bytes; {counts})")
+    print(f"pikneo: backed up {src} to {dest} ({dest.stat().st_size} bytes; {counts})")
     return 0
 
 
@@ -6637,10 +6681,10 @@ def restore_command(cfg: dict, src: Path) -> int:
     db_path = database_path(cfg)
     problem = _check_file(src) if src.exists() else "no such file"
     if problem:
-        print(f"powermon: not restoring {src}: {problem}", file=sys.stderr)
+        print(f"pikneo: not restoring {src}: {problem}", file=sys.stderr)
         return 2
     if database_in_use(db_path):
-        print(f"powermon: {db_path} is open in another process (is powermon running?); "
+        print(f"pikneo: {db_path} is open in another process (is pikneo running?); "
               "stop it first", file=sys.stderr)
         return 2
     staged = db_path.with_name(db_path.name + ".restoring")
@@ -6653,12 +6697,12 @@ def restore_command(cfg: dict, src: Path) -> int:
             for suffix in ("", "-wal", "-shm"):
                 if Path(f"{db_path}{suffix}").exists():
                     os.replace(f"{db_path}{suffix}", f"{aside}{suffix}")
-            print(f"powermon: moved the current database to {aside}")
+            print(f"pikneo: moved the current database to {aside}")
         os.replace(staged, db_path)
     except (OSError, sqlite3.Error) as exc:
-        print(f"powermon: restore failed: {exc}", file=sys.stderr)
+        print(f"pikneo: restore failed: {exc}", file=sys.stderr)
         return 2
-    print(f"powermon: restored {src} to {db_path} ({counts})")
+    print(f"pikneo: restored {src} to {db_path} ({counts})")
     return 0
 
 
@@ -7084,7 +7128,7 @@ def main() -> int:
 
     port_arg = flag_value("--port")
     if port_arg is not None and not (port_arg.isdigit() and int(port_arg) <= 65535):
-        print("powermon: --port needs a number from 0 to 65535", file=sys.stderr)
+        print("pikneo: --port needs a number from 0 to 65535", file=sys.stderr)
         return 2
     if "--api-docs" in flags:
         sys.stdout.buffer.write(api_docs_markdown().encode("utf-8"))   # UTF-8 whatever the locale
@@ -7092,7 +7136,7 @@ def main() -> int:
     if "--demo" in flags:
         # No config file, no keys, no network: only the temp directory and loopback.
         if flag_value("--host") is not None and not is_loopback(flag_value("--host")):
-            print("powermon: --demo only listens on loopback", file=sys.stderr)
+            print("pikneo: --demo only listens on loopback", file=sys.stderr)
             return 2
         return run_demo(int(port_arg) if port_arg is not None else 8787)
 
@@ -7101,7 +7145,7 @@ def main() -> int:
     try:
         cfg = load_config(cfg_path)
     except (OSError, ValueError) as exc:
-        print(f"powermon: {cfg_path}: {exc}", file=sys.stderr)
+        print(f"pikneo: {cfg_path}: {exc}", file=sys.stderr)
         return 2
 
     if "--check" in flags:
@@ -7110,7 +7154,7 @@ def main() -> int:
         if flag in flags:
             target = flag_value(flag)
             if not target or target.startswith("--"):
-                print(f"powermon: {flag} needs a file", file=sys.stderr)
+                print(f"pikneo: {flag} needs a file", file=sys.stderr)
                 return 2
             return command(cfg, Path(target))
 
@@ -7127,20 +7171,20 @@ def main() -> int:
     if "--add-key" in flags:
         name = flag_value("--add-key")
         if not name:
-            print("powermon: --add-key needs a name", file=sys.stderr)
+            print("pikneo: --add-key needs a name", file=sys.stderr)
             return 2
         return add_key(cfg, cfg_path, name, flag_value("--scope") or "read")
     if "--revoke-key" in flags:
         name = flag_value("--revoke-key")
         if not name:
-            print("powermon: --revoke-key needs a name", file=sys.stderr)
+            print("pikneo: --revoke-key needs a name", file=sys.stderr)
             return 2
         return revoke_key(cfg, cfg_path, name)
 
     # Before anything is opened, sampled or bound.
     fatal = config_problem(cfg, cfg_path)
     if fatal:
-        print(f"powermon: {fatal}", file=sys.stderr, flush=True)
+        print(f"pikneo: {fatal}", file=sys.stderr, flush=True)
         return 2
     Handler.trusted_proxies = parse_trusted_proxies(cfg["server"].get("trusted_proxies"))
     Handler.keys = load_keys(cfg, cfg_path.parent)
@@ -7151,15 +7195,18 @@ def main() -> int:
         Handler.peers.start()
 
     if sys.platform == "darwin" and not IS_APPLE_SILICON:
-        print("powermon: Intel Macs are not supported as a monitored host; only Apple "
+        print("pikneo: Intel Macs are not supported as a monitored host; only Apple "
               "Silicon is (experimental). --demo still works.", file=sys.stderr, flush=True)
         return 2
     db_path = database_path(cfg)
+    if db_path.name == OLD_DB and not cfg["sampling"].get("db"):
+        print(f"pikneo: using the database from before the rename, {db_path}, where it is",
+              file=sys.stderr, flush=True)
     try:
         store = Store(db_path)
     except (RuntimeError, OSError, sqlite3.Error) as exc:
         # No storage means no history and no totals: refuse rather than run hollow.
-        print(f"powermon: cannot use the database {db_path}: {exc}", file=sys.stderr, flush=True)
+        print(f"pikneo: cannot use the database {db_path}: {exc}", file=sys.stderr, flush=True)
         return 2
     if IS_APPLE_SILICON:
         # Only on the path that runs the daemon, so --check and the like (and tests
@@ -7181,7 +7228,7 @@ def main() -> int:
             mqtt_config(cfg), lambda: now_payload(monitor, store, cfg))
         publisher.start()
     host, port = cfg["server"]["host"], int(port_arg if port_arg is not None else cfg["server"]["port"])
-    httpd = PowermonServer((host, port), Handler)
+    httpd = PikneoServer((host, port), Handler)
 
     cert = str(cfg["server"].get("tls_cert") or "")
     tls_key = str(cfg["server"].get("tls_key") or "")
@@ -7190,7 +7237,7 @@ def main() -> int:
         try:
             wrap_tls(httpd, os.path.expanduser(cert), os.path.expanduser(tls_key))
         except (OSError, ssl.SSLError) as exc:
-            print(f"powermon: refusing to start: TLS certificate unusable: {exc}",
+            print(f"pikneo: refusing to start: TLS certificate unusable: {exc}",
                   file=sys.stderr, flush=True)
             return 2
         Handler.tls = True
@@ -7199,10 +7246,10 @@ def main() -> int:
     src = {"rapl": "RAPL (measured)", "ioreport": "IOReport (measured, experimental)"}.get(
         monitor.cpu.source, "utilisation model (estimated)")
     named = [k["name"] for k in Handler.keys]
-    print(f"powermon: {scheme}://{host}:{port}  db={db_path}"
+    print(f"pikneo: {scheme}://{host}:{port}  db={db_path}"
           + (f"  keys: {', '.join(named)}" if named else "  (loopback only)"), flush=True)
     gpu_src = f" via {monitor.gpu.source}" if monitor.gpu.enabled else ""
-    print(f"powermon: CPU power from {src}; "
+    print(f"pikneo: CPU power from {src}; "
           f"GPU: {monitor.gpu.name or 'none detected'}{gpu_src}", flush=True)
 
     def stop(*_):
@@ -7229,7 +7276,7 @@ def main() -> int:
 
 # The three PNGs, base64. Generated once from the macOS app icon with sips, then
 # recompressed losslessly; no file is read at runtime (the Docker image copies only
-# powermon.py and dashboard.html). Sizes in bytes: 180 px 11680, 192 px 12454, 512 px 42429.
+# pikneo.py and dashboard.html). Sizes in bytes: 180 px 11680, 192 px 12454, 512 px 42429.
 _ICON_PNG_B64 = {
     180: (
         "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAYAAAA9zQYyAAAtZ0lEQVR4AezBAQkAAAACoPp/uh2BGgAAAAAAAIAbHTtnAdw4"

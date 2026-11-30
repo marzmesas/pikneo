@@ -36,20 +36,20 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Byte-compile every entry point
-        run: python -m compileall -q powermon.py pwr tests
+        run: python -m compileall -q pikneo.py pik tests
 
       - name: Example config parses through both TOML paths
         run: |
           python - <<'PY'
-          import pathlib, powermon
+          import pathlib, pikneo
           path = pathlib.Path("config.example.toml")
           # tomllib on 3.11+, the bundled subset parser on 3.10.
-          cfg = powermon.load_config(path)
+          cfg = pikneo.load_config(path)
           assert cfg["server"]["host"] == "127.0.0.1", cfg["server"]
           assert cfg["tariff"]["rate"] == 0.15, cfg["tariff"]
-          assert powermon.validate_server_config(cfg) is None
+          assert pikneo.validate_server_config(cfg) is None
           # And the subset parser directly, on every version.
-          subset = powermon._parse_toml_subset(path.read_text())
+          subset = pikneo._parse_toml_subset(path.read_text())
           assert subset["server"]["host"] == "127.0.0.1", subset["server"]
           assert subset["meter"]["type"] == "none", subset["meter"]
           print("config parses on", __import__("sys").version.split()[0])
@@ -58,14 +58,14 @@ jobs:
       - name: Shipped default refuses to expose itself
         run: |
           python - <<'PY'
-          import powermon
+          import pikneo
           # The P0 regression, asserted against the real default rather than a
           # fixture: opening the bind address without a key must be fatal.
-          cfg = powermon.load_config(__import__("pathlib").Path("config.example.toml"))
+          cfg = pikneo.load_config(__import__("pathlib").Path("config.example.toml"))
           cfg["server"]["host"] = "0.0.0.0"
-          assert powermon.validate_server_config(cfg) is not None, "exposed with no key was allowed"
+          assert pikneo.validate_server_config(cfg) is not None, "exposed with no key was allowed"
           cfg["server"]["token"] = "x"
-          assert powermon.validate_server_config(cfg) is None
+          assert pikneo.validate_server_config(cfg) is None
           print("startup refusal holds")
           PY
 
@@ -85,8 +85,8 @@ jobs:
         # a machine with no Developer ID does locally. CI should exercise the
         # same path rather than a special one.
         run: |
-          xcodebuild -project PowermonMenuBar.xcodeproj \
-            -scheme Powermon -configuration Debug test
+          xcodebuild -project Pikneo.xcodeproj \
+            -scheme Pikneo -configuration Debug test
 
   install:
     name: install, update, uninstall
@@ -129,25 +129,26 @@ jobs:
 
       - name: Service is active and answering
         run: |
-          systemctl --user is-active powermon
+          systemctl --user is-active pikneo
           curl -fsS http://127.0.0.1:8787/api/now \
             | python3 -c 'import sys, json; assert "power" in json.load(sys.stdin)'
-          ~/.local/bin/pwr --no-color
+          ~/.local/bin/pikneo --no-color
+          ~/.local/bin/pik --no-color > /dev/null
 
       - name: Update (no-op pull)
         run: |
           ./install.sh --update
-          systemctl --user is-active powermon
+          systemctl --user is-active pikneo
           curl -fsS http://127.0.0.1:8787/api/now > /dev/null
 
       - name: Uninstall
         run: |
           ./uninstall.sh
-          test ! -e ~/.config/systemd/user/powermon.service
+          test ! -e ~/.config/systemd/user/pikneo.service
           # `! cmd` is exempt from errexit, so assert with explicit ifs.
-          if systemctl --user is-active --quiet powermon; then echo "still active" >&2; exit 1; fi
+          if systemctl --user is-active --quiet pikneo; then echo "still active" >&2; exit 1; fi
           if curl -fsS -m 3 http://127.0.0.1:8787/api/now > /dev/null; then echo "port still open" >&2; exit 1; fi
 
       - name: Service log
         if: failure()
-        run: journalctl --user -u powermon -n 50 --no-pager
+        run: journalctl --user -u pikneo -n 50 --no-pager

@@ -1,5 +1,5 @@
 import XCTest
-@testable import Powermon
+@testable import Pikneo
 
 /// The state machine from design doc §5.3 and §12. These are the states that
 /// decide whether the menu bar shows a number or an em dash, so "it compiles"
@@ -12,7 +12,7 @@ final class PollerTests: XCTestCase {
     override func setUp() {
         super.setUp()
         // A private domain, so tests never touch the real app's preferences.
-        suite = "powermon.tests.\(UUID().uuidString)"
+        suite = "pikneo.tests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)
         defaults.set("http://stub.invalid:8787", forKey: "serverURL")
         defaults.set(2.0, forKey: "refreshInterval")
@@ -157,7 +157,7 @@ final class PollerTests: XCTestCase {
 
         StubURLProtocol.status = 200
         StubURLProtocol.body = fixture("sample-now")
-        NotificationCenter.default.post(name: .powermonSettingsChanged, object: nil)
+        NotificationCenter.default.post(name: .pikneoSettingsChanged, object: nil)
 
         // Well inside the backoff it would otherwise be waiting out.
         await wait(poller, for: { $0 == .live }, timeout: 4, "live promptly after settings change")

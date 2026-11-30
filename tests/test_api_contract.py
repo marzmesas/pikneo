@@ -38,13 +38,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import powermon  # noqa: E402
-from powermon import (  # noqa: E402
+import pikneo  # noqa: E402
+from pikneo import (  # noqa: E402
     API_VERSION, PUBLIC_ROUTES, ROUTES, Handler, api_docs_markdown, build_demo, hash_token)
 
 STATE = ("monitor", "store", "cfg", "cfg_path", "keys", "trusted_proxies", "throttle", "tls",
          "peers")
-WRITE = {"Content-Type": "application/json", "X-Powermon-Write": "1"}
+WRITE = {"Content-Type": "application/json", "X-Pikneo-Write": "1"}
 
 
 def request(url, method="GET", headers=None, body=None):
@@ -151,7 +151,7 @@ class RouteTableTests(Served):
         index = json.loads(body)
         self.assertEqual(set(index), {"api", "version", "routes"})
         self.assertEqual(index["api"], API_VERSION)
-        self.assertEqual(index["version"], powermon.__version__)
+        self.assertEqual(index["version"], pikneo.__version__)
         self.assertEqual(index["routes"], ROUTES)
         self.assertEqual(request(self.base + "/api/")[0], 200)
 
@@ -165,12 +165,12 @@ class VersionHeaderTests(Served):
         for url in urls:
             with self.subTest(url=url):
                 status, headers, _ = request(self.base + url)
-                self.assertEqual(headers["X-Powermon-Api"], "1", status)
+                self.assertEqual(headers["X-Pikneo-Api"], "1", status)
         for method, url in (("POST", "/api/settings"), ("DELETE", "/api/settings"),
                             ("POST", "/api/nope"), ("POST", "/api/runs/1")):
             with self.subTest(method=method, url=url):
                 got = request(self.base + url, method, body=b"{}")[1]
-                self.assertEqual(got["X-Powermon-Api"], "1")
+                self.assertEqual(got["X-Pikneo-Api"], "1")
 
     def test_now_says_which_api_in_meta_and_the_body_is_otherwise_unchanged(self):
         now = json.loads(request(self.base + "/api/now")[2])
@@ -192,25 +192,25 @@ class VersionHeaderTests(Served):
                     self.assertIn("application/json", headers["Content-Type"])
                     self.assertIn("error", json.loads(raw))
                     if url.startswith("/api/"):
-                        self.assertEqual(headers["X-Powermon-Api"], "1")
+                        self.assertEqual(headers["X-Pikneo-Api"], "1")
 
 
 class DocsTests(unittest.TestCase):
     def test_docs_are_up_to_date(self):
         committed = (ROOT / "docs" / "api.md").read_text(encoding="utf-8")
         self.assertEqual(api_docs_markdown(), committed,
-                         "docs/api.md is stale: python3 powermon.py --api-docs > docs/api.md")
+                         "docs/api.md is stale: python3 pikneo.py --api-docs > docs/api.md")
 
     def test_docs_cover_every_route_and_state_the_rule(self):
         text = (ROOT / "docs" / "api.md").read_text(encoding="utf-8")
         for r in ROUTES:
             self.assertIn(f"## `{r['method']} {r['path']}`", text)
         self.assertIn("fields are only added, never removed or retyped", " ".join(text.split()))
-        self.assertIn("X-Powermon-Api: 1", text)
+        self.assertIn("X-Pikneo-Api: 1", text)
         self.assertIn("no service worker", " ".join(text.lower().split()))
 
     def test_the_command_prints_the_same_markdown(self):
-        out = subprocess.run([sys.executable, str(ROOT / "powermon.py"), "--api-docs"],
+        out = subprocess.run([sys.executable, str(ROOT / "pikneo.py"), "--api-docs"],
                              capture_output=True, check=True).stdout.decode("utf-8")
         self.assertEqual(out, (ROOT / "docs" / "api.md").read_text(encoding="utf-8"))
 
@@ -258,14 +258,14 @@ class PublicRouteTests(Served):
         for path in ("/api/now", "/", "/api"):
             self.assertEqual(request(self.base + path)[0], 401, path)
             self.assertEqual(request(self.base + path,
-                                     headers={"X-Powermon-Token": "wrong"})[0], 401)
+                                     headers={"X-Pikneo-Token": "wrong"})[0], 401)
             self.assertEqual(request(self.base + path,
-                                     headers={"X-Powermon-Token": "secret"})[0], 200)
+                                     headers={"X-Pikneo-Token": "secret"})[0], 200)
 
     def test_a_denied_api_request_still_carries_the_version_header(self):
         status, headers, body = request(self.base + "/api/now")
         self.assertEqual(status, 401)
-        self.assertEqual(headers["X-Powermon-Api"], "1")
+        self.assertEqual(headers["X-Pikneo-Api"], "1")
         self.assertIn("error", json.loads(body))
 
 
@@ -276,7 +276,7 @@ class WebAppTests(Served):
         self.assertEqual(headers["Content-Type"].split(";")[0], "application/manifest+json")
         m = json.loads(body)
         self.assertEqual((m["name"], m["short_name"], m["display"]),
-                         ("powermon", "powermon", "standalone"))
+                         ("Pikneo", "Pikneo", "standalone"))
         self.assertEqual((m["start_url"], m["scope"]), ("./", "./"))
         # The dashboard's dark ground, read from the page rather than copied here.
         page = (ROOT / "dashboard.html").read_text(encoding="utf-8")
@@ -307,7 +307,7 @@ class WebAppTests(Served):
                 self.assertEqual(body[-8:-4], b"IEND")
 
     def test_embedded_pngs_stay_small(self):
-        total = sum(len("".join(v)) for v in powermon._ICON_PNG_B64.values())
+        total = sum(len("".join(v)) for v in pikneo._ICON_PNG_B64.values())
         self.assertLess(total, 120_000)
 
     def test_svg_is_well_formed_and_uses_the_dashboards_mascot(self):
@@ -317,7 +317,7 @@ class WebAppTests(Served):
         self.assertTrue(root.tag.endswith("svg"))
         self.assertEqual(root.get("viewBox"), "0 0 100 100")
         # The same shapes as the tab icon: if the page's mascot changes, so must this.
-        self.assertIn(powermon._MASCOT_SHAPES,
+        self.assertIn(pikneo._MASCOT_SHAPES,
                       (ROOT / "dashboard.html").read_text(encoding="utf-8"))
 
     def test_page_head_links_the_app(self):

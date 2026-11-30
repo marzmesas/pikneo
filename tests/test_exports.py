@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import history_csv, prometheus_text  # noqa: E402
+from pikneo import history_csv, prometheus_text  # noqa: E402
 
 
 class HistoryCsvTests(unittest.TestCase):
@@ -62,39 +62,39 @@ class PrometheusTests(unittest.TestCase):
 
     def test_expected_lines(self):
         expected = [
-            '# HELP powermon_power_watts Power draw in watts, by component.',
-            '# TYPE powermon_power_watts gauge',
-            'powermon_power_watts{component="total"} 350.0',
-            'powermon_power_watts{component="cpu"} 80.0',
-            'powermon_power_watts{component="gpu"} 240.0',
-            'powermon_power_watts{component="other"} 30.0',
-            '# TYPE powermon_energy_kwh_total counter',
-            'powermon_energy_kwh_total 12.5',
-            'powermon_cost_total 1.875',
-            'powermon_busy 1.0',
-            'powermon_alert_active 0.0',
-            'powermon_gpu_memory_used_mib 8192.0',
-            'powermon_tariff_rate 0.15',
-            'powermon_last_sample_age_seconds 0.8',
-            'powermon_info{version="0.1.0",host="box\\"1"} 1.0',
+            '# HELP pikneo_power_watts Power draw in watts, by component.',
+            '# TYPE pikneo_power_watts gauge',
+            'pikneo_power_watts{component="total"} 350.0',
+            'pikneo_power_watts{component="cpu"} 80.0',
+            'pikneo_power_watts{component="gpu"} 240.0',
+            'pikneo_power_watts{component="other"} 30.0',
+            '# TYPE pikneo_energy_kwh_total counter',
+            'pikneo_energy_kwh_total 12.5',
+            'pikneo_cost_total 1.875',
+            'pikneo_busy 1.0',
+            'pikneo_alert_active 0.0',
+            'pikneo_gpu_memory_used_mib 8192.0',
+            'pikneo_tariff_rate 0.15',
+            'pikneo_last_sample_age_seconds 0.8',
+            'pikneo_info{version="0.1.0",host="box\\"1"} 1.0',
         ]
         for line in expected:
             self.assertIn(line, self.lines)
 
     def test_co2_counter_only_when_a_factor_is_configured(self):
-        self.assertFalse(any(ln.startswith("powermon_co2_kg_total") for ln in self.lines))
+        self.assertFalse(any(ln.startswith("pikneo_co2_kg_total") for ln in self.lines))
         payload = sample_payload()
         payload["totals"]["all"]["co2_kg"] = 5.0
         lines = prometheus_text(payload).splitlines()
-        self.assertIn("# TYPE powermon_co2_kg_total counter", lines)
-        self.assertIn("powermon_co2_kg_total 5.0", lines)
+        self.assertIn("# TYPE pikneo_co2_kg_total counter", lines)
+        self.assertIn("pikneo_co2_kg_total 5.0", lines)
 
     def test_none_values_are_omitted_not_zero(self):
         samples = [ln for ln in self.lines if not ln.startswith("#")]
-        self.assertFalse(any(ln.startswith("powermon_cpu_temperature_celsius") for ln in samples))
-        self.assertFalse(any(ln.startswith("powermon_disk_used_percent") for ln in samples))
+        self.assertFalse(any(ln.startswith("pikneo_cpu_temperature_celsius") for ln in samples))
+        self.assertFalse(any(ln.startswith("pikneo_disk_used_percent") for ln in samples))
         # The metric still gets its HELP/TYPE header; only the sample is dropped.
-        self.assertIn("# TYPE powermon_disk_used_percent gauge", self.lines)
+        self.assertIn("# TYPE pikneo_disk_used_percent gauge", self.lines)
 
     def test_label_value_escaping(self):
         text = prometheus_text(sample_payload())

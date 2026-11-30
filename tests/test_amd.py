@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import AmdSysfs, GpuReader, aggregate_gpus  # noqa: E402
+from pikneo import AmdSysfs, GpuReader, aggregate_gpus  # noqa: E402
 from test_gpu_source import CFG, FakeNvml, reading  # noqa: E402
 
 
@@ -119,7 +119,7 @@ class MixedHostTests(unittest.TestCase):
 
     def test_amd_only_host(self):
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch("powermon.shutil.which", return_value=None):
+                mock.patch("pikneo.shutil.which", return_value=None):
             make_card(Path(tmp))
             reader = GpuReader(CFG, nvml=FakeNvml(available=False), amd=AmdSysfs(Path(tmp)))
             sample = reader.sample()

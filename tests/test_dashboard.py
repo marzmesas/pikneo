@@ -1,4 +1,4 @@
-"""Dashboard smoke tests, built on `powermon.py --demo`.
+"""Dashboard smoke tests, built on `pikneo.py --demo`.
 
 Run from the repository root:  python3 -m unittest discover -s tests
 The demo server runs in-process on a free loopback port over a temp directory.
@@ -22,8 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import powermon  # noqa: E402
-from powermon import Handler, build_demo  # noqa: E402
+import pikneo  # noqa: E402
+from pikneo import Handler, build_demo  # noqa: E402
 
 MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 CHROME = next((c for c in (shutil.which(n) for n in (
@@ -108,11 +108,11 @@ class DemoServer(unittest.TestCase):
         self.assertTrue(self.json("/healthz")["ok"])
         status, ctype, body = get(self.base + "/metrics")
         self.assertIn("text/plain", ctype)
-        self.assertIn(b"powermon_", body)
+        self.assertIn(b"pikneo_", body)
 
     def test_settings_round_trip_stays_in_temp_dir(self):
         before = {p.name for p in ROOT.iterdir()}
-        headers = {"Content-Type": "application/json", "X-Powermon-Write": "1"}
+        headers = {"Content-Type": "application/json", "X-Pikneo-Write": "1"}
 
         def send(method, path, body=None):
             req = urllib.request.Request(self.base + path, method=method, headers=headers,
@@ -127,7 +127,7 @@ class DemoServer(unittest.TestCase):
         out = send("DELETE", "/api/settings?key=tariff.rate")
         self.assertEqual(out["values"]["tariff"]["rate"], 0.30)   # the demo's own value
         self.assertEqual({p.name for p in ROOT.iterdir()} - before, set())
-        for name in ("settings.json", "powermon.db"):
+        for name in ("settings.json", "pikneo.db"):
             self.assertFalse((ROOT / name).exists() and name not in before, name)
 
     @unittest.skipUnless(CHROME, "no Chrome or Chromium found")
@@ -179,7 +179,7 @@ class DemoServer(unittest.TestCase):
         # The demo's tariff varies by time of day, so "When to run" is shown and says something.
         self.assertRegex(out, r'<section class="panel" id="plan-card"')
         self.assertRegex(inner("plan-say"), r"\w")
-        self.assertIn("pwr run --when-cheap", inner("plan-cmd"))
+        self.assertIn("pikneo run --when-cheap", inner("plan-cmd"))
         # First run: the demo's constants are guesses, so the setup panel shows, and says
         # that changes there are temporary. The Connect button shows for the admin.
         self.assertRegex(out, r'id="setup"(?![^>]*hidden)[^>]*>')

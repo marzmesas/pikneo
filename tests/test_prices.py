@@ -27,13 +27,13 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import powermon  # noqa: E402
-from powermon import (Handler, Store, Tariff, build_demo, plan_window,  # noqa: E402
+import pikneo  # noqa: E402
+from pikneo import (Handler, Store, Tariff, build_demo, plan_window,  # noqa: E402
                       price_outlook, prices_payload, typical_job)
 
-_loader = importlib.machinery.SourceFileLoader("pwr", str(ROOT / "pwr"))
-pwr = importlib.util.module_from_spec(importlib.util.spec_from_loader("pwr", _loader))
-_loader.exec_module(pwr)
+_loader = importlib.machinery.SourceFileLoader("pik", str(ROOT / "pik"))
+pik = importlib.util.module_from_spec(importlib.util.spec_from_loader("pik", _loader))
+_loader.exec_module(pik)
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 DAY = "0-8=0.09, 8-10=0.14, 10-14=0.20, 14-18=0.14, 18-22=0.20, 22-24=0.14"
@@ -468,13 +468,13 @@ class WhenCheapTests(unittest.TestCase):
         return p
 
     def decide(self, plan, max_wait_h=24):
-        start, segs = pwr.when_to_start(plan, self.NOW, self.NOW + max_wait_h * 3600)
-        return start, pwr.plain(segs)
+        start, segs = pik.when_to_start(plan, self.NOW, self.NOW + max_wait_h * 3600)
+        return start, pik.plain(segs)
 
     def test_waits_for_a_cheaper_start(self):
         start, text = self.decide(self.plan(best_in=3 * 3600 + 1200))
         self.assertEqual(start, self.NOW + 3 * 3600 + 1200)
-        self.assertRegex(text, r"^pwr: waiting until (\w{3} )?\d\d:\d\d \(in 3 h 20 m\) to start: "
+        self.assertRegex(text, r"^pikneo: waiting until (\w{3} )?\d\d:\d\d \(in 3 h 20 m\) to start: "
                                r"€0\.51 then versus €0\.84 now\.$")
 
     def test_every_doubt_starts_now(self):
@@ -515,8 +515,8 @@ class WhenCheapTests(unittest.TestCase):
             sleeps.append(s)
             clock[0] += s
         err = io.StringIO()
-        with mock.patch.object(pwr, "read", read), contextlib.redirect_stderr(err):
-            pwr.wait_until_cheap(self.args(), sleep=sleep, now=lambda: clock[0])
+        with mock.patch.object(pik, "read", read), contextlib.redirect_stderr(err):
+            pik.wait_until_cheap(self.args(), sleep=sleep, now=lambda: clock[0])
         self.assertEqual(sleeps, [900.0, 900.0])               # re-checked every 15 minutes
         self.assertEqual(paths[0], "/api/prices/plan?hours=2&watts=300")
         self.assertIn("now is the cheapest", err.getvalue())
@@ -529,17 +529,17 @@ class WhenCheapTests(unittest.TestCase):
             paths.append(path)
             raise urllib.error.URLError("refused")
         err = io.StringIO()
-        with mock.patch.object(pwr, "read", read), contextlib.redirect_stderr(err):
-            pwr.wait_until_cheap(self.args(hours=None, watts=None), sleep=self.fail)
+        with mock.patch.object(pik, "read", read), contextlib.redirect_stderr(err):
+            pik.wait_until_cheap(self.args(hours=None, watts=None), sleep=self.fail)
         self.assertEqual(paths, ["/api/prices", "/api/prices/plan?hours=2&watts=300"])
-        self.assertIn("could not get prices from powermon; starting now", err.getvalue())
+        self.assertIn("could not get prices from Pikneo; starting now", err.getvalue())
 
     def main(self, *argv):
         calls = []
-        with mock.patch.object(sys, "argv", ["pwr", *argv]), \
-             mock.patch.object(pwr, "run_command", lambda a: calls.append(("run", list(a.command))) or 0), \
-             mock.patch.object(pwr, "wait_until_cheap", lambda a: calls.append(("wait", a.hours, a.max_wait))):
-            return pwr.main(), calls
+        with mock.patch.object(sys, "argv", ["pik", *argv]), \
+             mock.patch.object(pik, "run_command", lambda a: calls.append(("run", list(a.command))) or 0), \
+             mock.patch.object(pik, "wait_until_cheap", lambda a: calls.append(("wait", a.hours, a.max_wait))):
+            return pik.main(), calls
 
     def test_plain_run_is_untouched(self):
         self.assertEqual(self.main("run", "--", "python", "train.py", "--hours", "3"),
@@ -554,10 +554,10 @@ class WhenCheapTests(unittest.TestCase):
         def interrupted(a):
             raise KeyboardInterrupt
         err = io.StringIO()
-        with mock.patch.object(sys, "argv", ["pwr", "run", "--when-cheap", "--", "make"]), \
-             mock.patch.object(pwr, "run_command", self.fail), \
-             mock.patch.object(pwr, "wait_until_cheap", interrupted), contextlib.redirect_stderr(err):
-            self.assertEqual(pwr.main(), 130)
+        with mock.patch.object(sys, "argv", ["pik", "run", "--when-cheap", "--", "make"]), \
+             mock.patch.object(pik, "run_command", self.fail), \
+             mock.patch.object(pik, "wait_until_cheap", interrupted), contextlib.redirect_stderr(err):
+            self.assertEqual(pik.main(), 130)
         self.assertIn("the command was not run", err.getvalue())
 
 
@@ -575,12 +575,12 @@ class PricesRenderTests(unittest.TestCase):
     def test_fits_80_columns_and_marks_both_ends(self):
         for cols in (30, 64, 80, 200):
             for mode in (None, "256", "true"):
-                text = pwr.render_prices(self.payload(), mode, cols)
+                text = pik.render_prices(self.payload(), mode, cols)
                 if mode is None:
                     self.assertNotIn("\x1b", text)
                 for line in ANSI.sub("", text).splitlines():
                     self.assertLessEqual(len(line), 80, line)
-        text = pwr.render_prices(self.payload(), None, 80)
+        text = pik.render_prices(self.payload(), None, 80)
         self.assertEqual(text.lower().count("cheapest"), 2)              # in the sentence and on its row
         self.assertIn("dearest", text)
         self.assertIn("Prices are published until", text)
@@ -589,9 +589,9 @@ class PricesRenderTests(unittest.TestCase):
     def test_honest_when_little_is_known(self):
         d = self.payload()
         d.update(fallback=True, segments=[], varies=False, current_rate=0.3, known_until=None)
-        self.assertIn("fallback", pwr.render_prices(d))
+        self.assertIn("fallback", pik.render_prices(d))
         d.update(mode="none", fallback=False)
-        self.assertIn("No tariff", pwr.render_prices(d))
+        self.assertIn("No tariff", pik.render_prices(d))
 
 
 if __name__ == "__main__":
@@ -613,9 +613,9 @@ class NextDayFetchTimerTests(unittest.TestCase):
             return {float(day + h * 3600): 0.05 + h / 1000 for h in range(24)}
 
         now = 20000 * 86400 + 18 * 3600         # 18:00 UTC: six hours of today left
-        cfg = powermon.load_config(powermon.Path("/nonexistent.toml"))
+        cfg = pikneo.load_config(pikneo.Path("/nonexistent.toml"))
         cfg["tariff"].update(mode="dynamic", dynamic_source="energy-charts", dynamic_zone="DE-LU")
-        tariff = powermon.Tariff(cfg, fetch=fetch)
+        tariff = pikneo.Tariff(cfg, fetch=fetch)
 
         class Inline:                            # run the "thread" at once, in order
             def __init__(self, target, args, daemon): self.run = lambda: target(*args)

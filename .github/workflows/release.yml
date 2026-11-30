@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.3.0. The tag must equal __version__ in powermon.py.
+# Push a tag like v0.3.0. The tag must equal __version__ in pikneo.py.
 on:
   push:
     tags: ["v*"]
@@ -18,9 +18,9 @@ jobs:
       - uses: actions/checkout@v7
       - id: v
         run: |
-          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' powermon.py)
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' pikneo.py)
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "tag $GITHUB_REF_NAME does not match __version__ = $version in powermon.py" >&2
+            echo "tag $GITHUB_REF_NAME does not match __version__ = $version in pikneo.py" >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -43,7 +43,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: image
         # ghcr.io names must be lower case.
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/powermon" >> "$GITHUB_OUTPUT"
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pikneo" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -67,27 +67,27 @@ jobs:
         # project.yml ad-hoc signs; there is no Developer ID, so no notarisation.
         run: |
           xcodegen generate
-          xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon \
+          xcodebuild -project Pikneo.xcodeproj -scheme Pikneo \
             -configuration Release -derivedDataPath build build
       - name: Zip
         run: |
-          zip="Powermon-$VERSION-unsigned.zip"
-          ditto -c -k --keepParent macos/build/Build/Products/Release/Powermon.app "$zip"
+          zip="Pikneo-$VERSION-unsigned.zip"
+          ditto -c -k --keepParent macos/build/Build/Products/Release/Pikneo.app "$zip"
           shasum -a 256 "$zip" > "$zip.sha256"
           cat "$zip.sha256"
       - name: Create the release
         run: |
           cat > notes.md <<'NOTES'
           The macOS app is ad-hoc signed and not notarised, so Gatekeeper blocks
-          the first launch. Unzip it, then either right-click `Powermon.app` and
+          the first launch. Unzip it, then either right-click `Pikneo.app` and
           choose Open, or run:
 
-              xattr -dr com.apple.quarantine Powermon.app
+              xattr -dr com.apple.quarantine Pikneo.app
 
           The SHA-256 of the zip is in the `.sha256` file attached. The Docker
-          image is `ghcr.io/${{ github.repository_owner }}/powermon`
+          image is `ghcr.io/${{ github.repository_owner }}/pikneo`
           (linux/amd64 and linux/arm64).
           NOTES
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
             --generate-notes --notes-file notes.md \
-            "Powermon-$VERSION-unsigned.zip" "Powermon-$VERSION-unsigned.zip.sha256"
+            "Pikneo-$VERSION-unsigned.zip" "Pikneo-$VERSION-unsigned.zip.sha256"

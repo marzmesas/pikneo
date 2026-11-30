@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import (  # noqa: E402
+from pikneo import (  # noqa: E402
     CMD_MAX, Attribution, container_id, container_label, mask_cmdline, proc_start,
     proc_user, resolve_process)
 

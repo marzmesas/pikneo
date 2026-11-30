@@ -1,5 +1,7 @@
 # powermon for macOS — menu bar app design doc
 
+> The product is now called **Pikneo** (renamed in 0.2.0). This is the original design document and still uses the old name; the app's code lives in `macos/Pikneo`, and its current state is in [`macos/README.md`](../macos/README.md).
+
 **Status:** ready to build · **Target:** macOS 13 Ventura or later · **Language:** Swift 5.9+ / SwiftUI
 **Audience:** the agent or developer implementing this on a Mac.
 

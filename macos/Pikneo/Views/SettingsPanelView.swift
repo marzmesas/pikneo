@@ -94,7 +94,7 @@ struct SettingsPanelView: View {
         }
         // A pairing link changes settings behind the drafts; pick that up so
         // leaving the panel does not write the old values back.
-        .onReceive(NotificationCenter.default.publisher(for: .powermonSettingsChanged)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .pikneoSettingsChanged)) { _ in
             urlDraft = settings.serverURLString
             tokenDraft = settings.token ?? ""
         }
@@ -203,7 +203,7 @@ struct SettingsPanelView: View {
         testResult = nil
 
         Task {
-            let client = PowermonClient(baseURL: url, token: tokenDraft.isEmpty ? nil : tokenDraft)
+            let client = PikneoClient(baseURL: url, token: tokenDraft.isEmpty ? nil : tokenDraft)
             do {
                 let snapshot = try await client.fetchNow()
                 testResult = .success("Connected to \(snapshot.meta.host)")

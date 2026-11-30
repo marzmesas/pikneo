@@ -1,6 +1,6 @@
 import SwiftUI
 import XCTest
-@testable import Powermon
+@testable import Pikneo
 
 /// Renders the panel for the awkward fixtures in both appearances. Asserts it
 /// is not blank, and writes PNGs so the result can actually be looked at —
@@ -12,7 +12,7 @@ final class PopoverRenderTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suite = "powermon.render.\(UUID().uuidString)"
+        suite = "pikneo.render.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)
         defaults.set("http://stub.invalid:8787", forKey: "serverURL")
         defaults.set(2.0, forKey: "refreshInterval")
@@ -25,7 +25,7 @@ final class PopoverRenderTests: XCTestCase {
 
     func testRendersEveryInterestingFixtureInBothAppearances() async throws {
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("powermon-snapshots", isDirectory: true)
+            .appendingPathComponent("pikneo-snapshots", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
         for fixture in ["sample-now", "gpu-absent", "gpu-error", "no-sensors", "fresh-install"] {

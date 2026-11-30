@@ -22,8 +22,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import powermon  # noqa: E402
-from powermon import (  # noqa: E402
+import pikneo  # noqa: E402
+from pikneo import (  # noqa: E402
     Carbon, RunTracker, Store, build_demo, build_policies, carbon_factor, change_settings,
     digest_content, digest_period, health, load_config, now_payload, parse_settings_body,
     period_totals, prometheus_text, runs_list, shape_run, totals)
@@ -72,7 +72,7 @@ class Response:
 def serving(payload):
     """Patch the outbound opener; returns the mock so the URL can be read."""
     body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-    return mock.patch.object(powermon, "_open", return_value=Response(body))
+    return mock.patch.object(pikneo, "_open", return_value=Response(body))
 
 
 def quietly(fn):
@@ -151,12 +151,12 @@ class RecordingTests(Db):
     def test_changing_the_setting_does_not_change_recorded_hours(self):
         self.store.add_energy(HOUR, HOUR + 3600, WATTS, False, RATE, g_per_kwh=400.0)
         for g in (400.0, 100.0, 0.0):
-            out = totals(self.store, cfg(g_per_kwh=g), now=powermon.datetime.fromtimestamp(HOUR))
+            out = totals(self.store, cfg(g_per_kwh=g), now=pikneo.datetime.fromtimestamp(HOUR))
             self.assertAlmostEqual(out["all"]["co2_kg"], 0.08, msg=f"g_per_kwh={g}")
 
     def test_projection_uses_the_months_own_intensity(self):
         self.store.add_energy(HOUR, HOUR + 3600, WATTS, False, RATE, g_per_kwh=250.0)
-        out = totals(self.store, cfg(g_per_kwh=999.0), now=powermon.datetime.fromtimestamp(HOUR))
+        out = totals(self.store, cfg(g_per_kwh=999.0), now=pikneo.datetime.fromtimestamp(HOUR))
         month = out["month"]
         self.assertAlmostEqual(month["projected_30d_co2_kg"], month["projected_30d_kwh"] * 0.25)
 
@@ -318,7 +318,7 @@ class ClientTests(unittest.TestCase):
     def test_an_error_status_and_a_dead_network_are_quiet_failures(self):
         c = Carbon(live())
         for exc in (urllib.error.HTTPError("u", 400, "bad", {}, None), OSError("down")):
-            with mock.patch.object(powermon, "_open", side_effect=exc):
+            with mock.patch.object(pikneo, "_open", side_effect=exc):
                 quietly(lambda: c.load(LAST))
             self.assertIsNone(c.known(LAST))
 
@@ -326,13 +326,13 @@ class ClientTests(unittest.TestCase):
         c = Carbon(live())
         with serving(REAL):
             c.load(LAST)
-        with mock.patch.object(powermon, "_open", side_effect=OSError("down")):
+        with mock.patch.object(pikneo, "_open", side_effect=OSError("down")):
             quietly(lambda: c.load(LAST + 900))
         self.assertEqual(c.known(LAST + 900), 418.3)
 
     def test_an_oversize_body_is_refused_by_the_capped_reader(self):
         c = Carbon(live())
-        with serving(b" " * (powermon.RESPONSE_MAX + 10)):
+        with serving(b" " * (pikneo.RESPONSE_MAX + 10)):
             err = quietly(lambda: c.load(LAST))
         self.assertIn("carbon fetch failed", err)
         self.assertEqual(c._points, [])
@@ -396,7 +396,7 @@ class TimerTests(unittest.TestCase):
     def test_a_clock_step_moves_the_timer(self):
         c = Carbon(live(), fetch=lambda ts: [])
         c._tried = 5000.0
-        powermon.shift_clock(c, 3600.0)
+        pikneo.shift_clock(c, 3600.0)
         self.assertEqual(c._tried, 8600.0)
 
     def test_fixed_none_and_offline_never_fetch(self):
@@ -508,7 +508,7 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(after["nulls"] or 0, 0)           # seeded history is recorded too
 
     def test_the_demo_never_fetches_even_if_switched_to_a_live_source(self):
-        with mock.patch.object(powermon, "_open", side_effect=AssertionError("network")):
+        with mock.patch.object(pikneo, "_open", side_effect=AssertionError("network")):
             self.switch(source="energy-charts", zone="de")
             self.monitor.sample_once()
             self.monitor.sample_once()
@@ -573,7 +573,7 @@ class MonitorTests(unittest.TestCase):
         store = Store(Path(self.tmp.name) / "fresh.db")
         self.addCleanup(store.db.close)
         store.add_energy(HOUR, HOUR + 3600, WATTS, False, RATE, g_per_kwh=None)
-        out = totals(store, cfg(source="none"), now=powermon.datetime.fromtimestamp(HOUR))
+        out = totals(store, cfg(source="none"), now=pikneo.datetime.fromtimestamp(HOUR))
         self.assertIsNone(out["all"]["co2_kg"])
         self.assertIsNone(out["all"]["co2_coverage"])
         self.assertIsNone(out["month"]["projected_30d_co2_kg"])
@@ -592,29 +592,29 @@ class MonitorTests(unittest.TestCase):
         self.addCleanup(store.db.close)
         payload = now_payload(self.monitor, self.monitor.store, self.cfg)
         payload["totals"]["all"]["co2_kg"] = None
-        self.assertNotIn("\npowermon_co2_kg_total ", prometheus_text(payload))
+        self.assertNotIn("\npikneo_co2_kg_total ", prometheus_text(payload))
         payload["totals"]["all"]["co2_kg"] = 1.5
-        self.assertIn("\npowermon_co2_kg_total 1.5\n", prometheus_text(payload))
+        self.assertIn("\npikneo_co2_kg_total 1.5\n", prometheus_text(payload))
 
 
 class DigestTests(Db):
     def test_a_partial_figure_says_so(self):
-        start = powermon.datetime(2026, 11, 9).timestamp()
+        start = pikneo.datetime(2026, 11, 9).timestamp()
         for i in range(24):
             h = int(start) + i * 3600
             self.store.add_energy(h, h + 3600, WATTS, False, RATE,
                                   g_per_kwh=400.0 if i < 12 else None)
-        period = digest_period("week", powermon.datetime(2026, 11, 16, 8).timestamp(), 0, 8)
-        out = digest_content(self.store, live(), period, powermon.datetime(2026, 11, 16, 8).timestamp())
+        period = digest_period("week", pikneo.datetime(2026, 11, 16, 8).timestamp(), 0, 8)
+        out = digest_content(self.store, live(), period, pikneo.datetime(2026, 11, 16, 8).timestamp())
         self.assertIn("CO2: at least 1.0 kg (50 % of the energy).", out["lines"])
         self.assertAlmostEqual(out["data"]["co2_coverage"], 0.5)
 
     def test_a_complete_figure_is_not_qualified(self):
-        start = powermon.datetime(2026, 11, 9).timestamp()
+        start = pikneo.datetime(2026, 11, 9).timestamp()
         self.store.add_energy(int(start), int(start) + 3600, WATTS, False, RATE, g_per_kwh=400.0)
-        period = digest_period("week", powermon.datetime(2026, 11, 16, 8).timestamp(), 0, 8)
+        period = digest_period("week", pikneo.datetime(2026, 11, 16, 8).timestamp(), 0, 8)
         out = digest_content(self.store, cfg(g_per_kwh=400.0), period,
-                             powermon.datetime(2026, 11, 16, 8).timestamp())
+                             pikneo.datetime(2026, 11, 16, 8).timestamp())
         self.assertIn("CO2: 0.1 kg.", out["lines"])
 
 

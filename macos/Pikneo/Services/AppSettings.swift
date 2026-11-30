@@ -17,7 +17,7 @@ enum MenuBarFormat: String, CaseIterable, Identifiable {
 extension Notification.Name {
     /// Posted when the server URL or token changes, so the poller can retry at
     /// once instead of sitting out a backoff of up to 60 s.
-    static let powermonSettingsChanged = Notification.Name("powermonSettingsChanged")
+    static let pikneoSettingsChanged = Notification.Name("pikneoSettingsChanged")
 }
 
 /// Preferences, backed by UserDefaults. The token is NOT here — see KeychainStore.
@@ -27,7 +27,7 @@ final class AppSettings: ObservableObject {
     @Published var serverURLString: String {
         didSet {
             defaults.set(serverURLString, forKey: "serverURL")
-            NotificationCenter.default.post(name: .powermonSettingsChanged, object: nil)
+            NotificationCenter.default.post(name: .pikneoSettingsChanged, object: nil)
         }
     }
     @Published var format: MenuBarFormat {
@@ -113,7 +113,7 @@ final class AppSettings: ObservableObject {
         set {
             store.setToken(newValue, account: tokenAccount)
             tokenCache = (tokenAccount, newValue)
-            NotificationCenter.default.post(name: .powermonSettingsChanged, object: nil)
+            NotificationCenter.default.post(name: .pikneoSettingsChanged, object: nil)
         }
     }
 }

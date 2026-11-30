@@ -6,6 +6,26 @@ still change shape between minor versions.
 
 ## 0.2.0 (not yet tagged)
 
+- **Renamed to Pikneo.** The project was called powermon. The daemon is now
+  `pikneo.py`, the terminal client is installed as `pikneo` with `pik` as a
+  short alias (the `pwr` command is gone), and the service is `pikneo.service`.
+  `git pull && ./install.sh --update` migrates an existing install: it stops,
+  disables and removes `powermon.service`, starts `pikneo.service`, replaces the
+  `pwr` link, and if the new service does not answer it puts the old one back
+  and fails. Data keeps its file names: an existing `powermon.db` (and
+  `powermon-keys.json`) is used where it is, and nothing is moved. Accepted for
+  this release under the old names, to be removed later: the `X-Powermon-Token`
+  and `X-Powermon-Write` headers, the `powermon_token` cookie (replaced by
+  `pikneo_token` on first use), `POWERMON_TOKEN` (client and Docker) and
+  `POWERMON_ACCESS_LOG`, the `X-Powermon-Api` response header (still sent), the
+  `powermon-theme` and `powermon-plan` browser keys (moved once), and
+  `powermon://` pairing links in the Mac app, which keeps its bundle identifier
+  and Keychain entries. Renamed with no alias: the Prometheus metrics
+  (`powermon_*` is now `pikneo_*`), the MQTT default topic (`pikneo`), the Home
+  Assistant discovery ids (`pikneo_<host>_…`) and device name, notification
+  titles, the Docker image, service and volume (`pikneo-data`), and the
+  Homebrew formula (`Formula/pikneo.rb`).
+
 ### Cost and price
 
 - **Time-of-day and dynamic tariffs.** `tariff.mode` gains `tou` (fixed prices
@@ -21,14 +41,14 @@ still change shape between minor versions.
   energy, cost, peak and average draw and the process on the card
   (`activity.run_min_s`, `activity.run_gap_s`). New `/api/runs` (JSON or
   `?format=csv`), `run` in `/api/now`, a "Training runs" card on the dashboard,
-  and `pwr run -- <command>` to price one command.
+  and `pikneo run -- <command>` to price one command.
 - **Who ran it, and runs you can name.** A run records the user, container and
   command line seen most often on the GPU (read from `/proc`, best effort,
   secrets masked; `activity.record_commands = false` stores no command lines).
   They show on the live process list, in `/api/runs`, the CSV and the new
   `GET /api/runs/summary?by=user|container|name`. Runs can be labelled and
   tagged (`POST /api/runs/<id>`, admin scope; `?tag=` and `?q=` filters) and
-  compared side by side on the dashboard, and `pwr run --label --tag` names the
+  compared side by side on the dashboard, and `pikneo run --label --tag` names the
   run it measured. New nullable `runs` columns are added to existing databases.
 - **Idle cost.** Totals carry `idle_cost`, and the dashboard leads with what
   the month cost while the machine was on and not working.
@@ -38,8 +58,8 @@ still change shape between minor versions.
   never extrapolated), using the same function that bills. `GET
   /api/prices/plan` finds the exact cheapest start for a continuous job of
   given hours and watts. The dashboard gains a "When to run" card when the
-  price varies, and `pwr` gains `pwr prices` (hourly rows on a 15-minute
-  market, `--full` for every price) and `pwr run --when-cheap`. A day-ahead
+  price varies, and `pikneo` gains `pikneo prices` (hourly rows on a 15-minute
+  market, `--full` for every price) and `pikneo run --when-cheap`. A day-ahead
   tariff fetches tomorrow's prices once published instead of on the first miss
   after midnight.
 - **CO2 beside cost, with a live grid source.** `[carbon] g_per_kwh` adds CO2
@@ -91,13 +111,13 @@ still change shape between minor versions.
 ### Setup
 
 - **Installer.** `install.sh` sets up the config, an access token, the systemd
-  user service and `pwr` in one command, and prints the URL to connect to.
+  user service and `pikneo` in one command, and prints the URL to connect to.
 - **Update and uninstall.** `install.sh --update` (database backup,
   fast-forward pull, config check before the restart) and `uninstall.sh` (with
   `--purge`); `uninstall.sh --purge` also removes damaged and pre-restore
   database copies. A CI job installs, updates and uninstalls on a clean
   runner, a tag-triggered release workflow builds a multi-arch Docker image
-  and an unsigned macOS zip, and a Homebrew formula installs `pwr`.
+  and an unsigned macOS zip, and a Homebrew formula installs `pikneo`.
 - **Settings page.** Price, alerts and the sleep timer can be set from the
   dashboard and apply without a restart. Changes are stored in `settings.json`,
   which overrides `config.toml`. New `/api/settings` (GET, POST, DELETE), admin
@@ -110,7 +130,7 @@ still change shape between minor versions.
   from differences against the built-in defaults) and a new web-editable
   `ui.setup_done`, set by Dismiss.
 - **Connect a device.** A "Connect" button gathers the Mac app pairing link,
-  the phone address and the `pwr` commands, backed by `GET /api/pairing`
+  the phone address and the `pikneo` commands, backed by `GET /api/pairing`
   (admin scope; returns only the token the request itself presented, `null` for
   a credential-less loopback request) and `POST /api/alerts/test` (a plain test
   notification, once a minute, 409 without a channel).
@@ -119,14 +139,14 @@ still change shape between minor versions.
   (`POST /api/contract/text`, using `pdftotext` or optional `pypdf`). The
   person reviews it, and only that text goes to an OpenAI-compatible model
   configured in a new file-only `[llm]` section
-  (`POST /api/contract/analyse`). powermon converts the model's raw figures
+  (`POST /api/contract/analyse`). Pikneo converts the model's raw figures
   itself, keeps only figures whose quotes appear in the text, and fills in
   the form without saving. `GET /api/settings` gains `contract` (admins only).
 - **Docker.** A `Dockerfile` and `docker-compose.yml`. The entrypoint writes a
-  config on first start with a token from `POWERMON_TOKEN` or a generated one.
+  config on first start with a token from `PIKNEO_TOKEN` or a generated one.
   The image includes poppler-utils for the contract reader. GPU and RAPL
   passthrough are documented but untested.
-- **Demo mode.** `python3 powermon.py --demo [--port N]` runs the daemon and
+- **Demo mode.** `python3 pikneo.py --demo [--port N]` runs the daemon and
   dashboard on any OS with synthetic data (with a time-of-use tariff) and
   nothing written outside a temp directory. `tests/test_dashboard.py` uses it
   to smoke-test every route, the page script (node) and a headless-Chrome
@@ -147,7 +167,7 @@ still change shape between minor versions.
 - **AMD GPUs.** Cards driven by `amdgpu` are read from sysfs next to any NVIDIA
   cards. Tested against a fake sysfs tree only, not on hardware.
 - **A versioned API.** Every `/api/*`, `/healthz` and `/metrics` response
-  carries `X-Powermon-Api: 1` (and `/api/now` has `meta.api`). `GET /api`
+  carries `X-Pikneo-Api: 1` (and `/api/now` has `meta.api`). `GET /api`
   lists every route from one table that a test checks against the handler, and
   `docs/api.md` is generated from it (`--api-docs`).
 
@@ -158,14 +178,14 @@ still change shape between minor versions.
   `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`, the
   only routes served without a token) let a phone add the dashboard to its home
   screen.
-- `dev.py` serves the local `dashboard.html` against a running powermon and
+- `dev.py` serves the local `dashboard.html` against a running Pikneo and
   reloads on save.
 
 ### Terminal client
 
-- **`pwr --host`.** `pwr --host my-server` (or `my-server:PORT`) reads a
-  server over ssh, the same as running `pwr` on it. It needs no token and no
-  exposed port, works with `-w`, `--json` and `pwr run`, and reuses one ssh
+- **`pikneo --host`.** `pikneo --host my-server` (or `my-server:PORT`) reads a
+  server over ssh, the same as running `pikneo` on it. It needs no token and no
+  exposed port, works with `-w`, `--json` and `pikneo run`, and reuses one ssh
   connection between refreshes.
 - **A new look.** A mascot, a state chip, the same spoken sentence as the
   dashboard, GPU/CPU/REST bars on one shared watt scale, readouts and a
@@ -186,7 +206,7 @@ still change shape between minor versions.
   clears, with a setting to turn it off.
 - A Wake button (Wake-on-LAN, same local network only) while the server is
   unreachable. A real wake has not been tested.
-- **Pair by link.** The app registers `powermon://pair?url=…&token=…` and,
+- **Pair by link.** The app registers `pikneo://pair?url=…&token=…` and,
   after a Connect/Cancel confirmation (never silent), stores the server and
   token as Settings does.
 - **The token stays with its server.** The app refuses any redirect that leaves
@@ -197,7 +217,7 @@ still change shape between minor versions.
 
 ### Platforms
 
-- **Experimental: monitoring an Apple Silicon Mac.** `python3 powermon.py` runs
+- **Experimental: monitoring an Apple Silicon Mac.** `python3 pikneo.py` runs
   on macOS (arm64) by hand: CPU and GPU power come from the SoC's IOReport
   energy counters without root (`power.source` `"ioreport"`, neural engine and
   DRAM folded into the CPU term, described in `power.source_detail`), GPU load
@@ -237,10 +257,10 @@ still change shape between minor versions.
   and a 500 no longer returns the exception; the page sends a hash-based
   Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff` and
   `Referrer-Policy: no-referrer`; the database, keys file, Docker config and
-  update backups are created 0600 (`UMask=0077` in the unit); `pwr` strips
+  update backups are created 0600 (`UMask=0077` in the unit); `pikneo` strips
   terminal control sequences from server text.
 - **Fixed:** the README said the contract PDF is "never sent anywhere"; the
-  browser uploads it to the powermon server, and never to the model.
+  browser uploads it to the Pikneo server, and never to the model.
 
 ## 0.1.0 — 2026-09-07
 

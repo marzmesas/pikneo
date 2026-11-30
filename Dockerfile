@@ -9,7 +9,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends poppler-utils \
  && rm -rf /var/lib/apt/lists/*
 
-COPY powermon.py dashboard.html pwr config.example.toml docker-entrypoint.sh /app/
+COPY pikneo.py dashboard.html pik config.example.toml docker-entrypoint.sh /app/
 
 # Config, database and anything else written at runtime lives here.
 VOLUME /data

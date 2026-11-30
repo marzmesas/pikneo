@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="macos/PowermonMenuBar/Resources/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png" width="128" alt="powermon icon">
+  <img src="macos/Pikneo/Resources/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png" width="128" alt="Pikneo icon">
 </p>
 
-<h1 align="center">powermon</h1>
+<h1 align="center">Pikneo</h1>
 
 <p align="center">
   <b>What your GPU box is drawing right now, and what it is costing you.</b><br>
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/dashboard.png" width="820" alt="The powermon dashboard in demo mode (synthetic data, not a real machine)">
+  <img src="docs/dashboard.png" width="820" alt="The Pikneo dashboard in demo mode (synthetic data, not a real machine)">
 </p>
 
 ## What you get
@@ -31,13 +31,13 @@
   time-of-day or market price; the idle share (what it cost to leave the
   machine on while not training); CO2 if a grid factor is set.
 - **Cost per training run**, with who ran it (user, container, command), and
-  `pwr run -- <command>` to price any single command. A **When to run** view
+  `pikneo run -- <command>` to price any single command. A **When to run** view
   shows when it is cheapest to start a job.
 - **Alerts** to a phone or a webhook for idle draw (the limit can tune itself),
   GPU and CPU temperature, disk usage and a monthly budget, and a **weekly
   digest** of what the machine cost.
 - **Sleep when idle**, and a Wake button in the macOS app.
-- **Three ways to look**: a web dashboard, `pwr` in the terminal and a macOS
+- **Three ways to look**: a web dashboard, `pikneo` in the terminal and a macOS
   menu bar app, plus a Settings page for price, alerts and sleep-when-idle,
   applied without a restart.
 - **Runs on Linux** with NVIDIA or AMD GPUs (AMD is not verified on hardware)
@@ -51,9 +51,25 @@
 
 ## Quick start
 
+> **Renamed from powermon.** An install from before the rename updates with
+> `git pull && ./install.sh --update` in its checkout (run the pull first: the
+> old updater does not know the new file names; if it was run anyway it stops
+> with `No module named 'powermon'`, leaving the old service running, and
+> running `./install.sh --update` once more finishes the job). That swaps `powermon.service`
+> for `pikneo.service`, links the client as `pikneo` and `pik` (`pwr` goes),
+> and keeps everything else: `config.toml`, `settings.json`, the token and keys,
+> and the history, which stays in `powermon.db` under its old name. If the new
+> service does not come up, the update puts the old one back and says so. For
+> this release the old names are still accepted: the `X-Powermon-Token` and
+> `X-Powermon-Write` headers, the `powermon_token` cookie, `POWERMON_TOKEN` and
+> `POWERMON_ACCESS_LOG`, and `powermon://` pairing links in the Mac app.
+> Renamed with no alias: the Prometheus metrics (`powermon_*` is now
+> `pikneo_*`), the MQTT topic and Home Assistant ids, and the Docker Compose
+> volume (`pikneo-data`; see [Docker](#docker) to keep the old one).
+
 ### Try the demo
 
-On any OS with Python 3.10+, `python3 powermon.py --demo` starts the dashboard
+On any OS with Python 3.10+, `python3 pikneo.py --demo` starts the dashboard
 at http://127.0.0.1:8787 (or pass `--port N`) with synthetic data: a machine
 called `demo-server` with one GPU, 30 days of history, about 40 past training
 runs, and a live loop of 90 s idle then 150 s of training. A "DEMO DATA" badge
@@ -65,13 +81,13 @@ everything in a temporary directory that is deleted on exit.
 On the Linux machine to measure (Python 3.10+, systemd):
 
 ```sh
-git clone https://github.com/marzmesas/powermon.git ~/powermon
-~/powermon/install.sh
+git clone https://github.com/marzmesas/pikneo.git ~/pikneo
+~/pikneo/install.sh
 ```
 
-The installer creates `config.toml` with a fresh access token, starts powermon
-as a systemd user service that survives logout and reboot, links `pwr` into
-`~/.local/bin`, and prints the URL and token to use from other devices.
+The installer creates `config.toml` with a fresh access token, starts Pikneo
+as a systemd user service that survives logout and reboot, links the client into
+`~/.local/bin` as `pikneo` and, shorter, `pik`, and prints the URL and token to use from other devices.
 
 | Flag | Effect |
 |---|---|
@@ -104,11 +120,24 @@ CPU energy counters (CPU power is then estimated).
 docker compose up -d
 ```
 
-On first start the container writes `config.toml` into the `powermon-data`
-volume and prints a generated token to the log: `docker compose logs powermon`
-shows `powermon: generated access token: ...`. Set `POWERMON_TOKEN` in the
+On first start the container writes `config.toml` into the `pikneo-data`
+volume and prints a generated token to the log: `docker compose logs pikneo`
+shows `pikneo: generated access token: ...`. Set `PIKNEO_TOKEN` in the
 environment before `up` to choose the token instead. Open
 `http://localhost:8787/?token=YOUR_TOKEN` once to set the cookie.
+
+A Compose setup from before the rename to Pikneo kept its data in the volume
+`powermon-data`, and the file now names `pikneo-data`. To carry the data over
+(Compose prefixes volume names with the project, by default the folder name),
+copy it once before the first `up`:
+
+```sh
+docker volume create <project>_pikneo-data
+docker run --rm -v <project>_powermon-data:/from -v <project>_pikneo-data:/to \
+    python:3.12-slim cp -a /from/. /to/
+```
+
+The copied `config.toml` still points at `/data/powermon.db`, which is copied too.
 
 Inside a container, CPU and memory come from the kernel's `/proc`, and CPU power
 is estimated from utilisation unless `/sys/class/powercap` is mounted (see the
@@ -121,7 +150,7 @@ On an Apple Silicon Mac, run the daemon by hand; there is no service installer
 for macOS yet (`install.sh` refuses), so it stops when the terminal does:
 
 ```sh
-python3 powermon.py config.toml     # or with no argument: built-in defaults
+python3 pikneo.py config.toml     # or with no argument: built-in defaults
 ```
 
 What is measured, without root: CPU and GPU power from the SoC's own energy
@@ -140,13 +169,15 @@ works on any Mac.
 ### Updating and removing
 
 ```sh
-~/powermon/install.sh --update      # back up the database, git pull --ff-only, check the config, restart
-~/powermon/uninstall.sh             # stop and remove the service and the pwr link
+~/pikneo/install.sh --update      # back up the database, git pull --ff-only, check the config, restart
+~/pikneo/uninstall.sh             # stop and remove the service and the pikneo and pik links
 ```
 
 `--update` stops before changing anything if tracked files have local edits, and
 leaves the old service running if the config fails the new version's checks.
-It keeps the 3 newest database backups (`powermon.db.bak-<date>`).
+It keeps the 3 newest database backups (`pikneo.db.bak-<date>`, or
+`powermon.db.bak-<date>` for a database from before the rename, which keeps its
+name).
 `uninstall.sh` deletes no data: it prints what is left (checkout, `config.toml`,
 database, `settings.json`, keys file, the udev rule, lingering) and how to remove
 each. `uninstall.sh --purge` additionally deletes the database with its
@@ -155,12 +186,12 @@ listing them; it keeps `config.toml` and the checkout.
 
 ### Homebrew (terminal client only)
 
-`Formula/pwr.rb` installs just `pwr`. There is no tap yet, so install it from a
+`Formula/pikneo.rb` installs just the client, as `pikneo` and `pik`. There is no tap yet, so install it from a
 checkout:
 
 ```sh
-git clone https://github.com/marzmesas/powermon.git && cd powermon
-brew install --formula ./Formula/pwr.rb
+git clone https://github.com/marzmesas/pikneo.git && cd pikneo
+brew install --formula ./Formula/pikneo.rb
 ```
 
 Its checksum is a placeholder until the first tagged release (see the comment in
@@ -170,23 +201,23 @@ the file).
 
 | Client | What it is |
 |---|---|
-| **Web dashboard** | served by powermon itself; the full view, including history |
-| **`pwr`** | terminal readout in the dashboard's colours: `pwr` (snapshot), `pwr -w` (live), `pwr --json`, `pwr run -- <command>` ([prices one command](#training-runs)), `pwr prices` and `pwr run --when-cheap` ([when to run](#when-to-run)). `--no-color` (or `NO_COLOR`, or piping) gives plain text; `--color` forces colour for `less -R`. For a remote instance set `POWERMON_TOKEN` or pass `--token`. `pwr --host my-server` reads a server over ssh, as if `pwr` had been run on it: no token and no open port needed, and it works with `-w`, `--json` and `pwr run` |
-| **On a phone** | the dashboard is a web app: open it in the phone's browser and choose *Add to Home Screen* (Safari: Share, then Add to Home Screen; Chrome: menu, Install app). It opens full screen with the powermon icon. The manifest and icons are served without a token, since a browser may fetch them without the cookie; everything else still needs one. There is no offline mode: it needs the daemon to be reachable, as the dashboard does |
+| **Web dashboard** | served by Pikneo itself; the full view, including history |
+| **`pikneo`** (or `pik`) | terminal readout in the dashboard's colours: `pikneo` (snapshot), `pikneo -w` (live), `pikneo --json`, `pikneo run -- <command>` ([prices one command](#training-runs)), `pikneo prices` and `pikneo run --when-cheap` ([when to run](#when-to-run)). `--no-color` (or `NO_COLOR`, or piping) gives plain text; `--color` forces colour for `less -R`. For a remote instance set `PIKNEO_TOKEN` or pass `--token`. `pikneo --host my-server` reads a server over ssh, as if `pikneo` had been run on it: no token and no open port needed, and it works with `-w`, `--json` and `pikneo run` |
+| **On a phone** | the dashboard is a web app: open it in the phone's browser and choose *Add to Home Screen* (Safari: Share, then Add to Home Screen; Chrome: menu, Install app). It opens full screen with the Pikneo icon. The manifest and icons are served without a token, since a browser may fetch them without the cookie; everything else still needs one. There is no offline mode: it needs the daemon to be reachable, as the dashboard does |
 | **macOS menu bar app** | wall watts in the menu bar (the icon turns blue while training, yellow while an alert is active, red when the server is unreachable) and a compact panel: a watts dial, the state, one spoken sentence, a cost line (today, month, projected, idle this month), and one collapsible "Where it goes" card with GPU, CPU and rest watts, temperatures, VRAM and RAM. It shows active alerts, sends a notification when the idle alert starts and clears, and has a Wake button while the server is unreachable. See [`macos/`](macos/README.md) |
 
 **Connect a device.** The **Connect** button in the dashboard header (admin
-access only) gathers what each client needs: a `powermon://pair` link that the
+access only) gathers what each client needs: a `pikneo://pair` link that the
 menu bar app asks you to confirm, the dashboard address to open on a phone
 (from another machine it is that machine's network address; `localhost` will
-not do), and the two `pwr` commands. The token shown there is the one the page
+not do), and the two `pikneo` commands. The token shown there is the one the page
 itself is signed in with, read back from `GET /api/pairing`, which never returns
 any other credential; it is kept in that dialog only while it is open.
 
-Plain-text output of `pwr --no-color`:
+Plain-text output of `pikneo --no-color`:
 
 ```
-  ϟ   powermon  my-server  [IDLE]              updated 23:52:19
+  ϟ   pikneo  my-server  [IDLE]              updated 23:52:19
  (◉)  104 W   €0.016/h
   ‿   Idle at 104 W. That is €0.38 a day for doing nothing.
 
@@ -246,11 +277,11 @@ them would be a bigger privilege than "change a price":
 For these, edit `config.toml` and restart:
 
 ```sh
-systemctl --user restart powermon
+systemctl --user restart pikneo
 ```
 
 [`config.example.toml`](config.example.toml) documents every key.
-`./powermon.py --show-config` prints the effective configuration, overrides
+`./pikneo.py --show-config` prints the effective configuration, overrides
 included, with the token and secret URLs redacted.
 
 | Section | What it controls | Settings page |
@@ -266,7 +297,7 @@ included, with the token and secret URLs redacted.
 | `[gpu]` | `enabled`: set to `false` to ignore GPUs; see [how accurate is it](#how-accurate-is-it) | no |
 | `[meter]` | a real wall meter: see [using a real meter](#using-a-real-meter) | no |
 | `[sampling]` | interval, how long raw samples are kept, the longest gap still counted: see [storage](#reference) | no |
-| `[peers]` | other powermon machines to show: see [several machines](#several-machines) | no |
+| `[peers]` | other Pikneo machines to show: see [several machines](#several-machines) | no |
 | `[mqtt]` | MQTT publishing and Home Assistant discovery: see [Home Assistant and MQTT](#home-assistant-and-mqtt) | no |
 | `[llm]` | the model that reads prices from a contract: see [from a contract](#from-a-contract) | no |
 | `[server]` | address, port, token, keys, TLS: see [remote access](#remote-access) | no |
@@ -320,9 +351,9 @@ price from an electricity contract, using a language model that is configured
 for it. It works in three steps, and each one stops so the result can be
 checked:
 
-1. **Text, on the powermon machine.** Pick the PDF. The browser uploads it
-   to the powermon server (when the dashboard is open on another device, it
-   crosses the network, in plain HTTP unless TLS is set up). powermon pulls
+1. **Text, on the Pikneo machine.** Pick the PDF. The browser uploads it
+   to the Pikneo server (when the dashboard is open on another device, it
+   crosses the network, in plain HTTP unless TLS is set up). Pikneo pulls
    the text out there (`pdftotext` from poppler-utils, or the `pypdf` module if
    that is installed instead), removes what it recognises as personal data,
    and shows the result. The PDF is not stored, and never goes to the
@@ -331,7 +362,7 @@ checked:
 2. **Analysis, by the configured model.** When Analyse is pressed, the text in
    the box, exactly as left after any edits, is sent to the endpoint in `[llm]`.
    Nothing else is sent. The model is asked for the figures as written, each
-   with the words it took them from. powermon then does the arithmetic itself
+   with the words it took them from. Pikneo then does the arithmetic itself
    (cents to whole units, per month to per day, VAT). It drops any figure
    whose quoted words are not in the text, and any figure outside a
    plausible range.
@@ -373,7 +404,7 @@ is slow or fails with "used its whole reply budget".
 
 `[llm]` can only be set in `config.toml`, never from the web, because it
 holds a key and names a host the daemon sends data to. `--show-config` hides
-the key. An admin key is needed to use the feature, and powermon runs one
+the key. An admin key is needed to use the feature, and Pikneo runs one
 analysis at a time and at most six a minute, because each one may use up the
 operator's quota. The Docker image includes poppler-utils.
 
@@ -440,7 +471,7 @@ from the dashboard ("label…" on a row, admin only) or
 24; an empty string clears). History is never deleted from here. Filter with the
 box or tag chips above the table (`/api/runs?tag=` and `?q=`), and tick two or
 three runs to compare duration, energy, cost, draw and cost per hour against the
-first. `pwr run --label "baseline" --tag vision -- python train.py` labels the
+first. `pikneo run --label "baseline" --tag vision -- python train.py` labels the
 daemon's run that overlaps the command's time the most, or says that none does.
 It needs an admin token when the server is remote; over `--host` the request goes
 to the server's loopback.
@@ -448,25 +479,25 @@ to the server's loopback.
 To price a single command, whether or not the GPU is involved:
 
 ```sh
-pwr run -- python train.py     # prints duration, kWh and cost afterwards
+pikneo run -- python train.py     # prints duration, kWh and cost afterwards
 ```
 
 That figure is the whole machine over the command's wall-clock time, so it
 includes anything else running meanwhile. The command's exit code is passed
-through; if the daemon cannot be reached the command still runs and `pwr` says
+through; if the daemon cannot be reached the command still runs and `pikneo` says
 the cost could not be measured.
 
 ## When to run
 
 With a time-of-use or market price, the dashboard has a **When to run** card and
-`pwr` can wait for the cheapest time to start a job. Enter how long the job runs
+`pikneo` can wait for the cheapest time to start a job. Enter how long the job runs
 and what it draws at the wall (pre-filled with the median of recent runs); it
 shows the price over the coming hours, shades the cheapest window and says what
 starting now costs against starting then.
 
 It only knows prices as far as they are actually known: a schedule
 indefinitely, a day-ahead market until what it has published (tomorrow's prices
-usually appear around midday, and powermon fetches them once they do), an
+usually appear around midday, and Pikneo fetches them once they do), an
 `http` source that only reports the current price not at all. Nothing is
 extrapolated, and while a dynamic source is unreachable it says so instead of
 planning on the fallback `rate`. The plan assumes one continuous run at a
@@ -474,10 +505,10 @@ constant draw, and the figures are energy cost only: the standing charge is the
 same whenever a job starts. With a flat tariff the card is not shown.
 
 ```sh
-pwr prices                                   # the outlook, cheapest and dearest marked
-pwr prices --full                            # every 15-minute price, not hourly rows
-pwr run --when-cheap -- python train.py      # wait for the cheapest start, then run
-pwr run --when-cheap --hours 6 --watts 450 --within 24 --max-wait 12 -- make
+pikneo prices                                   # the outlook, cheapest and dearest marked
+pikneo prices --full                            # every 15-minute price, not hourly rows
+pikneo run --when-cheap -- python train.py      # wait for the cheapest start, then run
+pikneo run --when-cheap --hours 6 --watts 450 --within 24 --max-wait 12 -- make
 ```
 
 `--hours` and `--watts` default to a typical run (2 h and 300 W without
@@ -486,7 +517,7 @@ one), `--within` limits the search to the next N hours and `--max-wait`
 minutes. If the price does not vary, the server cannot be reached or the plan
 says now, the command starts at once: the scheduler is never the reason a job
 did not run. Ctrl-C while waiting exits without running it. Once started, it
-behaves exactly like `pwr run`.
+behaves exactly like `pikneo run`.
 
 ## Alerts
 
@@ -527,7 +558,7 @@ dashboard, and the menu bar app's icon turns yellow. The idle alert also
 raises a macOS notification in the menu bar app (a setting there turns it off).
 
 ```sh
-curl -d "powermon test" https://ntfy.sh/<your-topic>     # check delivery
+curl -d "pikneo test" https://ntfy.sh/<your-topic>     # check delivery
 ```
 
 ### Weekly digest
@@ -580,9 +611,9 @@ from the same local network. A real wake has not been tested.
 
 ## Several machines
 
-Every machine keeps running its own powermon. One of them can additionally
+Every machine keeps running its own Pikneo. One of them can additionally
 list the others and show them together: it polls each peer's `GET /api/now`
-(sending the peer's token in the `X-Powermon-Token` header) and the dashboard
+(sending the peer's token in the `X-Pikneo-Token` header) and the dashboard
 gains an "All machines" card with a row per machine and a total.
 
 ```toml
@@ -604,11 +635,13 @@ currency symbol; otherwise they show as unknown rather than a wrong sum.
 
 The installer already sets a token and listens on every interface, so the URL
 it prints works from any device that can reach the machine. With `--local`,
-powermon listens on `127.0.0.1` only and an SSH tunnel is used instead.
+Pikneo listens on `127.0.0.1` only and an SSH tunnel is used instead.
 
 **The rule:** clients on the machine itself (`127.0.0.1`) never need the token,
-so `pwr` keeps working unconfigured. Every other client must present it, as
-`?token=…`, an `X-Powermon-Token` header, or the `powermon_token` cookie. Open
+so `pikneo` keeps working unconfigured. Every other client must present it, as
+`?token=…`, an `X-Pikneo-Token` header, or the `pikneo_token` cookie (for
+this release also the names from before the rename, `X-Powermon-Token` and
+`powermon_token`; the old cookie is replaced by the new one). Open
 the URL with `?token=…` once and the cookie is set for a year. Listening beyond
 loopback without a token is refused at startup. The loopback exemption holds
 only when the address in the browser names this machine (`127.0.0.1`,
@@ -663,10 +696,10 @@ One shared token cannot be withdrawn from a single client. Add
 keys instead, and revoke them one at a time:
 
 ```sh
-./powermon.py --add-key grafana --scope read    # prints the token once
-./powermon.py --add-key laptop  --scope admin
-./powermon.py --revoke-key grafana
-systemctl --user restart powermon               # keys load at startup
+./pikneo.py --add-key grafana --scope read    # prints the token once
+./pikneo.py --add-key laptop  --scope admin
+./pikneo.py --revoke-key grafana
+systemctl --user restart pikneo               # keys load at startup
 ```
 
 They are stored hashed in `server.keys_file`, so that file is not itself a
@@ -704,17 +737,17 @@ skip the token. Set `server.trusted_proxies` to the proxy's address and its
 header is ignored, so it cannot be spoofed. `server.require_token_always = true`
 removes the loopback exemption entirely.
 
-With `trusted_proxies = "127.0.0.1"` set, and powermon left on loopback:
+With `trusted_proxies = "127.0.0.1"` set, and Pikneo left on loopback:
 
 ```caddyfile
-# Caddy: real certificate, powermon never exposed directly
-powermon.example.com {
+# Caddy: real certificate, Pikneo never exposed directly
+pikneo.example.com {
     reverse_proxy 127.0.0.1:8787
 }
 ```
 
 ```nginx
-# nginx: X-Forwarded-For is what powermon reads, so it must be set
+# nginx: X-Forwarded-For is what Pikneo reads, so it must be set
 location / {
     proxy_pass http://127.0.0.1:8787;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -756,7 +789,7 @@ Without it the CPU term is estimated to about ±20 W. To read the real energy
 counters:
 
 ```sh
-~/powermon/install.sh --rapl
+~/pikneo/install.sh --rapl
 ```
 
 This installs `90-rapl-readable.rules`, which makes the counters readable
@@ -769,7 +802,7 @@ estimate stays in place.
 ### Using a real meter
 
 Everything above is a model. If a UPS, smart plug or metered PDU already
-measures this machine, point powermon at it and the headline number becomes a
+measures this machine, point Pikneo at it and the headline number becomes a
 **measurement** — the model then only decides how to split that total between
 CPU, GPU and the rest.
 
@@ -790,17 +823,17 @@ http_json_path = "StatusSNS.ENERGY.Power"
 
 Home Assistant needs `http_headers = "Authorization: Bearer YOUR_TOKEN"`, which
 makes any energy entity it already knows about usable here — including meters
-powermon has no driver for.
+Pikneo has no driver for.
 
 `power.residual_w` then reports meter minus model, in watts. That is exactly
 what `baseline_w` and `psu_efficiency` are getting wrong, so they can be tuned
 until it approaches zero without owning a second meter.
 
 **One caveat:** the meter measures whatever is plugged into it. If a UPS
-feeds the whole rack, powermon will report the whole rack as this machine.
+feeds the whole rack, Pikneo will report the whole rack as this machine.
 Use a per-outlet reading, or a plug that only this machine is on.
 
-If the meter stops answering, powermon falls back to the model and says so
+If the meter stops answering, Pikneo falls back to the model and says so
 rather than reporting a gap — `power.wall_source` flips to `model` and a
 warning appears on the dashboard. A dead meter is retried occasionally rather
 than on every sample, so it costs nothing while it is down.
@@ -833,12 +866,12 @@ price it was recorded with.
 
 <details><summary>The same thing by hand</summary>
 
-Idle, nothing running: read the meter, then `pwr`, and set
+Idle, nothing running: read the meter, then `pikneo`, and set
 `baseline_w = meter_watts * psu_efficiency - cpu_w - gpu_w`. Under full load,
 `psu_efficiency = (change in cpu_w + gpu_w) / (change at the meter)`. If CPU
 power still disagrees, adjust `cpu.rapl_scale` (RAPL slightly under-reads
 socket draw on Zen 2). Edit `config.toml` and restart
-(`systemctl --user restart powermon`).
+(`systemctl --user restart pikneo`).
 
 </details>
 
@@ -867,8 +900,8 @@ prefers. On a host with no GPU and no readable RAPL, every term is modelled.
 
 The full list, with parameters and example responses, is in
 [docs/api.md](docs/api.md). It is generated from the daemon's own route table
-(`python3 powermon.py --api-docs`), and `GET /api` returns the same table as
-JSON. Every response carries `X-Powermon-Api: 1`. Within an API version fields
+(`python3 pikneo.py --api-docs`), and `GET /api` returns the same table as
+JSON. Every response carries `X-Pikneo-Api: 1`. Within an API version fields
 are only added, never removed or retyped; a breaking change bumps the number.
 
 The routes most used:
@@ -885,7 +918,7 @@ The routes most used:
 | `GET /metrics` | Prometheus text format |
 
 To log a run's energy cost from a training script, or use
-[`pwr run`](#training-runs):
+[`pikneo run`](#training-runs):
 
 ```python
 import urllib.request, json
@@ -906,7 +939,7 @@ machine over loopback, which needs no token:
 
 ```yaml
 scrape_configs:
-  - job_name: powermon
+  - job_name: pikneo
     metrics_path: /metrics
     static_configs:
       - targets: ["127.0.0.1:8787"]
@@ -914,7 +947,7 @@ scrape_configs:
 
 ### Home Assistant and MQTT
 
-powermon can publish its readings to an MQTT broker, so Home Assistant (or
+Pikneo can publish its readings to an MQTT broker, so Home Assistant (or
 anything else on the broker) can use them. It is off until `host` is set:
 
 ```toml
@@ -924,7 +957,7 @@ port = 1883           # 8883 with tls = true
 username = ""
 password = ""
 tls = false
-topic = "powermon"
+topic = "pikneo"
 discovery_prefix = "homeassistant"
 interval_s = 30
 ```
@@ -932,22 +965,22 @@ interval_s = 30
 Topics, with `<host>` the hostname reduced to `A-Za-z0-9_-`:
 
 - `<topic>/<host>/availability`: `online` (retained); the broker sets `offline`
-  if powermon disappears.
+  if Pikneo disappears.
 - `<topic>/<host>/state`: one JSON object every `interval_s`, not retained. A
   value that is unknown (a GPU that cannot be read, say) is left out, so Home
   Assistant shows "unknown" instead of 0.
 - `<discovery_prefix>/sensor/<host>/<name>/config` (and `binary_sensor` for busy
-  and alert): retained discovery documents, sent each time powermon connects.
+  and alert): retained discovery documents, sent each time Pikneo connects.
 
-Home Assistant then lists one device, "powermon `<host>`", with sensors for
+Home Assistant then lists one device, "Pikneo `<host>`", with sensors for
 power, CPU and GPU power, energy, total cost, cost per hour, cost today and this
 month, CPU and GPU temperature and GPU utilisation, plus busy and alert. Add the
 **Energy** sensor (kWh, all-time total) to the Energy dashboard as the
-consumption source. The currency of the cost sensors is read when powermon
+consumption source. The currency of the cost sensors is read when Pikneo
 connects, so restart it after changing the tariff currency.
 
 This section is not editable from the Settings dialog, and `--show-config`
-hides the password. If the broker is down, powermon retries in the background
+hides the password. If the broker is down, Pikneo retries in the background
 (5 s, doubling to 5 min) and `/api/now` `health` carries a `mqtt_disconnected`
 warning meanwhile. There is no QoS 1/2 and no subscribing.
 
@@ -961,7 +994,7 @@ not run.
 <details>
 <summary><b>Storage, and why history is never rewritten</b></summary>
 
-Two tables in `powermon.db`:
+Two tables in `pikneo.db`:
 
 - `samples` — every 2 s reading, pruned after `raw_retention_days` (7 → ~30 MB).
 - `hourly` — Wh, cost, busy/idle split, peak watts per hour. **Kept forever**,
@@ -1004,7 +1037,7 @@ stderr gets one line when it starts and one when it ends.
 
 **A damaged database.** At startup the file gets `PRAGMA quick_check`. A file
 that is not a database, or fails the check, is never deleted and never silently
-replaced: it is moved to `powermon.db.corrupt-YYYYmmdd-HHMMSS` (with its `-wal`
+replaced: it is moved to `pikneo.db.corrupt-YYYYmmdd-HHMMSS` (with its `-wal`
 and `-shm`), a new database is started, stderr names both paths, and a
 `database_replaced` error stays in the health block until the moved file is
 removed. If it cannot be moved, the daemon refuses to start rather than run
@@ -1012,10 +1045,10 @@ without storage. On SIGTERM or Ctrl-C the WAL is checkpointed into the
 database and the file closed.
 
 ```sh
-./powermon.py --check [config.toml]   # validate config and database; opens no socket, creates nothing
-./powermon.py --backup FILE           # consistent online copy, safe while running; never overwrites FILE
-./powermon.py --restore FILE          # service stopped: verifies FILE, keeps the current
-                                      # database as powermon.db.before-restore-<stamp>
+./pikneo.py --check [config.toml]   # validate config and database; opens no socket, creates nothing
+./pikneo.py --backup FILE           # consistent online copy, safe while running; never overwrites FILE
+./pikneo.py --restore FILE          # service stopped: verifies FILE, keeps the current
+                                      # database as pikneo.db.before-restore-<stamp>
 ```
 
 `--restore` refuses while any process has the database open, detected by
@@ -1044,9 +1077,9 @@ as a stopped service is.
 <summary><b>Operating the service</b></summary>
 
 ```sh
-systemctl --user status powermon
-systemctl --user restart powermon
-journalctl --user -u powermon -f
+systemctl --user status pikneo
+systemctl --user restart pikneo
+journalctl --user -u pikneo -f
 ```
 
 The sampler catches per-sample failures and keeps running: an `nvidia-smi`
@@ -1060,22 +1093,22 @@ service, and systemd restarts the process if it ever does die.
 
 | File | Purpose |
 |---|---|
-| `powermon.py` | sampler, HTTP API and static server; standard library only, no pip installs, runs on the system `python3` so conda environments cannot break it |
+| `pikneo.py` | sampler, HTTP API and static server; standard library only, no pip installs, runs on the system `python3` so conda environments cannot break it |
 | `dashboard.html` | the web UI, self-contained, no external requests |
-| `pwr` | terminal client (symlinked into `~/.local/bin` by the installer) |
+| `pik` | terminal client (symlinked into `~/.local/bin` as `pikneo` and `pik` by the installer) |
 | `config.example.toml` | every setting with comments; the installer copies it to `config.toml`, which is not in the repository |
 | `90-rapl-readable.rules` | optional udev rule for measured CPU power |
 | `install.sh` | sets everything up as a systemd user service |
-| `uninstall.sh` | removes the service and the `pwr` link; `--purge` also deletes the data files |
-| `systemd/` | `powermon.service`, the unit installed to `~/.config/systemd/user/` |
+| `uninstall.sh` | removes the service and the `pikneo` and `pik` links; `--purge` also deletes the data files |
+| `systemd/` | `pikneo.service`, the unit installed to `~/.config/systemd/user/` |
 | `Dockerfile` | container image: `python:3.12-slim`, no pip installs |
 | `docker-compose.yml` | one-service compose setup with a data volume, see [Docker](#docker) |
 | `docker-entrypoint.sh` | writes `config.toml` and a token into the volume on the container's first start |
 | `.dockerignore` | keeps the checkout's data and tests out of the image build |
 | `.gitignore` | files git leaves out (`config.toml`, databases, generated Xcode project) |
-| `Formula/pwr.rb` | Homebrew formula for the `pwr` client, see [Homebrew](#homebrew-terminal-client-only) |
+| `Formula/pikneo.rb` | Homebrew formula for the `pikneo` client, see [Homebrew](#homebrew-terminal-client-only) |
 | `.github/workflows/` | `ci.yml` (tests, install/update/uninstall on a clean runner, macOS build) and `release.yml` (tagged release: Docker image and unsigned macOS zip) |
-| `dev.py` | serves the local `dashboard.html` against a running powermon and reloads on save, for working on the UI |
+| `dev.py` | serves the local `dashboard.html` against a running Pikneo and reloads on save, for working on the UI |
 | `macos/` | the macOS menu bar app, see [`macos/README.md`](macos/README.md) |
 | `tests/` | regression tests: `python3 -m unittest discover -s tests`, standard library only |
 | `docs/` | `api.md` (the generated API reference), `dashboard.png` (the screenshot above) and `macos-menubar-app.md` (the menu bar app spec) |

@@ -31,15 +31,15 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import powermon  # noqa: E402
-from powermon import (  # noqa: E402
-    RUN_FIELDS, Handler, HttpMeter, PowermonServer, Store, Tariff, add_key, build_demo,
+import pikneo  # noqa: E402
+from pikneo import (  # noqa: E402
+    RUN_FIELDS, Handler, HttpMeter, PikneoServer, Store, Tariff, add_key, build_demo,
     fetch_peer_now, hash_token, now_payload, peer_summary, read_capped, redact_contract,
     runs_csv, wrap_tls)
 
-_loader = importlib.machinery.SourceFileLoader("pwr", str(ROOT / "pwr"))
-pwr = importlib.util.module_from_spec(importlib.util.spec_from_loader("pwr", _loader))
-_loader.exec_module(pwr)
+_loader = importlib.machinery.SourceFileLoader("pik", str(ROOT / "pik"))
+pik = importlib.util.module_from_spec(importlib.util.spec_from_loader("pik", _loader))
+_loader.exec_module(pik)
 
 STATE = ("monitor", "store", "cfg", "cfg_path", "keys", "trusted_proxies", "throttle", "tls",
          "peers")
@@ -67,7 +67,7 @@ def raw(port, data: bytes, timeout=5.0) -> bytes:
 
 class Demo(unittest.TestCase):
     """The demo daemon behind the real server class, on loopback."""
-    server_class = PowermonServer
+    server_class = PikneoServer
 
     @classmethod
     def setUpClass(cls):
@@ -106,7 +106,7 @@ class DnsRebindingReadTests(Demo):
     def test_a_foreign_host_gets_nothing_through_the_loopback_exemption(self):
         for path in ("/api/now", "/api/runs?format=csv", "/metrics", "/api/peers", "/"):
             for host in ("evil.example", "evil.example:8787", "localhost.evil.example",
-                         powermon.this_host_names().pop() + ".evil.example"):
+                         pikneo.this_host_names().pop() + ".evil.example"):
                 with self.subTest(path=path, host=host):
                     status, _, body = request(self.base + path, {"Host": host})
                     self.assertEqual(status, 403)
@@ -124,9 +124,9 @@ class DnsRebindingReadTests(Demo):
     def test_a_key_still_opens_it_under_any_name(self):
         Handler.keys = [{"name": "k", "scope": "read", "hash": hash_token("secret")}]
         self.assertEqual(request(self.base + "/api/now", {"Host": "power.example.com",
-                                                         "X-Powermon-Token": "secret"})[0], 200)
+                                                         "X-Pikneo-Token": "secret"})[0], 200)
         self.assertEqual(request(self.base + "/api/now", {"Host": "power.example.com",
-                                                         "X-Powermon-Token": "nope"})[0], 403)
+                                                         "X-Pikneo-Token": "nope"})[0], 403)
 
 
 class HeaderTests(Demo):
@@ -162,15 +162,15 @@ class LoggingTests(Demo):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(request(self.base + "/api/now?token=near-miss-of-the-real-one")[0], 401)
-            with mock.patch.object(powermon, "now_payload", side_effect=RuntimeError("x")):
+            with mock.patch.object(pikneo, "now_payload", side_effect=RuntimeError("x")):
                 self.assertEqual(request(self.base + "/api/now?token=secret")[0], 500)
         self.assertNotIn("near-miss", err.getvalue())
         self.assertNotIn("token=secret", err.getvalue())
         self.assertIn("/api/now", err.getvalue())
 
     def test_a_500_does_not_hand_the_exception_to_the_client(self):
-        with mock.patch.object(powermon, "now_payload",
-                               side_effect=OSError("/home/someone/powermon/secret.db")), \
+        with mock.patch.object(pikneo, "now_payload",
+                               side_effect=OSError("/home/someone/pikneo/secret.db")), \
                 contextlib.redirect_stderr(io.StringIO()):
             status, _, body = request(self.base + "/api/now")
         self.assertEqual(status, 500)
@@ -202,7 +202,7 @@ class SlowClientTests(unittest.TestCase):
         class Quick(Handler):
             timeout = 2
 
-        class Small(PowermonServer):
+        class Small(PikneoServer):
             MAX_CONNECTIONS = 2
         port = self.serve(Small(("127.0.0.1", 0), Quick))
         idle = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
@@ -226,7 +226,7 @@ class SlowClientTests(unittest.TestCase):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-keyout", str(key), "-out", str(cert), "-subj", "/CN=localhost"],
                        check=True, capture_output=True)
-        server = PowermonServer(("127.0.0.1", 0), Handler)
+        server = PikneoServer(("127.0.0.1", 0), Handler)
         wrap_tls(server, str(cert), str(key))
         port = self.serve(server)
         silent = socket.create_connection(("127.0.0.1", port))   # no handshake, ever
@@ -259,7 +259,7 @@ class RedactorSpeedTests(unittest.TestCase):
         def run(cmd, **kw):
             seen.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, b"Arbeitspreis 32,50 ct/kWh brutto", b"")
-        powermon.extract_pdf_text(b"%PDF-1.4", which=lambda n: "/usr/bin/" + n, run=run)
+        pikneo.extract_pdf_text(b"%PDF-1.4", which=lambda n: "/usr/bin/" + n, run=run)
         self.assertEqual(seen[0][seen[0].index("-l") + 1], "100")
 
 
@@ -322,7 +322,7 @@ class RedirectTests(unittest.TestCase):
 
         class Target(BaseHTTPRequestHandler):
             def do_GET(self):
-                seen.append(self.headers.get("X-Powermon-Token"))
+                seen.append(self.headers.get("X-Pikneo-Token"))
                 body = json.dumps({"power": {"total_w": 100}}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -403,7 +403,7 @@ class FileModeTests(unittest.TestCase):
         self.assertLess(install.index("os.umask(0o077)"), install.index("src.backup(dst)"))
         entry = (ROOT / "docker-entrypoint.sh").read_text()
         self.assertLess(entry.index("umask 077"), entry.index('> "$CONFIG.tmp"'))
-        self.assertIn("UMask=0077", (ROOT / "systemd" / "powermon.service").read_text())
+        self.assertIn("UMask=0077", (ROOT / "systemd" / "pikneo.service").read_text())
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash is not installed")
@@ -414,14 +414,14 @@ class UninstallPurgeTests(unittest.TestCase):
         app, home, stub = tmp / "app", tmp / "home", tmp / "bin"
         for d in (app, home, stub):
             d.mkdir()
-        for name in ("uninstall.sh", "powermon.py"):
+        for name in ("uninstall.sh", "pikneo.py"):
             shutil.copy(ROOT / name, app / name)
         # A systemctl that does nothing, so no real user service is touched.
         (stub / "systemctl").write_text("#!/bin/sh\nexit 1\n")
         (stub / "systemctl").chmod(0o755)
-        data = ["powermon.db", "powermon.db-wal", "powermon.db.bak-20260101-000000",
-                "powermon.db.corrupt-20260101-000000", "powermon.db.corrupt-20260101-000000-wal",
-                "powermon.db.before-restore-20260101-000000", "settings.json"]
+        data = ["pikneo.db", "pikneo.db-wal", "pikneo.db.bak-20260101-000000",
+                "pikneo.db.corrupt-20260101-000000", "pikneo.db.corrupt-20260101-000000-wal",
+                "pikneo.db.before-restore-20260101-000000", "settings.json"]
         for name in data:
             (app / name).write_text("x")
         env = {"HOME": str(home), "USER": "nobody",
@@ -429,7 +429,7 @@ class UninstallPurgeTests(unittest.TestCase):
         subprocess.run(["bash", str(app / "uninstall.sh"), "--purge"], env=env, check=True,
                        capture_output=True, timeout=60)
         self.assertEqual([n for n in data if (app / n).exists()], [])
-        self.assertTrue((app / "powermon.py").exists())
+        self.assertTrue((app / "pikneo.py").exists())
 
 
 class TariffValidityTests(unittest.TestCase):
@@ -504,7 +504,7 @@ class TariffValidityTests(unittest.TestCase):
 
 
 class TerminalTests(unittest.TestCase):
-    """Server text printed by pwr must not drive the terminal."""
+    """Server text printed by pikneo must not drive the terminal."""
 
     def test_escape_sequences_from_the_server_are_stripped(self):
         tmp = tempfile.TemporaryDirectory()
@@ -516,12 +516,12 @@ class TerminalTests(unittest.TestCase):
         d = now_payload(monitor, monitor.store, monitor.cfg)
         d["meta"]["host"] = "box\x1b]0;owned\x07\x1b[2J\x9b31m"
         d["meta"]["symbol"] = "\x1b[5m€"
-        text = pwr.render(d, None, 64, d["ts"])
+        text = pik.render(d, None, 64, d["ts"])
         self.assertNotIn("\x1b", text)
         self.assertNotIn("\x07", text)
         self.assertNotIn("\x9b", text)
         self.assertIn("box]0;owned", text)
-        self.assertEqual(pwr.paint([("plain", "a\x1bb\tc")], None), "ab\tc")
+        self.assertEqual(pik.paint([("plain", "a\x1bb\tc")], None), "ab\tc")
 
     def test_a_quarter_hour_market_prints_hourly_rows_unless_full(self):
         now = 1_800_000_000.0 - 1_800_000_000.0 % 3600
@@ -531,12 +531,12 @@ class TerminalTests(unittest.TestCase):
              "known_until": now + 86400, "current_rate": 0.1, "fallback": False, "segments": segs,
              "min": {"rate": 0.1, "start": now}, "max": {"rate": 0.16, "start": now + 5400}}
         rows = lambda text: [line for line in text.splitlines() if "–" in line]  # noqa: E731
-        hourly = rows(pwr.render_prices(d, None, 64))
+        hourly = rows(pik.render_prices(d, None, 64))
         self.assertEqual(len(hourly), 24)
         self.assertIn(f"€{(0.10 + 0.11 + 0.12 + 0.13) / 4:.3f}", hourly[0])   # the hour's mean
-        self.assertEqual(len(rows(pwr.render_prices(d, None, 64, full=True))), 96)
+        self.assertEqual(len(rows(pik.render_prices(d, None, 64, full=True))), 96)
         d["segments"] = segs[:20]
-        self.assertEqual(len(rows(pwr.render_prices(d, None, 64))), 20)      # few: as they are
+        self.assertEqual(len(rows(pik.render_prices(d, None, 64))), 20)      # few: as they are
 
 
 if __name__ == "__main__":

@@ -1,12 +1,12 @@
 [Unit]
-Description=powermon - power, resource and cost monitor
-Documentation=file:///home/marzmesas/powermon/README.md
+Description=Pikneo - power, resource and cost monitor
+Documentation=file:///home/marzmesas/pikneo/README.md
 After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/marzmesas/powermon
-ExecStart=/usr/bin/python3 /home/marzmesas/powermon/powermon.py /home/marzmesas/powermon/config.toml
+WorkingDirectory=/home/marzmesas/pikneo
+ExecStart=/usr/bin/python3 /home/marzmesas/pikneo/pikneo.py /home/marzmesas/pikneo/config.toml
 Restart=always
 RestartSec=5
 # The sampler must not compete with training jobs.

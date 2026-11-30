@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import (  # noqa: E402
+from pikneo import (  # noqa: E402
     Handler, Monitor, build_policies, change_settings, host_is_local, load_config,
     parse_settings_body, settings_path, settings_payload, write_refusal,
 )
@@ -136,7 +136,7 @@ class PayloadTests(Dir):
         self.assertFalse(settings_payload(self.cfg, self.cfg_path, True)["editable"])
 
 
-GOOD = {"Content-Type": "application/json", "X-Powermon-Write": "1",
+GOOD = {"Content-Type": "application/json", "X-Pikneo-Write": "1",
         "Host": "127.0.0.1:8787", "Content-Length": "20"}
 
 
@@ -152,7 +152,7 @@ class WriteGuardTests(unittest.TestCase):
         self.assertIsNone(refusal(method="DELETE", **{"Content-Length": None}))
 
     def test_missing_custom_header(self):
-        self.assertEqual(refusal(**{"X-Powermon-Write": None})[0], 403)
+        self.assertEqual(refusal(**{"X-Pikneo-Write": None})[0], 403)
 
     def test_wrong_content_type(self):
         for ctype in (None, "text/plain", "application/x-www-form-urlencoded",
@@ -227,7 +227,7 @@ class SocketTests(Dir):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         base = f"http://127.0.0.1:{server.server_address[1]}/api/settings"
-        write = {"Content-Type": "application/json", "X-Powermon-Write": "1"}
+        write = {"Content-Type": "application/json", "X-Pikneo-Write": "1"}
 
         def call(method, url=base, body=None, headers=write):
             req = urllib.request.Request(url, method=method, headers=headers,

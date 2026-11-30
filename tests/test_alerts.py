@@ -14,7 +14,7 @@ from datetime import datetime  # noqa: E402
 
 import time  # noqa: E402
 
-from powermon import (BudgetAlert, IdleAlert, Notifier, Store,  # noqa: E402
+from pikneo import (BudgetAlert, IdleAlert, Notifier, Store,  # noqa: E402
                       ThresholdAlert, hour_floor)
 
 
@@ -90,7 +90,7 @@ class TopProcessTests(unittest.TestCase):
     def test_names_the_process_that_used_the_most_cpu_in_the_window(self):
         import os
         import tempfile
-        from powermon import top_cpu_process
+        from pikneo import top_cpu_process
 
         def stat(pid, name, ticks):
             folder = Path(tmp) / str(pid)
@@ -133,7 +133,7 @@ class NotifierTests(unittest.TestCase):
         n.push("disk", "box disk 91 %", " full ", "default", "warning")
         (url, payload), = hook
         self.assertEqual(url, "https://hooks.example/x")
-        self.assertEqual(payload, {"title": "powermon: box disk 91 %", "message": "full",
+        self.assertEqual(payload, {"title": "Pikneo: box disk 91 %", "message": "full",
                                    "priority": "default", "tags": "warning",
                                    "host": n.host, "kind": "disk"})
 
@@ -152,10 +152,10 @@ class NotifierTests(unittest.TestCase):
 
     def test_webhook_failure_is_dropped(self):
         from unittest import mock
-        import powermon
+        import pikneo
         import time
-        with mock.patch.object(powermon.urllib.request, "urlopen", side_effect=OSError("down")):
-            powermon.webhook_send("https://hooks.example/x", {"a": 1})   # must not raise
+        with mock.patch.object(pikneo.urllib.request, "urlopen", side_effect=OSError("down")):
+            pikneo.webhook_send("https://hooks.example/x", {"a": 1})   # must not raise
             time.sleep(0.1)
 
 
@@ -371,7 +371,7 @@ class SelfTuningTests(unittest.TestCase):
         self.assertEqual(naive.learned(later)[0], 27)
 
     def test_the_learned_level_survives_a_settings_change(self):
-        from powermon import DEFAULTS, Monitor, build_policies
+        from pikneo import DEFAULTS, Monitor, build_policies
         self.idle_hours(24, 100.0)
         cfg = {k: dict(v) for k, v in DEFAULTS.items()}
         cfg["alerts"].update(idle_auto=True)
@@ -401,7 +401,7 @@ class SelfTuningTests(unittest.TestCase):
         self.assertEqual(off.observe(self.t0, 500, False)["threshold_w"], None)
 
     def test_now_payload_fields_in_each_state(self):
-        from powermon import build_demo
+        from pikneo import build_demo
         with tempfile.TemporaryDirectory() as tmp:
             monitor = build_demo(Path(tmp))
             alert = monitor.latest["alert"]

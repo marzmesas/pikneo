@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import CpuReader, aggregate_gpus  # noqa: E402
+from pikneo import CpuReader, aggregate_gpus  # noqa: E402
 
 
 def device(index, power, name="NVIDIA GeForce RTX 3090", **overrides):

@@ -1,25 +1,32 @@
 import XCTest
-@testable import Powermon
+@testable import Pikneo
 
 final class PairingLinkTests: XCTestCase {
     private func parse(_ s: String) -> Result<PairingLink, PairingError> {
         PairingParser.parse(URL(string: s)!)
     }
     private func link(url: String, token: String? = nil) -> String {
-        var c = URLComponents(string: "powermon://pair")!
+        var c = URLComponents(string: "pikneo://pair")!
         c.queryItems = [URLQueryItem(name: "url", value: url)]
             + (token.map { [URLQueryItem(name: "token", value: $0)] } ?? [])
         // URLComponents leaves ":" "/" "=" unescaped in values; escape them fully.
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
         let enc = { (v: String) in v.addingPercentEncoding(withAllowedCharacters: allowed)! }
-        return "powermon://pair?url=\(enc(url))" + (token.map { "&token=\(enc($0))" } ?? "")
+        return "pikneo://pair?url=\(enc(url))" + (token.map { "&token=\(enc($0))" } ?? "")
     }
 
     func testValidWithAndWithoutToken() throws {
+        XCTAssertEqual(try parse("pikneo://pair?url=http%3A%2F%2Fbox%3A8787&token=abc").get(),
+                       PairingLink(serverURL: "http://box:8787", token: "abc"))
+        XCTAssertEqual(try parse("pikneo://pair?url=http%3A%2F%2Fbox%3A8787%2F").get(),
+                       PairingLink(serverURL: "http://box:8787", token: nil))
+    }
+
+    func testOldSchemeFromBeforeTheRenameIsAccepted() throws {
         XCTAssertEqual(try parse("powermon://pair?url=http%3A%2F%2Fbox%3A8787&token=abc").get(),
                        PairingLink(serverURL: "http://box:8787", token: "abc"))
-        XCTAssertEqual(try parse("powermon://pair?url=http%3A%2F%2Fbox%3A8787%2F").get(),
-                       PairingLink(serverURL: "http://box:8787", token: nil))
+        XCTAssertEqual(try parse("PIKNEO://pair?url=http%3A%2F%2Fbox").get().serverURL, "http://box")
+        XCTAssertEqual(parse("other://pair?url=http%3A%2F%2Fbox"), .failure(.wrongScheme))
     }
 
     func testRoundTripPortPathAndTokenChars() throws {
@@ -29,8 +36,8 @@ final class PairingLinkTests: XCTestCase {
 
     func testRejections() {
         XCTAssertEqual(parse("http://pair?url=http%3A%2F%2Fbox"), .failure(.wrongScheme))
-        XCTAssertEqual(parse("powermon://connect?url=http%3A%2F%2Fbox"), .failure(.wrongHost))
-        XCTAssertEqual(parse("powermon://pair?token=abc"), .failure(.missingURL))
+        XCTAssertEqual(parse("pikneo://connect?url=http%3A%2F%2Fbox"), .failure(.wrongHost))
+        XCTAssertEqual(parse("pikneo://pair?token=abc"), .failure(.missingURL))
         for bad in ["javascript:alert(1)", "file:///etc/passwd", "ftp://box",
                     "http://user:pw@box:8787", "http://box#frag", "http:///nohost"] {
             guard case .failure(.badURL) = parse(link(url: bad)) else {
@@ -40,12 +47,12 @@ final class PairingLinkTests: XCTestCase {
         guard case .failure(.badToken) = parse(link(url: "http://box", token: String(repeating: "a", count: 300))),
               case .failure(.badToken) = parse(link(url: "http://box", token: "a b")),
               case .failure(.badToken) = parse(link(url: "http://box", token: "a\tb")),
-              case .failure(.badToken) = parse("powermon://pair?url=http%3A%2F%2Fbox&token=")
+              case .failure(.badToken) = parse("pikneo://pair?url=http%3A%2F%2Fbox&token=")
         else { return XCTFail("bad token accepted") }
     }
 
     func testUnknownParametersIgnored() throws {
-        XCTAssertEqual(try parse("powermon://pair?x=1&url=http%3A%2F%2Fbox&y=2").get().serverURL, "http://box")
+        XCTAssertEqual(try parse("pikneo://pair?x=1&url=http%3A%2F%2Fbox&y=2").get().serverURL, "http://box")
     }
 
     func testPromptFirstTime() {

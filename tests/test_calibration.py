@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import (  # noqa: E402
+from pikneo import (  # noqa: E402
     Handler, build_demo, calibrate, change_settings, hash_token, parse_settings_body,
     hour_floor, settings_path,
 )
@@ -160,7 +160,7 @@ class RouteTests(Demo):
         super().tearDown()
 
     def call(self, method, path, body=None, headers=None):
-        h = {"Content-Type": "application/json", "X-Powermon-Write": "1", **(headers or {})}
+        h = {"Content-Type": "application/json", "X-Pikneo-Write": "1", **(headers or {})}
         req = urllib.request.Request(self.base + path, method=method, headers=h,
                                      data=json.dumps(body).encode() if body is not None else None)
         try:
@@ -209,7 +209,7 @@ class RouteTests(Demo):
     def test_read_scope_cannot_post_but_can_read(self):
         self.cfg["server"]["require_token_always"] = True   # loopback is otherwise exempt
         Handler.keys = [{"name": "viewer", "scope": "read", "hash": hash_token("rt")}]
-        token = {"X-Powermon-Token": "rt"}
+        token = {"X-Pikneo-Token": "rt"}
         self.assertEqual(self.call("GET", "/api/calibration", headers=token)[0], 200)
         status, out = self.call("POST", "/api/calibration", {"idle": IDLE}, headers=token)
         self.assertEqual(status, 403)

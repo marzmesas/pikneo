@@ -42,6 +42,8 @@ func loadToken(for url: URL, legacyOrigin: String?, store: TokenStore) -> String
 /// plist, never logged. Keyed by origin (see `Origin`) so a token is never
 /// offered to another service on the same host.
 enum KeychainStore {
+    // Still the name from before the rename to Pikneo, like the bundle
+    // identifier: changing it would orphan every token already stored.
     private static let service = "com.marzmesas.powermon"
 
     private static func query(account: String) -> [String: Any] {

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<title>powermon</title>
+<title>Pikneo</title>
 <link rel="icon" id="favicon" href="data:,">
 <!-- Add to Home Screen. Relative URLs, so a reverse proxy's path prefix keeps working. -->
 <link rel="manifest" href="manifest.webmanifest">
@@ -14,7 +14,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="powermon">
+<meta name="apple-mobile-web-app-title" content="Pikneo">
 <style>
   /* ================================================================ tokens
      Colour means one thing each, everywhere:
@@ -532,10 +532,10 @@
     <!-- The Watcher, from the app icon: its eye is a meter whose needle follows the load. -->
     <!-- The Watcher, shape for shape and colour for colour as macos/Tools/make-icon.swift draws it. -->
     <svg class="mascot" id="mascot" viewBox="15 1 70 93" aria-hidden="true"><defs><linearGradient id="wg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4BE0A6"/><stop offset="1" stop-color="#16936A"/></linearGradient></defs><polygon fill="#FAB219" points="51.8,3.8 42.2,18.2 48.5,18.2 47.6,30.2 57.8,15.2 51.5,15.2"/><ellipse fill="#0F6E4F" cx="37" cy="87.5" rx="8" ry="4.5"/><ellipse fill="#0F6E4F" cx="63" cy="87.5" rx="8" ry="4.5"/><circle fill="url(#wg)" cx="50" cy="57" r="31"/><circle fill="#FFFFFF" cx="50" cy="53" r="20.5"/><g fill="none" stroke-width="4" stroke-linecap="round"><path stroke="#D3DAE5" d="M37.01 60.5 A15 15 0 1 1 62.99 60.5"/><path stroke="#1BAF7A" d="M37.01 60.5 A15 15 0 0 1 48.69 38.06"/><path stroke="#FAB219" stroke-linecap="butt" d="M48.69 38.06 A15 15 0 0 1 58.6 40.71"/></g><line stroke="#0D1118" stroke-width="3" stroke-linecap="round" x1="50" y1="53" x2="58.6" y2="40.71"/><circle fill="#0D1118" cx="50" cy="53" r="8"/><circle fill="#FFFFFF" cx="47.5" cy="50" r="2.4"/><path fill="none" stroke="#0A4A35" stroke-width="2.4" stroke-linecap="round" d="M46.24 79.87 A4 4 0 0 0 53.76 79.87"/></svg>
-    <h1 class="wordmark">powermon</h1>
+    <h1 class="wordmark">pikneo</h1>
   </div>
   <span class="chip" id="state-chip" role="status" aria-label="State: connecting">Connecting</span>
-  <span class="chip sm s-alert" id="demo-badge" title="Synthetic data from powermon --demo" hidden>DEMO DATA</span>
+  <span class="chip sm s-alert" id="demo-badge" title="Synthetic data from pikneo --demo" hidden>DEMO DATA</span>
   <span class="host" id="host">-</span>
   <span class="spacer"></span>
   <span class="pill" id="cpu-src" title="How CPU power is obtained"></span>
@@ -586,13 +586,13 @@
           <summary>Read it from your contract</summary>
           <div id="ct-off" hidden>
             <p class="hint">A language model can read the prices out of your contract, but none is set up on this machine.
-              Add this to config.toml with your provider's values and restart powermon:</p>
+              Add this to config.toml with your provider's values and restart Pikneo:</p>
             <pre class="ct-snip">[llm]
 base_url = "https://provider.example/v1"
 api_key = "..."
 model = "model-id"</pre>
           </div>
-          <p class="hint">The PDF is uploaded to the powermon server, read there and not stored; it never goes to the model. You see the text, and decide what goes to the model.</p>
+          <p class="hint">The PDF is uploaded to the Pikneo server, read there and not stored; it never goes to the model. You see the text, and decide what goes to the model.</p>
           <div class="ct-row">
             <label class="sr-only" for="ct-file">Contract PDF</label>
             <input id="ct-file" type="file" accept="application/pdf">
@@ -671,7 +671,7 @@ model = "model-id"</pre>
       <p class="hint pane-intro">Empty or 0 turns each one off.</p>
       <div class="lead" id="alerts-lead" hidden>
         <p class="lead-title">Recommended first alert</p>
-        <p class="hint">Let powermon learn what the machine draws when it does nothing, and tell you when it draws more. It needs somewhere to send the message: an ntfy topic URL (the ntfy app on a phone subscribes to a topic).</p>
+        <p class="hint">Let Pikneo learn what the machine draws when it does nothing, and tell you when it draws more. It needs somewhere to send the message: an ntfy topic URL (the ntfy app on a phone subscribes to a topic).</p>
         <div class="lead-row">
           <button type="button" class="primary" id="lead-idle">Learn the idle level, then paste a topic URL</button>
           <button type="button" id="lead-test">Send a test notification</button>
@@ -890,7 +890,7 @@ model = "model-id"</pre>
   <div class="table-scroll hidden" id="tbl7"></div>
   <div class="plan-cmd">
     <span class="lbl" id="plan-cmd-label">To start it then</span>
-    <code id="plan-cmd" aria-labelledby="plan-cmd-label">pwr run --when-cheap -- &lt;command&gt;</code>
+    <code id="plan-cmd" aria-labelledby="plan-cmd-label">pikneo run --when-cheap -- &lt;command&gt;</code>
     <button id="plan-copy">Copy</button>
   </div>
 </section>
@@ -1019,6 +1019,16 @@ model = "model-id"</pre>
 "use strict";
 const SVG = "http://www.w3.org/2000/svg";
 const $ = (id) => document.getElementById(id);
+
+/* COMPATIBILITY: storage keys from before the rename to Pikneo, moved over once
+   when the new key is absent. Can be removed in a later release. */
+try {
+  for (const k of ["theme", "plan"]) {
+    const old = localStorage.getItem("powermon-" + k);
+    if (old !== null && localStorage.getItem("pikneo-" + k) === null) localStorage.setItem("pikneo-" + k, old);
+    localStorage.removeItem("powermon-" + k);
+  }
+} catch (e) { /* no storage */ }
 
 /* ---------------------------------------------------------------- formatting */
 const fmt = {
@@ -1374,9 +1384,9 @@ function speak(st) {
   const d = NOW;
   if (st === "unreach") {
     if (transportIssue && transportIssue.status === 401) {
-      put("Not authorised to read this powermon, so nothing on this page is current."); return;
+      put("Not authorised to read this Pikneo, so nothing on this page is current."); return;
     }
-    if (!lastOk) { put("No reading has arrived yet. Powermon is not answering."); return; }
+    if (!lastOk) { put("No reading has arrived yet. Pikneo is not answering."); return; }
     const s = (Date.now() - lastOk) / 1000;
     const m = Math.round(s / 60);
     put(`No reading for ${s < 90 ? Math.round(s) + " seconds" : m + " minute" + (m === 1 ? "" : "s")}. `
@@ -1912,7 +1922,7 @@ function renderHistory(S) {
    where the cheapest window is. This only draws it and says it. Hidden while
    the price does not vary, and on an older daemon that has no such routes. */
 let PRICES = null, PLAN = null, planTimer = 0;
-const PLAN_KEY = "powermon-plan";
+const PLAN_KEY = "pikneo-plan";
 const planDay = (ts) => {
   const d = new Date(ts * 1000), today = new Date();
   const days = Math.round((new Date(d).setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000);
@@ -1961,7 +1971,7 @@ function renderPlan() {
   card.classList.toggle("hidden", !(P && P.varies));
   if (!P || !P.varies) return;
   const h = planHours(), w = planWatts();
-  $("plan-cmd").textContent = "pwr run --when-cheap"
+  $("plan-cmd").textContent = "pikneo run --when-cheap"
     + (planValid(h, w) ? ` --hours ${h} --watts ${w}` : "") + " -- <command>";
   // The sentence: what starting now costs, and whether waiting is worth it.
   const box = $("plan-say");
@@ -2127,7 +2137,7 @@ function describeFailure(status) {
     return { level: "error", status, message: `The server returned HTTP ${status}. `
              + "The figures below are the last good reading." };
   }
-  return { level: "error", message: "Cannot reach powermon. The figures below "
+  return { level: "error", message: "Cannot reach Pikneo. The figures below "
            + "are the last good reading." };
 }
 
@@ -2222,7 +2232,7 @@ function editRun(r, cell) {
     try {
       const resp = await fetch("api/runs/" + r.id, {
         method: "POST", cache: "no-store",
-        headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" },
+        headers: { "Content-Type": "application/json", "X-Pikneo-Write": "1" },
         body: JSON.stringify({ label: lab.value, tags: tg.value }),
       });
       const j = await resp.json().catch(() => ({}));
@@ -2232,7 +2242,7 @@ function editRun(r, cell) {
       RF.editing = null;
       if (SERIES) renderHistory(SERIES);
       loadRunView().catch(renderRuns);
-    } catch (x) { err.textContent = "Cannot reach powermon."; }
+    } catch (x) { err.textContent = "Cannot reach Pikneo."; }
   });
   lab.focus();
 }
@@ -2567,7 +2577,7 @@ async function writeSettings(method, body, key) {
       method, cache: "no-store", body: body ? JSON.stringify(body) : undefined,
       // Both headers are required by the server: they force a CORS preflight,
       // which is what keeps other web pages from changing settings.
-      headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" },
+      headers: { "Content-Type": "application/json", "X-Pikneo-Write": "1" },
     });
     const p = await r.json().catch(() => ({}));
     if (r.status === 403) { setReadOnly("Read-only: " + (p.error || "the server refused the change.")); return false; }
@@ -2576,7 +2586,7 @@ async function writeSettings(method, body, key) {
     tickNow();
     return true;
   } catch (e) {
-    $("set-err").textContent = "Cannot reach powermon.";
+    $("set-err").textContent = "Cannot reach Pikneo.";
     return false;
   }
 }
@@ -2611,7 +2621,7 @@ async function openSettings(tabId) {
   } catch (e) {
     // 404 only happens when this page is newer than the daemon behind it.
     const why = e.status === 404
-      ? { level: "warn", title: "Settings", message: "This powermon is older than "
+      ? { level: "warn", title: "Settings", message: "This Pikneo is older than "
           + "this page and has no settings yet. Update it and restart the service." }
       : describeFailure(e.status);
     renderBanners([why, ...bannerItems(NOW)]);
@@ -2634,10 +2644,10 @@ $("digest-test").addEventListener("click", async () => {
   try {
     // Same two headers as a settings write: they force a CORS preflight.
     const r = await fetch("api/digest/test", { method: "POST", cache: "no-store", body: "{}",
-      headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" } });
+      headers: { "Content-Type": "application/json", "X-Pikneo-Write": "1" } });
     const p = await r.json().catch(() => ({}));
     out.textContent = r.ok ? `Sent: ${p.title}` : (p.error || `The server returned HTTP ${r.status}.`);
-  } catch (e) { out.textContent = "Cannot reach powermon."; }
+  } catch (e) { out.textContent = "Cannot reach Pikneo."; }
 });
 $("set-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -2772,11 +2782,11 @@ $("lead-test").addEventListener("click", async () => {
   try {
     // Same two headers as a settings write: they force a CORS preflight.
     const r = await fetch("api/alerts/test", { method: "POST", cache: "no-store", body: "{}",
-      headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" } });
+      headers: { "Content-Type": "application/json", "X-Pikneo-Write": "1" } });
     const p = await r.json().catch(() => ({}));
     out.textContent = r.ok ? "Sent. It should arrive in a moment."
       : (p.error || `The server returned HTTP ${r.status}.`);
-  } catch (e) { out.textContent = "Cannot reach powermon."; }
+  } catch (e) { out.textContent = "Cannot reach Pikneo."; }
 });
 
 /* ---------------------------------------------------------------- connect a device
@@ -2836,8 +2846,8 @@ async function openConnect() {
 
   const mac = conSection(body, "The Mac app");
   if (paired) {
-    const a = hel("a", "btn primary", mac, "Open in the Powermon app");
-    a.href = `powermon://pair?url=${encodeURIComponent(base)}` + (token ? `&token=${encodeURIComponent(token)}` : "");
+    const a = hel("a", "btn primary", mac, "Open in the Pikneo app");
+    a.href = `pikneo://pair?url=${encodeURIComponent(base)}` + (token ? `&token=${encodeURIComponent(token)}` : "");
     hel("p", "hint", mac, "The app will ask you to confirm.").style.marginTop = "8px";
   } else {
     hel("p", "hint", mac, "Enter these in the app's Settings.");
@@ -2846,7 +2856,7 @@ async function openConnect() {
   if (token) conRow(mac, "Token", token, "con-token");
   else hel("p", "hint", mac, paired
     ? "This page was opened without a token (local access), so the link carries the address only. A device elsewhere needs a key."
-    : "The token is server.token in config.toml, or a key made with powermon.py --add-key NAME.");
+    : "The token is server.token in config.toml, or a key made with pikneo.py --add-key NAME.");
 
   const ph = conSection(body, "A phone");
   hel("p", "hint", ph, local
@@ -2856,9 +2866,9 @@ async function openConnect() {
 
   const tm = conSection(body, "The terminal");
   hel("p", "hint", tm, "Over ssh: no token and no open port.");
-  conRow(tm, "Command over ssh", `pwr --host ${meta.host || "<host>"}`, "con-ssh");
+  conRow(tm, "Command over ssh", `pikneo --host ${meta.host || "<host>"}`, "con-ssh");
   hel("p", "hint", tm, "Over the network:");
-  conRow(tm, "Command over the network", `POWERMON_TOKEN=${token || "<token>"} pwr --url ${local ? elsewhere : base}`, "con-net");
+  conRow(tm, "Command over the network", `PIKNEO_TOKEN=${token || "<token>"} pikneo --url ${local ? elsewhere : base}`, "con-net");
   conDlg.showModal();
 }
 conDlg.addEventListener("close", () => { $("con-body").textContent = ""; });
@@ -2893,7 +2903,7 @@ async function calCompute(note) {
     const r = await fetch("api/calibration", {
       method: "POST", cache: "no-store",
       body: JSON.stringify({ idle: CAL.idle, load: CAL.load, cpu_source: CAL.src }),
-      headers: { "Content-Type": "application/json", "X-Powermon-Write": "1" },
+      headers: { "Content-Type": "application/json", "X-Pikneo-Write": "1" },
     });
     const p = await r.json().catch(() => ({}));
     if (!r.ok) { note(p.error || `The server returned HTTP ${r.status}.`); return; }
@@ -2905,7 +2915,7 @@ async function calCompute(note) {
     const ul = $("cal-warn");
     ul.textContent = "";
     p.warnings.forEach((w) => hel("li", null, ul, w));
-  } catch (e) { note("Cannot reach powermon."); }
+  } catch (e) { note("Cannot reach Pikneo."); }
 }
 async function calTake(which) {
   const out = $(`cal-${which}-out`), typed = parseFloat($(`cal-${which}-w`).value);
@@ -2970,7 +2980,7 @@ function ctClear() {
 async function ctPost(path, body, ctype) {
   // Same two headers as a settings write: they force a CORS preflight.
   const r = await fetch(path, { method: "POST", cache: "no-store", body,
-    headers: { "Content-Type": ctype, "X-Powermon-Write": "1" } });
+    headers: { "Content-Type": ctype, "X-Pikneo-Write": "1" } });
   const p = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(p.error || `The server returned HTTP ${r.status}.`);
   return p;
@@ -2980,7 +2990,7 @@ async function ctBusy(button, label, work) {
   button.disabled = true;
   $("ct-status").textContent = label;
   try { await work(); }
-  catch (e) { $("ct-err").textContent = e instanceof TypeError ? "Cannot reach powermon." : e.message; }
+  catch (e) { $("ct-err").textContent = e instanceof TypeError ? "Cannot reach Pikneo." : e.message; }
   finally { button.disabled = false; if ($("ct-status").textContent === label) $("ct-status").textContent = ""; }
 }
 const CT_NAMES = { iban: ["IBAN", "IBANs"], bic: ["BIC", "BICs"], email: ["e-mail address", "e-mail addresses"],
@@ -3055,11 +3065,11 @@ $("theme-btn").addEventListener("click", () => {
   const dark = root.dataset.theme === "dark"
     || (!root.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
   root.dataset.theme = dark ? "light" : "dark";
-  try { localStorage.setItem("powermon-theme", root.dataset.theme); } catch (e) { /* private window */ }
+  try { localStorage.setItem("pikneo-theme", root.dataset.theme); } catch (e) { /* private window */ }
   if (SERIES) renderHistory(SERIES);
 });
 try {
-  const savedTheme = localStorage.getItem("powermon-theme");
+  const savedTheme = localStorage.getItem("pikneo-theme");
   if (savedTheme) document.documentElement.dataset.theme = savedTheme;
 } catch (e) { /* no storage: follow the system */ }
 

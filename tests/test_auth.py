@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import (  # noqa: E402
+from pikneo import (  # noqa: E402
     authorize,
     hash_token,
     effective_client,
@@ -102,7 +102,7 @@ class EffectiveClientTests(unittest.TestCase):
 
     def test_rightmost_untrusted_hop_wins_in_a_chain(self):
         trusted = parse_trusted_proxies("127.0.0.1, 10.0.0.0/8")
-        # client -> edge proxy -> local proxy -> powermon
+        # client -> edge proxy -> local proxy -> pikneo
         self.assertEqual(
             effective_client("127.0.0.1", "203.0.113.7, 10.0.0.5", trusted),
             "203.0.113.7",
@@ -123,7 +123,7 @@ class EffectiveClientTests(unittest.TestCase):
 
 class AuthorizeTests(unittest.TestCase):
     def test_loopback_needs_no_token(self):
-        # Keeps `pwr` and SSH tunnels working with no configuration.
+        # Keeps `pikneo` and SSH tunnels working with no configuration.
         self.assertTrue(allowed(client="127.0.0.1", token_supplied=None,
                                 keys=keys_for()))
 

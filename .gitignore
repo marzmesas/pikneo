@@ -18,8 +18,8 @@ __pycache__/
 
 # macOS app: project.yml is the source of truth, the .xcodeproj is generated
 # by `xcodegen generate`.
-macos/PowermonMenuBar.xcodeproj/
-macos/PowermonMenuBar/Resources/Info.plist
+macos/Pikneo.xcodeproj/
+macos/Pikneo/Resources/Info.plist
 macos/build/
 macos/*.xcworkspace/
 xcuserdata/

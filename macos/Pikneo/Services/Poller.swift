@@ -82,7 +82,7 @@ final class Poller: ObservableObject {
             return
         }
 
-        let client = PowermonClient(baseURL: url, token: settings.token, session: session)
+        let client = PikneoClient(baseURL: url, token: settings.token, session: session)
         do {
             let fresh = try await client.fetchNow()
             apply(fresh)
@@ -140,7 +140,7 @@ final class Poller: ObservableObject {
     /// A corrected URL or token should take effect now, not after the backoff.
     private func observeSettingsChanges() {
         NotificationCenter.default.addObserver(
-            forName: .powermonSettingsChanged, object: nil, queue: .main
+            forName: .pikneoSettingsChanged, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }

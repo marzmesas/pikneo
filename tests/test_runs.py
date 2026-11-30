@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import (  # noqa: E402
+from pikneo import (  # noqa: E402
     RUN_FIELDS, Handler, RunTracker, Store, build_demo, edit_run, hash_token, parse_run_edit,
     runs_csv, runs_list, runs_summary, shape_run)
 
@@ -310,7 +310,7 @@ class RouteTests(unittest.TestCase):
     def setUp(self):
         Handler.keys = []
 
-    GOOD = {"Content-Type": "application/json", "X-Powermon-Write": "1"}
+    GOOD = {"Content-Type": "application/json", "X-Pikneo-Write": "1"}
 
     def call(self, method, path, body=None, headers=None, raw=None):
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
@@ -351,8 +351,8 @@ class RouteTests(unittest.TestCase):
                         {"name": "a", "scope": "admin", "hash": hash_token("at")}]
         Handler.cfg["server"]["require_token_always"] = True    # loopback is otherwise exempt
         self.addCleanup(Handler.cfg["server"].pop, "require_token_always")
-        read = dict(self.GOOD, **{"X-Powermon-Token": "rt"})
-        admin = dict(self.GOOD, **{"X-Powermon-Token": "at"})
+        read = dict(self.GOOD, **{"X-Pikneo-Token": "rt"})
+        admin = dict(self.GOOD, **{"X-Pikneo-Token": "at"})
         self.assertEqual(self.call("POST", "/api/runs/1", {"label": "x"}, headers=read)[0], 403)
         self.assertEqual(self.call("POST", "/api/runs/1", {"label": "x"}, headers=admin)[0], 200)
 

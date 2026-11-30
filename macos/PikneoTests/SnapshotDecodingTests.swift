@@ -1,5 +1,5 @@
 import XCTest
-@testable import Powermon
+@testable import Pikneo
 
 final class SnapshotDecodingTests: XCTestCase {
 

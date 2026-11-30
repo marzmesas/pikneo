@@ -1,5 +1,5 @@
 import XCTest
-@testable import Powermon
+@testable import Pikneo
 
 /// Serves canned responses so the client's status handling can be tested
 /// without a server.
@@ -23,13 +23,13 @@ final class StubURLProtocol: URLProtocol {
     }
 }
 
-final class PowermonClientTests: XCTestCase {
+final class PikneoClientTests: XCTestCase {
     private let baseURL = URL(string: "http://gpu-server:8787")!
 
-    private func makeClient(token: String?) -> PowermonClient {
+    private func makeClient(token: String?) -> PikneoClient {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
-        return PowermonClient(baseURL: baseURL, token: token, session: URLSession(configuration: config))
+        return PikneoClient(baseURL: baseURL, token: token, session: URLSession(configuration: config))
     }
 
     override func setUp() {
@@ -61,6 +61,8 @@ final class PowermonClientTests: XCTestCase {
         _ = try await makeClient(token: "s3cret").fetchNow()
 
         let sent = try XCTUnwrap(StubURLProtocol.lastRequest)
+        XCTAssertEqual(sent.value(forHTTPHeaderField: "X-Pikneo-Token"), "s3cret")
+        // And under the old name, for a server not yet updated since the rename.
         XCTAssertEqual(sent.value(forHTTPHeaderField: "X-Powermon-Token"), "s3cret")
         // Never in the URL, where it would end up in logs and history.
         XCTAssertFalse(try XCTUnwrap(sent.url?.absoluteString).contains("s3cret"))
@@ -72,6 +74,7 @@ final class PowermonClientTests: XCTestCase {
         _ = try await makeClient(token: "").fetchNow()
 
         let sent = try XCTUnwrap(StubURLProtocol.lastRequest)
+        XCTAssertNil(sent.value(forHTTPHeaderField: "X-Pikneo-Token"))
         XCTAssertNil(sent.value(forHTTPHeaderField: "X-Powermon-Token"))
     }
 

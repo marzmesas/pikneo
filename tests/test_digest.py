@@ -22,8 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import powermon  # noqa: E402
-from powermon import (  # noqa: E402
+import pikneo  # noqa: E402
+from pikneo import (  # noqa: E402
     DIGEST_TEST, Digest, Handler, Notifier, Store, build_demo, build_policies, coerce_setting,
     digest_content, digest_period, load_config)
 
@@ -109,7 +109,7 @@ class ContentTests(Berlin):
     def test_known_week(self):
         period = self.known_week()
         out = digest_content(self.store, config(), period, local(2026, 11, 16, 8))
-        self.assertEqual(out["title"], "powermon weekly: €3.00 for 13.0 kWh")
+        self.assertEqual(out["title"], "Pikneo weekly: €3.00 for 13.0 kWh")
         self.assertEqual(out["lines"], [
             "Idle: 9.0 kWh, €1.80 (69 % of the energy).",
             "2 runs, 4 h 10 m. Most expensive: resnet baseline, 3 h 02 m, €0.14.",
@@ -129,7 +129,7 @@ class ContentTests(Berlin):
         period = self.known_week()
         out = digest_content(self.store, config(tariff={"mode": "none"}), period,
                              local(2026, 11, 16, 8))
-        self.assertEqual(out["title"], "powermon weekly: 13.0 kWh")
+        self.assertEqual(out["title"], "Pikneo weekly: 13.0 kWh")
         self.assertNotIn("€", " ".join(out["lines"]))
         self.assertIn("Idle: 9.0 kWh (69 % of the energy).", out["lines"])
         self.assertIn("Largest: resnet baseline, 3 h 02 m, 1.0 kWh.", " ".join(out["lines"]))
@@ -225,7 +225,7 @@ class ScheduleTests(Berlin):
         digest.observe(now, 1000.0)
         self.assertEqual(len(self.sent), 1)
         title, body = self.sent[0][1], self.sent[0][2]
-        self.assertEqual(title, "powermon weekly: €3.00 for 13.0 kWh")
+        self.assertEqual(title, "Pikneo weekly: €3.00 for 13.0 kWh")
         self.assertEqual(self.sent[0][3:], ("low", "bar_chart"))
         self.assertEqual(len(body.splitlines()), 4)
         digest.observe(now + 60, 1060.0)
@@ -356,7 +356,7 @@ class TestRouteTests(Berlin):
         return f"http://127.0.0.1:{server.server_address[1]}/api/digest/test"
 
     def post(self, url, headers=None):
-        h = {"Content-Type": "application/json", "X-Powermon-Write": "1"} if headers is None else headers
+        h = {"Content-Type": "application/json", "X-Pikneo-Write": "1"} if headers is None else headers
         req = urllib.request.Request(url, method="POST", data=b"{}", headers=h)
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
@@ -369,7 +369,7 @@ class TestRouteTests(Berlin):
         status, body = self.post(url)
         self.assertEqual(status, 200, body)
         self.assertEqual(len(self.sent), 1)
-        self.assertEqual(self.sent[0][1], "powermon weekly (test): €3.00 for 13.0 kWh")
+        self.assertEqual(self.sent[0][1], "Pikneo weekly (test): €3.00 for 13.0 kWh")
         self.assertEqual(self.store.query("SELECT * FROM digest_sent"), [])
         status, body = self.post(url)
         self.assertEqual(status, 429)
@@ -393,7 +393,7 @@ class TestRouteTests(Berlin):
     def test_without_a_channel_it_says_so(self):
         cfg = config(alerts={"digest": "weekly", "ntfy_url": ""})
         monitor = types.SimpleNamespace(demo=False, digest=self.digest(cfg))
-        self.assertEqual(powermon.digest_test(monitor, time.time(), 1.0)[0], 409)
+        self.assertEqual(pikneo.digest_test(monitor, time.time(), 1.0)[0], 409)
 
 
 class DemoTests(unittest.TestCase):
@@ -412,7 +412,7 @@ class DemoTests(unittest.TestCase):
                 monitor.sample_once()
                 self.assertEqual(len(calls), 1)
                 # ...and the API works in the demo.
-                digest = powermon.digest_payload(monitor.store, monitor.cfg, "week", time.time())
+                digest = pikneo.digest_payload(monitor.store, monitor.cfg, "week", time.time())
                 self.assertEqual(set(digest), {"title", "lines", "data"})
                 self.assertGreaterEqual(len(digest["lines"]), 3)
             finally:

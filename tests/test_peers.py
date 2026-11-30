@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import (EDITABLE, PeerPoller, parse_peers, peer_summary, peers_config,  # noqa: E402
+from pikneo import (EDITABLE, PeerPoller, parse_peers, peer_summary, peers_config,  # noqa: E402
                       peers_payload, peers_total)
 
 SECRET = "s3cr3t-token"

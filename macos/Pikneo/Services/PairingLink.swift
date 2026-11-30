@@ -1,8 +1,9 @@
 import AppKit
 import Foundation
 
-/// `powermon://pair?url=<server base URL>&token=<token>` — the link the server's
-/// dashboard offers. Parsing and the confirmation text are pure so they can be
+/// `pikneo://pair?url=<server base URL>&token=<token>` — the link the server's
+/// dashboard offers. `powermon://pair?...`, from a server not yet updated since
+/// the rename to Pikneo, is accepted too (compatibility; can go in a later release). Parsing and the confirmation text are pure so they can be
 /// tested; only `PairingHandler` touches AppKit.
 struct PairingLink: Equatable {
     let serverURL: String   // normalised: no trailing slash
@@ -14,7 +15,7 @@ enum PairingError: Error, Equatable {
 
     var reason: String {
         switch self {
-        case .wrongScheme: return "This is not a powermon:// link."
+        case .wrongScheme: return "This is not a pikneo:// link."
         case .wrongHost: return "This link is not a pairing link."
         case .missingURL: return "The link has no server URL."
         case .badURL(let why): return "The server URL is not acceptable: \(why)."
@@ -25,7 +26,7 @@ enum PairingError: Error, Equatable {
 
 enum PairingParser {
     static func parse(_ link: URL) -> Result<PairingLink, PairingError> {
-        guard link.scheme?.lowercased() == "powermon" else { return .failure(.wrongScheme) }
+        guard ["pikneo", "powermon"].contains(link.scheme?.lowercased() ?? "") else { return .failure(.wrongScheme) }
         guard link.host?.lowercased() == "pair" else { return .failure(.wrongHost) }
         let items = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
         guard let raw = items.first(where: { $0.name == "url" })?.value, !raw.isEmpty else {
@@ -80,7 +81,7 @@ func pairingPrompt(for link: PairingLink, current: URL?) -> PairingPrompt {
             : "\n\nThis replaces the server the app uses now: \(existing)"
     }
     message += "\n\nOnly connect if you started this from your own server's dashboard."
-    return PairingPrompt(title: "Connect Powermon to this server?", message: message)
+    return PairingPrompt(title: "Connect Pikneo to this server?", message: message)
 }
 
 /// Thin AppKit layer. A menu-bar-only app has no scene that reliably receives

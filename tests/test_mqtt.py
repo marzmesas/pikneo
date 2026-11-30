@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import powermon as pm  # noqa: E402
+import pikneo as pm  # noqa: E402
 
 CFG = {"mqtt": {**pm.DEFAULTS["mqtt"], "host": "127.0.0.1"}}
 
@@ -87,20 +87,20 @@ class Documents(unittest.TestCase):
         docs = pm.mqtt_discovery(pm.mqtt_config(CFG), "box", "EUR", "9.9")
         by_id = {d["unique_id"]: (t, d) for t, d in docs}
         self.assertEqual(len(by_id), len(docs))
-        self.assertIn("homeassistant/sensor/box/energy/config", by_id["powermon_box_energy"][0])
-        energy = by_id["powermon_box_energy"][1]
+        self.assertIn("homeassistant/sensor/box/energy/config", by_id["pikneo_box_energy"][0])
+        energy = by_id["pikneo_box_energy"][1]
         self.assertEqual((energy["state_class"], energy["unit_of_measurement"],
                           energy["device_class"]), ("total_increasing", "kWh", "energy"))
         self.assertEqual(energy["value_template"], "{{ value_json.energy_kwh }}")
-        self.assertEqual(energy["state_topic"], "powermon/box/state")
-        self.assertEqual(energy["device"]["identifiers"], ["powermon_box"])
+        self.assertEqual(energy["state_topic"], "pikneo/box/state")
+        self.assertEqual(energy["device"]["identifiers"], ["pikneo_box"])
         money = [d for _, d in docs if d.get("device_class") == "monetary"]
         self.assertTrue(money)
         for d in money:
             self.assertNotEqual(d.get("state_class"), "measurement")
             self.assertEqual(d["unit_of_measurement"], "EUR")
-        self.assertEqual(by_id["powermon_box_cost_total"][1]["state_class"], "total")
-        self.assertTrue(by_id["powermon_box_busy"][0].startswith("homeassistant/binary_sensor/"))
+        self.assertEqual(by_id["pikneo_box_cost_total"][1]["state_class"], "total")
+        self.assertTrue(by_id["pikneo_box_busy"][0].startswith("homeassistant/binary_sensor/"))
 
     def test_config_validation(self):
         for bad in ({"port": 0}, {"port": 70000}, {"port": "x"}, {"interval_s": 0},
@@ -185,18 +185,18 @@ class Integration(unittest.TestCase):
         broker.thread.join(2)
         node = pm.mqtt_node()
         retained = {t: r for r, t, _ in broker.published}
-        self.assertEqual(retained[f"powermon/{node}/availability"], 1)
+        self.assertEqual(retained[f"pikneo/{node}/availability"], 1)
         online = [b for _, t, b in broker.published if t.endswith("/availability")]
         self.assertEqual(online, [b"online"])
         discovery = [t for t in retained if t.startswith("homeassistant/")]
         self.assertEqual(len(discovery), 13)
         self.assertTrue(all(retained[t] == 1 for t in discovery))
-        self.assertEqual(retained[f"powermon/{node}/state"], 0)
+        self.assertEqual(retained[f"pikneo/{node}/state"], 0)
         state = json.loads(next(b for _, t, b in broker.published if t.endswith("/state")))
         self.assertEqual(state["power_w"], 123.5)
         # The will is registered, retained, on the availability topic.
         body = broker.connect_packet[1]
-        self.assertIn(f"powermon/{node}/availability".encode() + b"\x00\x07offline", body)
+        self.assertIn(f"pikneo/{node}/availability".encode() + b"\x00\x07offline", body)
         self.assertNotIn(b"hunter2", json.dumps(broker.published, default=str).encode())
 
     def test_refused_connack_reports_failure(self):

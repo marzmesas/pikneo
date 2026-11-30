@@ -4,7 +4,7 @@
 // for an antenna. Greens and the yellow are the dashboard's `other` and `warning`.
 import AppKit
 
-let outputDir = "PowermonMenuBar/Resources/Assets.xcassets/AppIcon.appiconset"
+let outputDir = "Pikneo/Resources/Assets.xcassets/AppIcon.appiconset"
 
 func color(_ hex: UInt32) -> NSColor {
     NSColor(srgbRed: Double((hex >> 16) & 0xFF) / 255,

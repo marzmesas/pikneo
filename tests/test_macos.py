@@ -18,8 +18,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import powermon  # noqa: E402
-from powermon import (MacCpu, MacGpu, MacNet, ioreport_watts, parse_netstat,  # noqa: E402
+import pikneo  # noqa: E402
+from pikneo import (MacCpu, MacGpu, MacNet, ioreport_watts, parse_netstat,  # noqa: E402
                       parse_pmset, parse_ps_top)
 
 LIVE = sys.platform == "darwin" and platform.machine() == "arm64"
@@ -55,7 +55,7 @@ M1PRO = {"EACC_CPU": ("mJ", 67), "PACC0_CPU": ("mJ", 389), "PACC1_CPU": ("mJ", 0
 
 
 def cfg():
-    return powermon.load_config(Path("/nonexistent.toml"), overrides=False)
+    return pikneo.load_config(Path("/nonexistent.toml"), overrides=False)
 
 
 class FakeHost:
@@ -138,7 +138,7 @@ class MacReaderTests(unittest.TestCase):
         self.assertEqual(gpu.sample()["power_w"], 0.0)
 
     def test_an_unavailable_ioreport_falls_back_to_the_estimate(self):
-        with mock.patch.object(powermon, "IOReport", side_effect=OSError("no library")):
+        with mock.patch.object(pikneo, "IOReport", side_effect=OSError("no library")):
             cpu = MacCpu(cfg(), FakeHost())
         self.assertEqual(cpu.source, "estimated")
         self.assertEqual(MacGpu(cfg(), cpu, FakeHost()).sample().get("error"), True)
@@ -151,7 +151,7 @@ class MacReaderTests(unittest.TestCase):
 
     def test_battery_state_is_cached(self):
         cpu = MacCpu(cfg(), FakeHost(), FakeIOReport())
-        with mock.patch.object(powermon, "_run_text", return_value=PMSET_BATTERY) as run:
+        with mock.patch.object(pikneo, "_run_text", return_value=PMSET_BATTERY) as run:
             self.assertTrue(cpu.on_battery())
             self.assertTrue(cpu.power_fields()["on_battery"])
             self.assertIn("on_battery", {i["code"] for i in cpu.health_issues()})
@@ -187,15 +187,15 @@ class ParserTests(unittest.TestCase):
 
 class PlatformSelectionTests(unittest.TestCase):
     def test_linux_gets_the_default_readers(self):
-        with mock.patch.object(powermon, "IS_APPLE_SILICON", False), \
-                mock.patch.object(powermon, "mac_readers") as mac:
-            self.assertEqual(powermon.platform_readers(cfg()), {})
+        with mock.patch.object(pikneo, "IS_APPLE_SILICON", False), \
+                mock.patch.object(pikneo, "mac_readers") as mac:
+            self.assertEqual(pikneo.platform_readers(cfg()), {})
         mac.assert_not_called()
 
     def test_apple_silicon_gets_the_mac_readers(self):
-        with mock.patch.object(powermon, "IS_APPLE_SILICON", True), \
-                mock.patch.object(powermon, "mac_readers", return_value={"demo": False}) as mac:
-            self.assertEqual(powermon.platform_readers(cfg()), {"demo": False})
+        with mock.patch.object(pikneo, "IS_APPLE_SILICON", True), \
+                mock.patch.object(pikneo, "mac_readers", return_value={"demo": False}) as mac:
+            self.assertEqual(pikneo.platform_readers(cfg()), {"demo": False})
         mac.assert_called_once()
 
     def test_an_intel_mac_is_refused_clearly(self):
@@ -203,10 +203,10 @@ class PlatformSelectionTests(unittest.TestCase):
             conf = Path(tmp) / "c.toml"
             conf.write_text(f'[sampling]\ndb = "{tmp}/p.db"\n')
             with mock.patch.object(sys, "platform", "darwin"), \
-                    mock.patch.object(powermon, "IS_APPLE_SILICON", False), \
-                    mock.patch.object(sys, "argv", ["powermon.py", str(conf)]), \
+                    mock.patch.object(pikneo, "IS_APPLE_SILICON", False), \
+                    mock.patch.object(sys, "argv", ["pikneo.py", str(conf)]), \
                     mock.patch("sys.stderr") as err:
-                self.assertEqual(powermon.main(), 2)
+                self.assertEqual(pikneo.main(), 2)
             self.assertIn("Intel Macs are not supported", "".join(c.args[0] for c in err.write.call_args_list))
             self.assertFalse((Path(tmp) / "p.db").exists())
 
@@ -214,12 +214,12 @@ class PlatformSelectionTests(unittest.TestCase):
 @unittest.skipUnless(LIVE, "needs an Apple Silicon Mac")
 class LiveTests(unittest.TestCase):
     def test_real_readers_give_plausible_numbers(self):
-        readers = powermon.mac_readers(cfg())
+        readers = pikneo.mac_readers(cfg())
         cpu, gpu = readers["cpu"], readers["gpu"]
         cpu.util()
-        cpu.power(0.0, powermon.steady_clock())
+        cpu.power(0.0, pikneo.steady_clock())
         time.sleep(1)
-        cpu_w = cpu.power(cpu.util(), powermon.steady_clock())
+        cpu_w = cpu.power(cpu.util(), pikneo.steady_clock())
         self.assertEqual(cpu.source, "ioreport")
         self.assertIsNotNone(cpu.watts)
         self.assertTrue(0 < cpu_w < 150, cpu_w)
@@ -230,13 +230,13 @@ class LiveTests(unittest.TestCase):
     def test_real_monitor_serves_ioreport_power_and_books_energy(self):
         with tempfile.TemporaryDirectory() as tmp:
             c = cfg()
-            store = powermon.Store(Path(tmp) / "p.db")
+            store = pikneo.Store(Path(tmp) / "p.db")
             try:
-                monitor = powermon.Monitor(c, store, **powermon.mac_readers(c))
+                monitor = pikneo.Monitor(c, store, **pikneo.mac_readers(c))
                 for _ in range(3):
                     monitor.sample_once()
                     time.sleep(0.5)
-                now = powermon.now_payload(monitor, store, c)
+                now = pikneo.now_payload(monitor, store, c)
                 self.assertFalse(now["meta"]["demo"])
                 self.assertEqual(now["power"]["source"], "ioreport")
                 self.assertIn(now["power"]["on_battery"], (True, False, None))

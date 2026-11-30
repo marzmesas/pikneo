@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import Store, history, load_config, totals  # noqa: E402
+from pikneo import Store, history, load_config, totals  # noqa: E402
 
 WATTS = {"total": 200.0, "cpu": 50.0, "gpu": 120.0, "other": 30.0}
 HOUR = 1_786_200_000 // 3600 * 3600  # an exact hour boundary

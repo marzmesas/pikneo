@@ -25,8 +25,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import powermon  # noqa: E402
-from powermon import (Monitor, Store, Tariff, Throttle, _day_start, _next_day_start,  # noqa: E402
+import pikneo  # noqa: E402
+from pikneo import (Monitor, Store, Tariff, Throttle, _day_start, _next_day_start,  # noqa: E402
                       health, load_config, totals)
 
 START = datetime(2026, 11, 18, 11, 0).timestamp()   # a Wednesday, before any test's TZ is set
@@ -144,14 +144,14 @@ class MonitorCase(unittest.TestCase):
         self.store = Store(self.path)
         self.addCleanup(self.store.db.close)
         self.clock = Clock(wall)
-        patches = [mock.patch.object(powermon.time, "time", lambda: self.clock.wall),
-                   mock.patch.object(powermon, "steady_clock", lambda: self.clock.steady)]
+        patches = [mock.patch.object(pikneo.time, "time", lambda: self.clock.wall),
+                   mock.patch.object(pikneo, "steady_clock", lambda: self.clock.steady)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
         self.gpu = gpu or StubGpu()
         self.m = Monitor(cfg or config(), self.store, cpu or FlatCpu(), self.gpu,
-                         powermon.demo_system())
+                         pikneo.demo_system())
         self.m.sample_once()
         return self.m
 
@@ -291,7 +291,7 @@ class DamagedDatabaseTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.path = self.dir / "powermon.db"
+        self.path = self.dir / "pikneo.db"
 
     def open(self):
         err = io.StringIO()
@@ -358,7 +358,7 @@ class DamagedDatabaseTests(unittest.TestCase):
 
     def test_a_locked_or_unreadable_file_is_not_mistaken_for_damage(self):
         self.path.write_bytes(b"")
-        with mock.patch.object(powermon, "check_database",
+        with mock.patch.object(pikneo, "check_database",
                                side_effect=sqlite3.OperationalError("database is locked")):
             with self.assertRaises(sqlite3.OperationalError):
                 Store(self.path)
@@ -372,9 +372,9 @@ class DamagedDatabaseTests(unittest.TestCase):
         os.chmod(self.dir, 0o500)
         self.addCleanup(os.chmod, self.dir, 0o700)
         err = io.StringIO()
-        with mock.patch.object(sys, "argv", ["powermon.py", str(cfg_path)]), \
+        with mock.patch.object(sys, "argv", ["pikneo.py", str(cfg_path)]), \
                 contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(powermon.main(), 2)
+            self.assertEqual(pikneo.main(), 2)
         self.assertIn("could not be moved aside", err.getvalue())
         self.assertTrue(self.path.exists())
 
@@ -422,11 +422,11 @@ class WalAndShutdownTests(unittest.TestCase):
         cfg = self.dir / "config.toml"
         cfg.write_text(f'[server]\nport = 0\n[sampling]\ndb = "{db}"\n[gpu]\nenabled = false\n',
                        encoding="utf-8")
-        proc = subprocess.Popen([sys.executable, str(ROOT / "powermon.py"), str(cfg)],
+        proc = subprocess.Popen([sys.executable, str(ROOT / "pikneo.py"), str(cfg)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             line = proc.stdout.readline()
-            self.assertIn("powermon:", line)
+            self.assertIn("pikneo:", line)
             proc.send_signal(signal.SIGTERM)
             self.assertEqual(proc.wait(20), 0, proc.stderr.read())
         finally:
@@ -514,7 +514,7 @@ class ClockStepTests(MonitorCase):
             self.clock.step(-3600)
             self.m.sample_once()
         self.run_for(110)                            # past run_gap_s of real idle time
-        (run,) = powermon.runs_list(self.store, now=self.clock.wall)
+        (run,) = pikneo.runs_list(self.store, now=self.clock.wall)
         self.assertFalse(run["running"])
         self.assertAlmostEqual(run["seconds"], 300, delta=3)
         self.assertAlmostEqual(run["avg_w"], 400.0)
@@ -642,15 +642,15 @@ class OperatorCommandTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.db = self.dir / "powermon.db"
+        self.db = self.dir / "pikneo.db"
         self.cfg = self.dir / "config.toml"
         self.cfg.write_text(f'[sampling]\ndb = "{self.db}"\n', encoding="utf-8")
 
     def run_main(self, *args):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(sys, "argv", ["powermon.py", *args]), \
+        with mock.patch.object(sys, "argv", ["pikneo.py", *args]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = powermon.main()
+            code = pikneo.main()
         return code, out.getvalue(), err.getvalue()
 
     def populate(self):
@@ -709,7 +709,7 @@ class OperatorCommandTests(unittest.TestCase):
         store.add_energy(7200, 10800, WATTS, False, 0.15)
         code, _, err = self.run_main(str(self.cfg), "--restore", str(backup))
         self.assertEqual(code, 2)
-        self.assertIn("powermon running", err)
+        self.assertIn("pikneo running", err)
         store.close()
 
         garbage = self.dir / "garbage.db"
@@ -719,7 +719,7 @@ class OperatorCommandTests(unittest.TestCase):
         sqlite3.connect(alien).execute("CREATE TABLE other (x)").connection.close()
         code, _, err = self.run_main(str(self.cfg), "--restore", str(alien))
         self.assertEqual(code, 2)
-        self.assertIn("not a powermon database", err)
+        self.assertIn("not a Pikneo database", err)
 
         code, out, _ = self.run_main(str(self.cfg), "--restore", str(backup))
         self.assertEqual(code, 0, out)
@@ -744,7 +744,7 @@ class LongRunMemoryTests(MonitorCase):
     def test_two_weeks_of_samples_leave_every_structure_bounded(self):
         cfg = config(sampling={"gap_max_s": 60.0, "raw_retention_days": 7},
                      activity={"run_min_s": 60, "run_gap_s": 120})
-        self.make(cfg, cpu=powermon.DemoCpu())
+        self.make(cfg, cpu=pikneo.DemoCpu())
         with self.store.lock:
             self.store.db.execute("PRAGMA synchronous=OFF")
         self.gpu.unique_procs = True

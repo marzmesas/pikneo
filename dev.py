@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Work on dashboard.html against a real powermon, with no deploy step.
+"""Work on dashboard.html against a real Pikneo, with no deploy step.
 
 Serves the dashboard.html next to this file and forwards api/ calls to a
-running powermon. The page reloads itself whenever the file is saved.
+running Pikneo. The page reloads itself whenever the file is saved.
 
     ssh -N -L 8788:127.0.0.1:8787 <user>@<your-server> &    # arrives as loopback: no token
     python3 dev.py                                          # http://localhost:8790
 
 Or point it straight at the server:
 
-    POWERMON_TOKEN=... python3 dev.py http://<your-server>:8787
+    PIKNEO_TOKEN=... python3 dev.py http://<your-server>:8787
 """
 import os
 import sys
@@ -43,8 +43,8 @@ class Handler(BaseHTTPRequestHandler):
     def forward(self):
         # Writes too, so the Settings dialog works: the body and the two
         # headers the write API insists on go through unchanged.
-        headers = {"X-Powermon-Token": os.environ.get("POWERMON_TOKEN", "")}
-        for name in ("Content-Type", "X-Powermon-Write"):
+        headers = {"X-Pikneo-Token": os.environ.get("PIKNEO_TOKEN", "")}
+        for name in ("Content-Type", "X-Pikneo-Write"):
             if self.headers.get(name):
                 headers[name] = self.headers[name]
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or None

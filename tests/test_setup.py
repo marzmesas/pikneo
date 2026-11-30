@@ -17,12 +17,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import powermon  # noqa: E402
-from powermon import (  # noqa: E402
+import pikneo  # noqa: E402
+from pikneo import (  # noqa: E402
     ALERT_TEST, Handler, Notifier, Store, build_demo, change_settings, hash_token, load_config,
     parse_trusted_proxies, read_overrides, settings_payload, setup_status)
 
-WRITE = {"Content-Type": "application/json", "X-Powermon-Write": "1"}
+WRITE = {"Content-Type": "application/json", "X-Pikneo-Write": "1"}
 STATE = ("monitor", "store", "cfg", "cfg_path", "keys", "trusted_proxies", "throttle", "tls",
          "peers")
 
@@ -51,7 +51,7 @@ class Config(unittest.TestCase):
 
     def status(self, toml="", cpu_source=None):
         cfg = self.load(toml)
-        return setup_status(cfg, read_overrides(powermon.settings_path(cfg, self.path)),
+        return setup_status(cfg, read_overrides(pikneo.settings_path(cfg, self.path)),
                             cpu_source)
 
     def overridden(self, changes, cpu_source=None):
@@ -150,18 +150,18 @@ class PairingTests(Served):
         for token in ("cfg-tok", "alice-tok", "bob-tok"):
             for extra in ({}, REMOTE):
                 with self.subTest(token=token, remote=bool(extra)):
-                    status, body = call(base, headers={"X-Powermon-Token": token, **extra})
+                    status, body = call(base, headers={"X-Pikneo-Token": token, **extra})
                     self.assertEqual(status, 200)
                     self.assertEqual(body, {"url_hint": None, "token": token, "scope": "admin"})
         # The cookie is how the dashboard presents it.
-        status, body = call(base, headers={"Cookie": "powermon_token=bob-tok", **REMOTE})
+        status, body = call(base, headers={"Cookie": "pikneo_token=bob-tok", **REMOTE})
         self.assertEqual(body["token"], "bob-tok")
 
     def test_two_admin_keys_never_see_each_others_token(self):
         base = self.serve(KEYS, proxies="127.0.0.1") + "/api/pairing"
         seen = {}
         for token in ("alice-tok", "bob-tok"):
-            seen[token] = call(base, headers={"X-Powermon-Token": token, **REMOTE})[1]
+            seen[token] = call(base, headers={"X-Pikneo-Token": token, **REMOTE})[1]
         self.assertEqual(seen["alice-tok"]["token"], "alice-tok")
         self.assertEqual(seen["bob-tok"]["token"], "bob-tok")
         for raw in map(json.dumps, seen.values()):
@@ -176,14 +176,14 @@ class PairingTests(Served):
     def test_a_read_key_is_refused_even_from_loopback(self):
         base = self.serve(KEYS, proxies="127.0.0.1") + "/api/pairing"
         for extra in ({}, REMOTE):
-            status, body = call(base, headers={"X-Powermon-Token": "read-tok", **extra})
+            status, body = call(base, headers={"X-Pikneo-Token": "read-tok", **extra})
             self.assertEqual(status, 403)
             self.assertNotIn("token", body)
 
     def test_no_or_wrong_credential_from_afar_is_refused(self):
         base = self.serve(KEYS, proxies="127.0.0.1") + "/api/pairing"
         self.assertEqual(call(base, headers=REMOTE)[0], 401)
-        self.assertEqual(call(base, headers={"X-Powermon-Token": "nope", **REMOTE})[0], 401)
+        self.assertEqual(call(base, headers={"X-Pikneo-Token": "nope", **REMOTE})[0], 401)
 
     def test_a_rebinding_host_gets_no_answer_from_the_exemption(self):
         base = self.serve(KEYS) + "/api/pairing"
@@ -222,7 +222,7 @@ class AlertTestRoute(Served):
     def test_needs_the_write_guards(self):
         url = self.serve_alerts()
         self.assertEqual(call(url, "POST", {"Content-Type": "application/json"}, b"{}")[0], 403)
-        self.assertEqual(call(url, "POST", {"X-Powermon-Write": "1"}, b"{}")[0], 403)
+        self.assertEqual(call(url, "POST", {"X-Pikneo-Write": "1"}, b"{}")[0], 403)
         self.assertEqual(call(url, "GET")[0], 404)
         self.assertEqual(self.sent, [])
 

@@ -1,5 +1,5 @@
 import XCTest
-@testable import Powermon
+@testable import Pikneo
 
 /// The spoken sentence must match the dashboard's `speak()` word for word, and
 /// the gauge scale must stay above everything the snapshot says it has seen.
@@ -76,7 +76,7 @@ final class SpeechTests: XCTestCase {
                        "No reading for 30 seconds. The figures are the last ones received.")
         XCTAssertEqual(say(s, .stale(since: Date().addingTimeInterval(-300))),
                        "No reading for 5 minutes. The figures are the last ones received.")
-        XCTAssertTrue(say(s, .unreachable("timed out")).hasPrefix("Powermon is not answering."))
+        XCTAssertTrue(say(s, .unreachable("timed out")).hasPrefix("Pikneo is not answering."))
         XCTAssertTrue(say(s, .unauthorized).hasPrefix("Not authorised"))
     }
 

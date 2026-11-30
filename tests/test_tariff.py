@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import Store, _day_start, totals  # noqa: E402
+from pikneo import Store, _day_start, totals  # noqa: E402
 
 WATTS = {"total": 1000.0, "cpu": 400.0, "gpu": 500.0, "other": 100.0}
 RATE = 0.15

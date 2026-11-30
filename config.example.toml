@@ -1,6 +1,6 @@
-# powermon configuration -- copy to config.toml and edit.
+# Pikneo configuration -- copy to config.toml and edit.
 #   cp config.example.toml config.toml
-# Then restart:  systemctl --user restart powermon
+# Then restart:  systemctl --user restart pikneo
 
 [server]
 # 127.0.0.1 = this machine only (use an SSH tunnel to reach it remotely).
@@ -8,7 +8,7 @@
 host = "127.0.0.1"
 port = 8787
 # Required for any client that is not on this machine. Empty = loopback only:
-# remote requests are denied, and powermon refuses to start at all if host is
+# remote requests are denied, and Pikneo refuses to start at all if host is
 # set to anything but loopback while this is empty.
 # Generate one with:  python3 -c "import secrets; print(secrets.token_urlsafe(18))"
 token = ""
@@ -20,14 +20,14 @@ token = ""
 # Addresses or CIDR ranges, comma separated. Empty = trust no proxy.
 trusted_proxies = ""
 
-# Drop the loopback exemption as well, so even `pwr` on this machine must
+# Drop the loopback exemption as well, so even `pikneo` on this machine must
 # present the token. Off by default.
 require_token_always = false
 
 # Named keys, so a client can be revoked without breaking every other one.
 # Stored hashed, so this file is not itself a credential.
-#   ./powermon.py --add-key grafana --scope read     (prints the token once)
-#   ./powermon.py --revoke-key grafana
+#   ./pikneo.py --add-key grafana --scope read     (prints the token once)
+#   ./pikneo.py --revoke-key grafana
 # `token` above keeps working alongside these as a one-key shorthand.
 keys_file = ""
 
@@ -222,11 +222,11 @@ month_budget = 0           # this month's cost so far, in the tariff currency; o
 # username = ""
 # password = ""
 # tls = false                       # true for brokers on 8883
-# topic = "powermon"                # state goes to <topic>/<hostname>/state
+# topic = "pikneo"                # state goes to <topic>/<hostname>/state
 # discovery_prefix = "homeassistant"
 # interval_s = 30
 
-# Show other powermon machines in one view. Each still runs its own powermon.
+# Show other Pikneo machines in one view. Each still runs its own Pikneo.
 # Comma-separated name=URL, optionally |TOKEN (the peer's read key). The tokens
 # live in this file, so keep it private. Costs are summed only for one currency.
 # [peers]

@@ -1,5 +1,5 @@
 import XCTest
-@testable import Powermon
+@testable import Pikneo
 
 final class FakeStore: TokenStore {
     var items: [String: String] = [:]
@@ -31,7 +31,7 @@ final class OriginSecurityTests: XCTestCase {
         StubURLProtocol.body = Data()
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
-        let client = PowermonClient(baseURL: u("http://gpu:8787"), token: "t",
+        let client = PikneoClient(baseURL: u("http://gpu:8787"), token: "t",
                                     session: URLSession(configuration: config))
         do {
             _ = try await client.fetchNow()

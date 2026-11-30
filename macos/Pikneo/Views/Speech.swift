@@ -45,16 +45,16 @@ enum Speech {
 
         switch state {
         case .unauthorized:
-            return [Piece(text: "Not authorised to read this powermon, so nothing here is current.", style: .plain)]
+            return [Piece(text: "Not authorised to read this Pikneo, so nothing here is current.", style: .plain)]
         case .stale(let since):
             let seconds = Int(now.timeIntervalSince(since))
             let minutes = Int((Double(seconds) / 60).rounded())
             let span = seconds < 90 ? "\(seconds) seconds" : "\(minutes) minute\(minutes == 1 ? "" : "s")"
             return [Piece(text: "No reading for \(span). The figures are the last ones received.", style: .plain)]
         case .unreachable:
-            return [Piece(text: "Powermon is not answering. The figures are the last ones received.", style: .plain)]
+            return [Piece(text: "Pikneo is not answering. The figures are the last ones received.", style: .plain)]
         case .samplerStalled:
-            return [Piece(text: "Powermon is answering but not sampling. The figures are the last ones received.", style: .plain)]
+            return [Piece(text: "Pikneo is answering but not sampling. The figures are the last ones received.", style: .plain)]
         case .live, .connecting:
             break
         }

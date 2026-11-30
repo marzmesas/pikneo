@@ -1,6 +1,6 @@
-# Powermon — macOS menu bar app
+# Pikneo — macOS menu bar app
 
-A client of the `powermon` service running on a Linux server. Shows what the machine
+A client of the Pikneo service running on a Linux server. Shows what the machine
 is drawing right now in the menu bar; clicking opens a panel with live detail.
 It collects nothing itself. Full spec: [`../docs/macos-menubar-app.md`](../docs/macos-menubar-app.md).
 
@@ -13,12 +13,12 @@ gitignored.
 brew install xcodegen        # once
 cd macos
 xcodegen generate
-open PowermonMenuBar.xcodeproj      # or build from the CLI:
-xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon -configuration Debug build
-xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon test
+open Pikneo.xcodeproj      # or build from the CLI:
+xcodebuild -project Pikneo.xcodeproj -scheme Pikneo -configuration Debug build
+xcodebuild -project Pikneo.xcodeproj -scheme Pikneo test
 ```
 
-The built app lands in DerivedData; `Powermon.app` can be copied to
+The built app lands in DerivedData; `Pikneo.app` can be copied to
 `/Applications`.
 
 ## First run
@@ -36,19 +36,21 @@ The app starts with no configuration. Open **Settings** (⌘,) from the panel an
 token rejected, or unreachable.
 
 Instead of typing them, open the dashboard and press **Connect** in its header
-(admin access): **Open in the Powermon app** hands both values over as a
+(admin access): **Open in the Pikneo app** hands both values over as a
 pairing link, described below. The app asks you to confirm.
 
 ## Pairing by link
 
 The server's dashboard can offer a link of the form
 
-    powermon://pair?url=<percent-encoded server URL>&token=<percent-encoded token>
+    pikneo://pair?url=<percent-encoded server URL>&token=<percent-encoded token>
 
 `token` is optional; other parameters are ignored. The URL must be `http` or
 `https` with a host, no credentials and no fragment (a trailing slash is
 dropped); the token is at most 256 characters with no whitespace or control
-characters. Anything else is refused with an alert and changes nothing.
+characters. Anything else is refused with an alert and changes nothing. A
+`powermon://pair?...` link, from a server not yet updated since the rename to
+Pikneo, is accepted the same way.
 
 A valid link is never applied silently: the app shows the server in full, whether
 a token is included (never the token) and, if it is already set up for another
@@ -91,7 +93,13 @@ set up for. It refuses any redirect that leaves that origin, which would carry
 the token along, and reports "The server redirected to another address". The
 Keychain entry is keyed by origin rather than host, and an entry saved by an
 older version under the host is moved over automatically for the configured
-server.
+server. The token travels as `X-Pikneo-Token` and, for a server not yet updated
+since the rename, also as `X-Powermon-Token`.
+
+The bundle identifier (`com.marzmesas.powermon`) and the Keychain service name
+keep the name from before the rename on purpose: changing them would make macOS
+treat the app as a new one and lose the stored token, the settings and launch at
+login.
 
 ## Waking a sleeping server
 
@@ -117,12 +125,12 @@ Milestones from the spec, §13:
 
 ## Tests
 
-`xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon test` — 61 tests
+`xcodebuild -project Pikneo.xcodeproj -scheme Pikneo test` — 62 tests
 (the poller tests wait on real timers).
 
 - `SnapshotDecodingTests` — the live payload and the six §15 variants.
-- `PowermonClientTests` — 401 mapped before decoding, token sent as a header and
-  never in the URL.
+- `PikneoClientTests` — 401 mapped before decoding, token sent as a header (under
+  both names) and never in the URL.
 - `PollerTests` — the §5.3 state machine: live, 401, stale after one failure,
   unreachable after a sustained outage, wedged sampler, recovery without a
   relaunch, and immediate retry on a settings change.

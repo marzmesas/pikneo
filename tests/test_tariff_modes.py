@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from powermon import Tariff  # noqa: E402
+from pikneo import Tariff  # noqa: E402
 
 DAY = "0-8=0.09, 8-10=0.14, 10-14=0.20, 14-18=0.14, 18-22=0.20, 22-24=0.14"
 

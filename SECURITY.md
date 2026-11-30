@@ -1,6 +1,6 @@
 # Security
 
-powermon is a monitor you run on your own machine. This page says what it
+Pikneo is a monitor you run on your own machine. This page says what it
 protects, what it trusts, what it can execute or send, and how to deploy it so
 those assumptions hold. [PRIVACY.md](PRIVACY.md) covers what data it stores.
 
@@ -19,21 +19,24 @@ can; this is a one-person project, so there is no fixed response time.
 **Who can read.** One HTTP port (8787 by default) serves the dashboard and the
 JSON API.
 
-- A client on the machine itself (`127.0.0.1` or `::1`) needs no key, so `pwr`
+- A client on the machine itself (`127.0.0.1` or `::1`) needs no key, so `pikneo`
   and an SSH tunnel work without configuration. This exemption holds only when
   the request's `Host` names this machine (an IP address, `localhost` or the
   machine's own name). A web page that re-points its own domain at `127.0.0.1`
   (DNS rebinding) therefore gets `403`, not your data.
 - Every other client must present a key: `server.token` from `config.toml`, or
-  a named key from `--add-key`. It travels as the `X-Powermon-Token` header,
-  the `powermon_token` cookie (HttpOnly, SameSite=Lax, Secure under TLS) or,
-  once, `?token=` in the URL, which sets the cookie.
+  a named key from `--add-key`. It travels as the `X-Pikneo-Token` header,
+  the `pikneo_token` cookie (HttpOnly, SameSite=Lax, Secure under TLS) or,
+  once, `?token=` in the URL, which sets the cookie. For this release the
+  names from before the rename to Pikneo are accepted too: the
+  `X-Powermon-Token` header and the `powermon_token` cookie (which is then
+  replaced by `pikneo_token`). They grant exactly what the new names grant.
 - `server.require_token_always = true` removes the loopback exemption.
 - Behind a reverse proxy on the same machine every request arrives from
   loopback. Set `server.trusted_proxies` to the proxy's address and its
   `X-Forwarded-For` decides who the client is; from anyone else that header is
   ignored.
-- powermon refuses to start if it listens beyond loopback with no key
+- Pikneo refuses to start if it listens beyond loopback with no key
   configured.
 - Wrong keys from one address are slowed down: five free attempts, then a delay
   that doubles up to 30 s. A correct key is never delayed.
@@ -55,16 +58,17 @@ the container and the command line (with arguments that look like secrets
 masked); figures from peers. With admin: settings, including alert URLs.
 
 **What the web can change.** Only the settings listed in `EDITABLE` in
-`powermon.py`: prices, carbon factor, alert thresholds and URLs, the two
+`pikneo.py`: prices, carbon factor, alert thresholds and URLs, the two
 calibration constants, and the idle-suspend thresholds. Every value is type-
 and range-checked, and the whole resulting configuration is validated before
-it is saved to `settings.json`. Nothing that powermon executes or connects to
+it is saved to `settings.json`. Nothing that Pikneo executes or connects to
 can be changed from the web: `suspend.command`, `tariff.dynamic_url` and its
 headers, `carbon.url` and its headers, `[meter]`, `[peers]`, `[mqtt]`, `[llm]`, `[server]` and `[sampling]`
 are file-only. `server.settings_writable = false` turns web changes off.
 
 **Writes are guarded** against cross-site requests: a write needs the exact
-`Content-Type`, the header `X-Powermon-Write: 1` (which no HTML form can send,
+`Content-Type`, the header `X-Pikneo-Write: 1` (or, for this release, the old
+`X-Powermon-Write: 1`; no HTML form can send either,
 and which makes a cross-origin `fetch` preflight; the server never answers the
 preflight), a matching `Origin` when the browser sends one, a `Host` that
 names this machine when no key was used, and a body under the route's cap.
@@ -98,7 +102,7 @@ as a typed setting.
 
 - **Simplest and safest:** install with `--local` (listen on `127.0.0.1`) and
   reach it with `ssh -L 8787:127.0.0.1:8787 you@server`, or with
-  `pwr --host server`. Nothing is exposed and no token travels.
+  `pikneo --host server`. Nothing is exposed and no token travels.
 - **From your other devices:** a private network such as a Tailscale tailnet.
   Bind to the tailnet address (`server.host = "100.x.y.z"`) rather than
   `0.0.0.0` if the LAN should not see the port.
@@ -133,29 +137,29 @@ as a typed setting.
 - A `?token=` in a URL is never written to the log; a server error returns no
   internal detail to the client.
 - CSV exports defuse cells that a spreadsheet would run as a formula.
-- `pwr` strips terminal control sequences from anything the server sends.
+- `pikneo` strips terminal control sequences from anything the server sends.
 
 The systemd unit sets only `UMask=0077`. If your system allows unprivileged
 user namespaces and your `suspend.command` does not use `sudo`, you can add, in
-a drop-in (`systemctl --user edit powermon`):
+a drop-in (`systemctl --user edit pikneo`):
 
 ```ini
 [Service]
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=%h/powermon
+ReadWritePaths=%h/pikneo
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ```
 
-These were not tested on a real unit; check `journalctl --user -u powermon`
+These were not tested on a real unit; check `journalctl --user -u pikneo`
 after a restart, and that the dashboard still shows GPU and CPU readings.
 
 **Docker.** The entrypoint creates `/data/config.toml` with mode 0600 and, if
-`POWERMON_TOKEN` is not set, prints the generated token once to the container
+`PIKNEO_TOKEN` (or the old `POWERMON_TOKEN`) is not set, prints the generated token once to the container
 log so you can find it. Anyone who can read that log can also run commands in
 the container, so this exposes it to nobody new, but logs shipped to another
-system carry it: set `POWERMON_TOKEN` yourself if your logs leave the host.
+system carry it: set `PIKNEO_TOKEN` yourself if your logs leave the host.
 The container runs as root inside the container, with `pid: host` so it can see
 the host's processes.
 

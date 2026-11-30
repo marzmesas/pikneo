@@ -5,7 +5,7 @@
 ```sh
 python3 -m unittest discover -s tests        # daemon, ~640 tests, no dependencies
 cd macos && xcodegen generate && \
-  xcodebuild -project PowermonMenuBar.xcodeproj -scheme Powermon test
+  xcodebuild -project Pikneo.xcodeproj -scheme Pikneo test
 ```
 
 CI runs both on every push and pull request, on Python 3.10 and 3.13. The
@@ -13,7 +13,7 @@ daemon suite is expected to pass on Linux and on macOS.
 
 ## The two constraints worth knowing before you start
 
-**Standard library only, in the daemon.** `powermon.py`, `pwr` and the tests
+**Standard library only, in the daemon.** `pikneo.py`, `pik` (the client) and the tests
 import nothing that needs installing. The reference box runs the system
 `/usr/bin/python3` so a broken conda environment cannot take monitoring down
 with it, and the install instructions promise no `pip install`. If something
@@ -29,7 +29,7 @@ in practice means no arrays and no nested tables — that is why
 
 ## Working on the dashboard
 
-`python3 powermon.py --demo` serves the real dashboard with synthetic data on
+`python3 pikneo.py --demo` serves the real dashboard with synthetic data on
 any OS, macOS included, so no Linux box or sensors are needed. The dashboard
 tests (`tests/test_dashboard.py`) run against it and use `node` and Chrome or
 Chromium when present, skipping those steps otherwise.
@@ -38,7 +38,7 @@ Chromium when present, skipping those steps otherwise.
 it is stale. After changing a route, regenerate it:
 
 ```sh
-python3 powermon.py --api-docs > docs/api.md
+python3 pikneo.py --api-docs > docs/api.md
 ```
 
 ## Writing tests

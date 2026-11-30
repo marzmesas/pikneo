@@ -40,7 +40,7 @@ private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
 }
 
 /// One `URLSession` request per call, no shared mutable state.
-final class PowermonClient {
+final class PikneoClient {
     let baseURL: URL
     private let token: String?
     private let session: URLSession
@@ -59,6 +59,9 @@ final class PowermonClient {
         request.timeoutInterval = 5
         request.cachePolicy = .reloadIgnoringLocalCacheData
         if let token, !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "X-Pikneo-Token")
+            // The name from before the rename, so a server not yet updated
+            // accepts it too (compatibility; can go in a later release).
             request.setValue(token, forHTTPHeaderField: "X-Powermon-Token")
         }
 
