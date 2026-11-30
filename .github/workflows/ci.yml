@@ -93,6 +93,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history: the update test pushes this checkout to a local
+          # origin, and git refuses to push from a shallow clone.
+          fetch-depth: 0
 
       # install.sh needs a systemd user session. Runner jobs may start without
       # one, so create it the way a login would.
