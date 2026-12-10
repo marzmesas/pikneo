@@ -334,3 +334,25 @@ class WebAppTests(Served):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DocsClockTests(unittest.TestCase):
+    def test_the_examples_do_not_depend_on_todays_date(self):
+        """The generator pins time.time(); anything reading the real date
+        instead made the committed file go stale when the month changed."""
+        from unittest import mock
+        import pikneo as module
+        first = module.api_docs_markdown()
+        real = module.datetime
+
+        class Later(real):
+            @classmethod
+            def now(cls, tz=None):
+                return real(2031, 3, 9, 4, 5, 6) if tz is None else real(2031, 3, 9, 4, 5, 6, tzinfo=tz)
+
+        with mock.patch.object(module, "datetime", Later):
+            self.assertEqual(module.api_docs_markdown(), first)
+        # Equal is not enough: two dates outside the seeded month agree on
+        # zeros. The pinned month must be the one the demo history covers.
+        month = json.loads(module._doc_examples()["GET /api/now"])["totals"]["month"]
+        self.assertGreater(month["kwh"], 1.0)

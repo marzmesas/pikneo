@@ -4485,7 +4485,9 @@ def totals(store: Store, cfg: dict, now: datetime | None = None) -> dict:
     charge for each day actually recorded -- so "all time" now means all
     electricity, which it previously did not.
     """
-    now = now or datetime.now()
+    # Through time.time(), not datetime.now(): one clock for the whole module,
+    # so anything that pins it (the docs generator, tests) pins this too.
+    now = now or datetime.fromtimestamp(time.time())
     g = carbon_factor(cfg)
     on = carbon_enabled(cfg)
     windows = {"today": (_day_start(now), _next_day_start(now)),
