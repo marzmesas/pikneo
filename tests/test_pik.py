@@ -398,3 +398,12 @@ class RunLabelTests(unittest.TestCase):
     def test_plain_run_options_are_unchanged(self):
         opts = pik.run_options(["--label", "a b", "--tag", "x", "--tag", "y"])
         self.assertEqual((opts.label, opts.tag, opts.when_cheap), ("a b", ["x", "y"], False))
+
+
+class SmallNumberTests(unittest.TestCase):
+    def test_a_short_command_does_not_read_as_free(self):
+        self.assertEqual(pik.small(0.000288), "0.00029")
+        self.assertEqual(pik.small(0.0000288), "0.000029")
+        self.assertEqual(pik.small(0.0), "0.000")
+        self.assertEqual(pik.small(0.41), "0.410")
+        self.assertEqual(pik.small(12.3456), "12.346")

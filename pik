@@ -237,6 +237,14 @@ def kwh(v: float) -> str:
     return f"{v:.0f}" if v >= 100 else f"{v:.2f}"
 
 
+def small(v: float) -> str:
+    """Three decimals, or two significant digits below 0.1: a six-second
+    command costs something, and 0.000 says it did not."""
+    if abs(v) >= 0.1 or not v:
+        return f"{v:.3f}"
+    return f"{v:.{min(9, 1 - math.floor(math.log10(abs(v))))}f}"   # never 2.9e-05
+
+
 def nice_max(watts: float) -> float:
     """A round scale maximum strictly above watts: steps of 50 to 200, 100 to 600, 200 beyond; min 100."""
     step = 50 if watts < 200 else 100 if watts < 600 else 200
@@ -754,12 +762,12 @@ def run_tracked(args, run: dict) -> int:
         print(f"pikneo: {took}; cost could not be measured (Pikneo unreachable)", file=sys.stderr)
         return code
     mode = color_mode(sys.stderr.isatty(), os.environ, args.no_color, args.color)
-    line = f"pikneo: {took}, {kwh:.3f} kWh, " + paint(
-        [("money", f"{clean(final.get('symbol') or '')}{cost:.3f}")], mode)
+    line = f"pikneo: {took}, {small(kwh)} kWh, " + paint(
+        [("money", f"{clean(final.get('symbol') or '')}{small(cost)}")], mode)
     if final.get("co2_kg") is not None:
-        line += f", {float(final['co2_kg']):.3f} kg CO2"
+        line += f", {small(float(final['co2_kg']))} kg CO2"
     if final.get("kwh_above_idle") is not None:
-        line += f" ({float(final['kwh_above_idle']):.3f} kWh above idle)"
+        line += f" ({small(float(final['kwh_above_idle']))} kWh above idle)"
     print(line + f"  [run #{int(run['id'])}]", file=sys.stderr)
     return code
 
