@@ -487,6 +487,26 @@ includes anything else running meanwhile. The command's exit code is passed
 through; if the daemon cannot be reached the command still runs and `pikneo` says
 the cost could not be measured.
 
+### From your training code
+
+```python
+import pikneo
+
+with pikneo.track("resnet50 baseline", tags=["vision"]) as run:
+    for step, batch in enumerate(loader):
+        loss = train_step(batch)
+        log({"loss": loss, **run.metrics()})     # cheap; safe to call every step
+print(run)    # resnet50 baseline: 1 h 12 m, 0.41 kWh, €0.12, 0.16 kg CO2
+```
+
+A tracked run is one the job declares itself: the daemon books the machine's
+energy, cost and CO2 to it from start to stop, whether the GPU is busy or not,
+and lists it with the detected runs. It never interferes with training: if the
+daemon is slow or unreachable the code carries on, the figures are simply
+missing, and you get one warning. "Above idle" is what the run drew above the
+machine's learned idle level, the part of the cost the job itself added; it is
+shown only when that level was known for the whole run.
+
 ## When to run
 
 With a time-of-use or market price, the dashboard has a **When to run** card and

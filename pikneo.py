@@ -20,10 +20,12 @@ directly and the model above only attributes that total between components.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import bisect
 import csv
 import ctypes
+import functools
 import hashlib
 import hmac
 import io
@@ -50,6 +52,8 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
+import weakref
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -73,6 +77,7 @@ OLD_WRITE_HEADER = "X-Powermon-Write"     # accepted besides X-Pikneo-Write
 OLD_API_HEADER = "X-Powermon-Api"         # sent besides X-Pikneo-Api
 OLD_COOKIE = "powermon_token"             # accepted, and replaced by pikneo_token
 OLD_ACCESS_LOG_ENV = "POWERMON_ACCESS_LOG"  # honoured besides PIKNEO_ACCESS_LOG
+OLD_TOKEN_ENV = "POWERMON_TOKEN"          # read by pikneo.track() when PIKNEO_TOKEN is unset
 
 # Data files keep the names they were created with. An install from before the
 # rename has powermon.db (and perhaps powermon-keys.json) next to the daemon;
@@ -113,7 +118,10 @@ DEFAULTS = {
     "activity": {"busy_gpu_util": 15.0, "busy_gpu_power_w": 80.0,
                  "run_min_s": 60.0, "run_gap_s": 120.0,
                  # False: command lines are neither stored nor shown.
-                 "record_commands": True},
+                 "record_commands": True,
+                 # A tracked run (POST /api/track) not heard from for this long is
+                 # closed as lost, at what it had when last heard from. Min 30.
+                 "track_timeout_s": 300.0},
     # idle_w = 0 turns alerting off: a sensible threshold depends on the box.
     # The same goes for every other limit below: 0 = off.
     "alerts": {"idle_w": 0.0, "after_min": 10.0, "remind_min": 60.0, "ntfy_url": "",
@@ -1487,7 +1495,15 @@ CREATE TABLE IF NOT EXISTS runs (
   -- Who and in what, seen most often; label and tags are set by hand.
   user TEXT, container TEXT, cmd TEXT, label TEXT, tags TEXT,
   -- Like hourly: NULL co2_g = a run recorded before CO2 was stored with it.
-  co2_g REAL, co2_wh REAL
+  co2_g REAL, co2_wh REAL,
+  -- source 'tracked' = opened and closed by a client (POST /api/track); NULL
+  -- (rows from before) or 'auto' = found by the busy/idle detector. status
+  -- 'running' | 'done' | 'failed' | 'lost' (the client stopped answering);
+  -- NULL = an auto run, read from end_ts. above_idle_wh NULL = the idle level
+  -- was unknown for part of the run. shared 1 = another tracked run was open
+  -- at the same time and the energy was split between them.
+  source TEXT, status TEXT, link TEXT, client TEXT, above_idle_wh REAL,
+  above_idle_cost REAL, shared INTEGER, heartbeat_ts REAL
 );
 CREATE TABLE IF NOT EXISTS budget_alert (
   -- At most one row: the calendar month ("YYYY-MM") the budget alert last fired in.
@@ -1624,6 +1640,13 @@ class Store:
         for col in ("co2_g", "co2_wh"):
             if col not in have:
                 self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} REAL")
+        # Tracked runs. Old rows stay NULL, which reads as an auto run.
+        for col, kind in (("source", "TEXT"), ("status", "TEXT"), ("link", "TEXT"),
+                          ("client", "TEXT"), ("above_idle_wh", "REAL"),
+                          ("above_idle_cost", "REAL"), ("shared", "INTEGER"),
+                          ("heartbeat_ts", "REAL")):
+            if col not in have:
+                self.db.execute(f"ALTER TABLE runs ADD COLUMN {col} {kind}")
 
     def add_sample(self, s: dict) -> None:
         # OR REPLACE: after the clock steps back, a timestamp can recur.
@@ -2312,9 +2335,15 @@ class IdleAlert:
                 start = end - self.LEARN_DAYS * 86400
                 self._tainted = {h for h in self._tainted if h >= start}
                 try:
+                    # An hour a tracked run touched is busy by declaration, even
+                    # when the GPU was not: a CPU-only job must not become the
+                    # idle level. Read from runs, so it outlives a restart.
                     rows = self._store.query(
                         "SELECT hour, wh, secs FROM hourly WHERE hour >= ? AND hour < ?"
-                        " AND wh_busy = 0 AND secs >= ? AND secs_missing = 0",
+                        " AND wh_busy = 0 AND secs >= ? AND secs_missing = 0"
+                        " AND NOT EXISTS (SELECT 1 FROM runs WHERE source = 'tracked'"
+                        " AND start_ts < hourly.hour + 3600"
+                        " AND COALESCE(end_ts, 9e18) > hourly.hour)",
                         (start, end, self.LEARN_MIN_SECS))
                 except sqlite3.Error:
                     rows = None   # keep the last answer and try again next hour
@@ -2508,8 +2537,10 @@ class RunTracker:
         self.store = store
         self.record_commands = bool(act.get("record_commands", True))
         # A crash or restart leaves a row open; its last update is the last
-        # moment we know the run was alive.
-        store.execute("UPDATE runs SET end_ts=updated_ts WHERE end_ts IS NULL")
+        # moment we know the run was alive. Tracked runs follow their own rule:
+        # see TrackedRuns.
+        store.execute("UPDATE runs SET end_ts=updated_ts WHERE end_ts IS NULL"
+                      " AND COALESCE(source, 'auto') = 'auto'")
         self._prev: float | None = None
         self._run: dict | None = None
         self._id: int | None = None
@@ -2571,6 +2602,21 @@ class RunTracker:
         elif now - self._flushed >= self.FLUSH_S:
             self._write(None, now)
 
+    def interrupt(self, at: float) -> None:
+        """A tracked run is open: detection stands aside until none is.
+
+        An auto run already open ends at `at`, when the tracked run began (or
+        when it went idle, if it was in a pause: the pause was never charged
+        to it); nothing is merged or deleted. Then everything is forgotten,
+        so detection resumes from a clean state. Written before it is
+        forgotten: a failed write leaves it to be retried at the next sample.
+        """
+        r = self._run
+        if r is not None and self._id is not None:
+            paused = self._prev is not None and r["last_busy"] < self._prev
+            self._write(max(r["start"], r["last_busy"] if paused else at))
+        self._run = self._id = self._prev = None
+
     def _top(self, tally: str) -> str | None:
         counts = self._run[tally]
         return max(counts, key=counts.get) if counts else None   # first seen wins a tie
@@ -2607,6 +2653,215 @@ class RunTracker:
                           "user": self._top("users"), "container": self._top("containers"),
                           "cmd": self._top("cmds"), "co2_g": r["co2_g"],
                           "co2_wh": r["co2_wh"]}, time.time(), g_per_kwh)
+
+
+class TrackedRuns:
+    """Runs a client declared: opened by POST /api/track and closed by its stop,
+    or as `lost` when the client stops answering.
+
+    Energy. The sampler credits each interval to the tracked runs that were
+    open for all of it, with the numbers Store.add_energy books into hourly
+    (the same watt-hours, rate at the interval's start, intensity and
+    complete-or-not rule), split 1/N between the N runs open, so the runs
+    never add up to more than the machine used. An interval a run was open
+    for only part of goes to none: at most one interval at each end is
+    missing time, never invented energy. An incomplete interval, a gap or a
+    restart adds nothing to secs, so seconds minus secs is the missing time.
+
+    Liveness. A heartbeat takes a snapshot of the totals. A run not heard from
+    for the timeout is closed as lost at its last snapshot, so the minutes
+    after its client died are not charged to it. The database row holds the
+    snapshot too (written at most every FLUSH_S): a restart resumes or loses
+    a run at what it was last known to be, never at more.
+
+    HTTP threads open, heartbeat and stop; the sampler credits, times out and
+    writes. One lock covers it all, database writes included: they are few.
+    """
+    MAX_OPEN = 32
+    FLUSH_S = 30.0
+    # A late heartbeat reopens a lost run within this: a laptop that slept an
+    # hour mid-training comes back to the same run, with the hour as missing time.
+    REOPEN_S = 86400.0
+    ZERO = {"wh": 0.0, "cost": 0.0, "co2_g": 0.0, "co2_wh": 0.0, "secs": 0.0, "peak": None,
+            "above_wh": 0.0, "above_cost": 0.0, "idle_ok": True, "shared": False}
+
+    def __init__(self, cfg: dict, store: Store):
+        self.cfg, self.store = cfg, store     # cfg is the Monitor's: settings edits show here
+        self.lock = threading.Lock()
+        self.runs: dict[int, dict] = {}       # open ones, and closed ones not yet written
+        now = time.time()
+        for row in store.query("SELECT * FROM runs WHERE source = 'tracked' AND end_ts IS NULL"):
+            r = self._from_row(row, now)
+            if 0 <= now - r["hb"] < self.timeout and len(self.runs) < self.MAX_OPEN:
+                self.runs[r["id"]] = r          # its client is still alive: carry on
+            else:
+                r["end"], r["status"] = r["hb"], "lost"
+                self._save(r)
+
+    @property
+    def timeout(self) -> float:
+        try:
+            return max(30.0, float(self.cfg["activity"].get("track_timeout_s", 300.0)))
+        except (TypeError, ValueError):
+            return 300.0
+
+    @staticmethod
+    def _from_row(row, since: float) -> dict:
+        aw = row["above_idle_wh"]
+        acc = {"wh": row["wh"], "cost": row["cost"], "co2_g": row["co2_g"] or 0.0,
+               "co2_wh": row["co2_wh"] or 0.0, "secs": row["secs_known"], "peak": row["peak_w"],
+               "above_wh": aw or 0.0, "above_cost": row["above_idle_cost"] or 0.0,
+               "idle_ok": aw is not None, "shared": bool(row["shared"])}
+        return {"id": row["id"], "start": row["start_ts"], "since": since,
+                "hb": row["heartbeat_ts"] or row["updated_ts"], "acc": acc, "snap": dict(acc),
+                "status": "running", "end": None, "dirty": False, "saved": since}
+
+    def _save(self, r: dict) -> None:
+        s = r["snap"]
+        self.store.execute(
+            "UPDATE runs SET end_ts=?, updated_ts=?, heartbeat_ts=?, status=?, wh=?, cost=?,"
+            " peak_w=?, secs_known=?, co2_g=?, co2_wh=?, above_idle_wh=?, above_idle_cost=?,"
+            " shared=? WHERE id=?",
+            (r["end"], r["hb"] if r["end"] is None else r["end"], r["hb"], r["status"],
+             s["wh"], s["cost"], s["peak"], s["secs"], s["co2_g"], s["co2_wh"],
+             s["above_wh"] if s["idle_ok"] else None, s["above_cost"] if s["idle_ok"] else None,
+             int(s["shared"]), r["id"]))
+
+    def _running(self) -> list[dict]:
+        return [r for r in self.runs.values() if r["end"] is None]
+
+    def active(self) -> bool:
+        return any(r["end"] is None for r in list(self.runs.values()))
+
+    def first_since(self) -> float | None:
+        with self.lock:
+            return min((r["since"] for r in self._running()), default=None)
+
+    def open(self, fields: dict, now: float) -> int:
+        """Insert the row and start crediting from the next whole interval.
+        OverflowError past MAX_OPEN; sqlite3.Error when it cannot be stored."""
+        with self.lock:
+            if len(self._running()) >= self.MAX_OPEN:
+                raise OverflowError(f"at most {self.MAX_OPEN} tracked runs can be open")
+            cols = {"start_ts": now, "updated_ts": now, "heartbeat_ts": now, "source": "tracked",
+                    "status": "running", "shared": 0, "above_idle_wh": 0.0,
+                    "above_idle_cost": 0.0, "co2_g": 0.0, "co2_wh": 0.0, **fields}
+            rid = self.store.execute(
+                f"INSERT INTO runs ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                tuple(cols.values()))
+            acc = dict(self.ZERO)
+            self.runs[rid] = {"id": rid, "start": now, "since": now, "hb": now, "acc": acc,
+                              "snap": dict(acc), "status": "running", "end": None,
+                              "dirty": False, "saved": now}
+            return rid
+
+    def heartbeat(self, rid: int, now: float) -> bool:
+        """The client is alive. A lost run is reopened (see REOPEN_S): it resumes
+        from what was stored, and the time it was lost stays missing. True when
+        the run is open afterwards."""
+        with self.lock:
+            r = self.runs.get(rid)
+            if r is not None:
+                if r["end"] is None:
+                    r["hb"], r["snap"], r["dirty"] = now, dict(r["acc"]), True
+                return r["end"] is None
+            if len(self._running()) >= self.MAX_OPEN:
+                return False
+            rows = self.store.query("SELECT * FROM runs WHERE id=? AND source='tracked'"
+                                    " AND status='lost'", (rid,))
+            if not rows or not 0 <= now - (rows[0]["end_ts"] or 0) <= self.REOPEN_S:
+                return False
+            r = self._from_row(rows[0], now)
+            r["hb"] = now
+            try:
+                self._save(r)
+            except sqlite3.Error:
+                return False
+            self.runs[rid] = r
+        print(f"pikneo: tracked run {rid} heard from again; reopened", file=sys.stderr, flush=True)
+        return True
+
+    def stop(self, rid: int, status: str, now: float, write) -> bool:
+        """Close an open run at `now` with its totals so far. False when it was
+        not open. A failed write keeps it here, to be retried by tick()."""
+        with self.lock:
+            r = self.runs.get(rid)
+            if r is None or r["end"] is not None:
+                return False
+            r.update(snap=dict(r["acc"]), hb=now, end=now, status=status, dirty=True)
+            if write(self._save, r):
+                del self.runs[rid]
+            return True
+
+    def credit(self, t0: float, t1: float, total_w: float, complete: bool, rate: float,
+               g_per_kwh: float | None, idle_w: float | None) -> bool:
+        """One sample interval, as booked into hourly. True when any run took it."""
+        with self.lock:
+            active = [r for r in self._running() if r["since"] <= t0]
+            n = len(active)
+            if not n:
+                return False
+            hours = (t1 - t0) / 3600.0
+            wh = total_w * hours / n
+            above = None if idle_w is None else max(0.0, total_w - idle_w) * hours / n
+            for r in active:
+                a = r["acc"]
+                a["shared"] = a["shared"] or n > 1
+                if not complete:
+                    continue                    # missing time: seconds grow, secs do not
+                a["wh"] += wh
+                a["cost"] += wh / 1000.0 * rate
+                a["secs"] += t1 - t0
+                if g_per_kwh is not None:
+                    a["co2_wh"] += wh
+                    a["co2_g"] += wh / 1000.0 * g_per_kwh
+                a["peak"] = total_w if a["peak"] is None else max(a["peak"], total_w)
+                if above is None:
+                    a["idle_ok"] = False        # a partial "above idle" would read as the whole
+                else:
+                    a["above_wh"] += above
+                    a["above_cost"] += above / 1000.0 * rate
+            return True
+
+    def tick(self, now: float, write, force: bool = False) -> None:
+        """Sampler side: close runs past the timeout as lost, write what changed."""
+        timeout = self.timeout
+        with self.lock:
+            for r in list(self.runs.values()):
+                if r["end"] is None and now - r["hb"] > timeout:
+                    # The snapshot stays the last heartbeat's, and so does the end.
+                    r.update(end=r["hb"], status="lost", dirty=True)
+                    print(f"pikneo: tracked run {r['id']} lost: no word from its client for "
+                          f"{now - r['hb']:.0f} s", file=sys.stderr, flush=True)
+                if r["dirty"] and (force or r["end"] is not None
+                                   or now - r["saved"] >= self.FLUSH_S):
+                    if write(self._save, r):
+                        r["dirty"], r["saved"] = False, now
+                        if r["end"] is not None:
+                            del self.runs[r["id"]]
+
+    def rows(self) -> dict[int, dict]:
+        """id -> the live columns of each run held here, to lay over its stored row."""
+        with self.lock:
+            out = {}
+            for rid, r in self.runs.items():
+                a = r["acc"] if r["end"] is None else r["snap"]
+                out[rid] = {"start_ts": r["start"], "end_ts": r["end"], "status": r["status"],
+                            "heartbeat_ts": r["hb"], "wh": a["wh"], "cost": a["cost"],
+                            "peak_w": a["peak"], "secs_known": a["secs"], "co2_g": a["co2_g"],
+                            "co2_wh": a["co2_wh"],
+                            "above_idle_wh": a["above_wh"] if a["idle_ok"] else None,
+                            "above_idle_cost": a["above_cost"] if a["idle_ok"] else None,
+                            "shared": int(a["shared"])}
+            return out
+
+    def shift(self, step: float) -> None:
+        """Follow a wall-clock step, as RunTracker.shift does."""
+        with self.lock:
+            for r in self.runs.values():
+                for key in ("start", "since", "hb", "saved", "end"):
+                    if r[key] is not None:
+                        r[key] += step
 
 
 def default_mac(route: Path = Path("/proc/net/route"),
@@ -3700,7 +3955,9 @@ def _co2_kg(kwh: float, g_per_kwh: float | None) -> float | None:
 
 
 RUN_FIELDS = ["id", "start", "end", "seconds", "kwh", "cost", "co2_kg", "peak_w", "avg_w",
-              "name", "user", "container", "cmd", "label", "tags", "running"]
+              "name", "user", "container", "cmd", "label", "tags", "running",
+              "source", "status", "link", "client", "shared", "kwh_above_idle", "cost_above_idle"]
+RUN_SOURCES = ("auto", "tracked")
 
 
 def _col(row, key):
@@ -3717,6 +3974,7 @@ def shape_run(row, now: float, g_per_kwh: float | None = None, cmds: bool = True
     known = row["secs_known"]
     tags = _col(row, "tags")
     grams = _col(row, "co2_g")
+    above = _col(row, "above_idle_wh")
     if grams is None:       # recorded before CO2 was stored: the fixed factor, as ever
         co2_kg = _co2_kg(row["wh"] / 1000.0, g_per_kwh)
     else:                   # only the energy that had an intensity: a lower bound when partial
@@ -3733,18 +3991,33 @@ def shape_run(row, now: float, g_per_kwh: float | None = None, cmds: bool = True
             # With record_commands off a line stored earlier is not shown either.
             "cmd": _col(row, "cmd") if cmds else None,
             "label": _col(row, "label"), "tags": tags.split(",") if tags else [],
-            "running": end is None}
+            "running": end is None,
+            # NULL in rows from before tracked runs existed: those were all auto.
+            "source": _col(row, "source") or "auto",
+            "status": _col(row, "status") or ("running" if end is None else "done"),
+            "link": _col(row, "link"), "client": _col(row, "client"),
+            "shared": bool(_col(row, "shared")),
+            # None when the idle level was unknown for any part of the run.
+            "kwh_above_idle": None if above is None else above / 1000.0,
+            "cost_above_idle": None if above is None else _col(row, "above_idle_cost")}
 
 
 def runs_list(store: Store, limit: int = 50, now: float | None = None,
               g_per_kwh: float | None = None, cmds: bool = True,
-              tag: str | None = None, q: str | None = None) -> list[dict]:
+              tag: str | None = None, q: str | None = None, source: str | None = None,
+              live: dict | None = None) -> list[dict]:
+    """`live`: TrackedRuns.rows(), laid over the stored rows of open tracked
+    runs, whose stored figures are as of their last heartbeat."""
     now = time.time() if now is None else now
     filtered = bool(tag or q)
+    where = " WHERE COALESCE(source, 'auto') = ?" if source else ""
     # A filter applies before the limit, or the newest N rows could hide a match.
-    rows = store.query("SELECT * FROM runs ORDER BY start_ts DESC, id DESC"
-                       + ("" if filtered else " LIMIT ?"), () if filtered else (limit,))
-    runs = [shape_run(r, now, g_per_kwh, cmds) for r in rows]
+    rows = store.query(f"SELECT * FROM runs{where} ORDER BY start_ts DESC, id DESC"
+                       + ("" if filtered else " LIMIT ?"),
+                       ((source,) if source else ()) + (() if filtered else (limit,)))
+    live = live or {}
+    runs = [shape_run({**dict(r), **live[r["id"]]} if r["id"] in live else r,
+                      now, g_per_kwh, cmds) for r in rows]
     if tag:
         runs = [r for r in runs if tag.lower() in r["tags"]]
     if q:
@@ -3800,32 +4073,40 @@ def runs_summary(store: Store, days: int, by: str, now: float | None = None,
 TAG_OK = re.compile(r"[A-Za-z0-9_.\-]{1,24}")
 
 
-def parse_run_edit(body: bytes) -> dict:
-    """{"label": str|None, "tags": str|None} for the keys given; ValueError with
-    a message fit for a 400. An empty string clears. Tags come back lower-case,
-    de-duplicated, comma-separated."""
+def _json_body(body: bytes):
     try:
-        data = json.loads(body.decode("utf-8"))
+        return json.loads(body.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise ValueError("the body must be JSON") from None
-    if not isinstance(data, dict) or not data:
-        raise ValueError('expected {"label": "...", "tags": "a, b"}')
-    unknown = sorted(set(data) - {"label", "tags"})
+
+
+def _one_line(name: str, value, cap: int) -> str | None:
+    """Stripped text, None when empty; ValueError unless one printable line of <= cap."""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be text")
+    value = value.strip()
+    if len(value) > cap:
+        raise ValueError(f"{name} must be at most {cap} characters")
+    if not value.isprintable():
+        raise ValueError(f"{name} must be one line of printable characters")
+    return value or None
+
+
+def run_fields(data: dict, allowed: tuple, lists: bool = False) -> dict:
+    """Validated run columns from a client's JSON object, for the keys given;
+    ValueError with a message fit for a 400. Tags come back lower-case,
+    de-duplicated, comma-separated; `cmd` masked like a command line read from
+    /proc. An empty string clears. `lists`: tags may also come as a list."""
+    unknown = sorted(set(map(str, data)) - set(allowed))
     if unknown:
-        raise ValueError(f"unknown key: {', '.join(map(str, unknown))}")
+        raise ValueError(f"unknown key: {', '.join(unknown)}")
     out: dict = {}
     if "label" in data:
-        label = data["label"]
-        if not isinstance(label, str):
-            raise ValueError("label must be text")
-        label = label.strip()
-        if len(label) > 80:
-            raise ValueError("label must be at most 80 characters")
-        if not label.isprintable():
-            raise ValueError("label must be one line of printable characters")
-        out["label"] = label or None
+        out["label"] = _one_line("label", data["label"], 80)
     if "tags" in data:
         tags = data["tags"]
+        if lists and isinstance(tags, list) and all(isinstance(t, str) for t in tags):
+            tags = ",".join(tags)
         if not isinstance(tags, str):
             raise ValueError("tags must be comma-separated text")
         seen: list[str] = []
@@ -3839,7 +4120,49 @@ def parse_run_edit(body: bytes) -> dict:
         if len(seen) > 8:
             raise ValueError("at most 8 tags")
         out["tags"] = ",".join(seen) or None
+    if "link" in data:
+        link = _one_line("link", data["link"], 500)
+        if link is not None:
+            try:
+                parts = urlparse(link)
+                scheme, host = parts.scheme.lower(), parts.hostname
+            except ValueError:
+                scheme = host = None
+            # Shown as a link on the dashboard: javascript: and the like never are.
+            if scheme not in ("http", "https") or not host or " " in link:
+                raise ValueError("link must be an http:// or https:// URL with a host")
+        out["link"] = link
+    for name in ("client", "user"):
+        if name in data:
+            out[name] = _one_line(name, data[name], 64)
+    if "cmd" in data:
+        cmd = data["cmd"]
+        if isinstance(cmd, list) and all(isinstance(a, str) for a in cmd):
+            args = cmd
+        elif isinstance(cmd, str):
+            try:
+                args = shlex.split(cmd)
+            except ValueError:
+                args = cmd.split()
+        else:
+            raise ValueError("cmd must be text or a list of arguments")
+        # The same masking as a command line read from /proc: always on.
+        out["cmd"] = mask_cmdline("\0".join(args).encode("utf-8", "replace"))
+    if "pid" in data:
+        pid = data["pid"]
+        if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < 2 ** 31:
+            raise ValueError("pid must be a process id")
+        out["pid"] = pid
     return out
+
+
+def parse_run_edit(body: bytes) -> dict:
+    """{"label": str|None, "tags": str|None} for the keys given; ValueError with
+    a message fit for a 400. An empty string clears."""
+    data = _json_body(body)
+    if not isinstance(data, dict) or not data:
+        raise ValueError('expected {"label": "...", "tags": "a, b"}')
+    return run_fields(data, ("label", "tags"))
 
 
 def edit_run(store: Store, run_id: int, changes: dict) -> dict | None:
@@ -3849,6 +4172,33 @@ def edit_run(store: Store, run_id: int, changes: dict) -> dict | None:
     sets = ", ".join(f"{k}=?" for k in changes)
     store.execute(f"UPDATE runs SET {sets} WHERE id=?", (*changes.values(), run_id))
     return store.query("SELECT * FROM runs WHERE id=?", (run_id,))[0]
+
+
+TRACK_STATUSES = ("done", "failed")    # what a client may report when it stops
+
+
+def track_run(monitor: "Monitor", run_id: int, cmds: bool = True) -> dict | None:
+    """One run in the /api/runs shape, live when it is a tracked run still held
+    in memory; None for an unknown id."""
+    rows = monitor.store.query("SELECT * FROM runs WHERE id=?", (run_id,))
+    if not rows:
+        return None
+    live = monitor.tracked.rows().get(run_id)
+    row = {**dict(rows[0]), **live} if live else rows[0]
+    return shape_run(row, time.time(), carbon_factor(monitor.cfg), cmds)
+
+
+def track_now(monitor: "Monitor") -> dict:
+    """The machine right now, for a client watching its run. A reading missing
+    its GPU term is not a total: None, like every other unknown."""
+    latest = monitor.latest or {}
+    whole = bool(latest) and not latest.get("partial")
+    total = latest.get("total_w") if whole else None
+    co2 = monitor.carbon.at(time.time())
+    return {"power_w": total, "gpu_w": latest.get("gpu_w") if whole else None,
+            "cpu_w": latest.get("cpu_w"),
+            "cost_per_h": None if total is None else total / 1000.0 * monitor.rate,
+            "co2_g_per_h": None if total is None or co2 is None else total / 1000.0 * co2}
 
 
 HISTORY_COLUMNS = ("total", "gpu", "cpu", "other", "kwh", "cost", "gpu_temp", "cpu_temp", "busy_frac")
@@ -4117,6 +4467,7 @@ class Monitor:
         # tariff, carbon, alert, thresholds, budget, suspend, digest
         self.apply_settings(cfg, build_policies(cfg, store))
         self.runs = RunTracker(cfg, store)
+        self.tracked = TrackedRuns(self.cfg, store)
         self.mac = default_mac()          # once: the route does not change per request
         self.net = NetReader()
         self.demo = bool(system) if demo is None else demo
@@ -4232,6 +4583,7 @@ class Monitor:
         print(f"pikneo: system clock stepped {step:+.0f} s; durations keep counting "
               "real time", file=sys.stderr, flush=True)
         self.runs.shift(step)
+        self.tracked.shift(step)
         for obj in (self.alert, *self.thresholds.values(), self.budget, self.suspend,
                     self.tariff, self.carbon):
             shift_clock(obj, step)
@@ -4313,12 +4665,24 @@ class Monitor:
                 # whole session is wrong the moment the price moves.
                 self.session_cost += wh / 1000.0 * rate
                 run_wh, run_cost = wh, wh / 1000.0 * rate
+            if self.tracked.active():
+                # The learned idle draw, asked of SQL at most once an hour.
+                self.tracked.credit(self._prev_ts, now, total_w, gpu_known, rate, g,
+                                    self.alert.learned(now)[1])
         self._flush_energy(gap_max)
         self._prev_ts, self._prev_steady = now, steady
 
-        self._write(self.runs.observe, now, busy, run_wh, run_cost,
-                    total_w if gpu_known else None, gpu.get("procs") or [], g)
-        self.suspend.observe(now, busy, util, self.runs.current() is not None)
+        # A run the job declared wins over a guess from outside: no auto run
+        # while one is open, so the same energy is never in two runs.
+        first = self.tracked.first_since()
+        if first is not None:
+            self._write(self.runs.interrupt, first)
+        else:
+            self._write(self.runs.observe, now, busy, run_wh, run_cost,
+                        total_w if gpu_known else None, gpu.get("procs") or [], g)
+        self.tracked.tick(now, self._write)
+        self.suspend.observe(now, busy, util,
+                             self.runs.current() is not None or self.tracked.active())
 
         # The live view keeps numbers so the API shape is unchanged; `partial`
         # and the existing gpu.error flag are how a client knows the total is
@@ -4906,6 +5270,19 @@ def health(monitor: Monitor, period_totals: dict, cfg: dict,
     }
 
 
+def current_run(monitor: Monitor, g_per_kwh: float | None) -> dict | None:
+    """/api/now's run: the oldest open tracked run, with how many are open
+    (`tracked_open`), else the auto run as before, else None."""
+    live = monitor.tracked.rows()
+    open_ = sorted((r["start_ts"], rid) for rid, r in live.items() if r["end_ts"] is None)
+    if open_:
+        run = track_run(monitor, open_[0][1],
+                        bool(monitor.cfg["activity"].get("record_commands", True)))
+        if run is not None:
+            return {**run, "tracked_open": len(open_)}
+    return monitor.runs.current(g_per_kwh)
+
+
 def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
     latest = dict(monitor.latest)
     if not latest:
@@ -4961,7 +5338,7 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
         "alert": latest.get("alert") or {"active": False, "since": None, "threshold_w": None,
                                          "auto": False, "learning": None},
         "alerts": latest.get("alerts", []),
-        "run": monitor.runs.current(carbon),
+        "run": current_run(monitor, carbon),
         "suspend": {"enabled": monitor.suspend.enabled,
                     "in_s": monitor.suspend.remaining(time.time())},
         "totals": period_totals,
@@ -5323,6 +5700,7 @@ ROUTES = [
            [_p("limit", "integer", "1 to 1000. Default 50."),
             _p("tag", "string", "Only runs carrying this tag."),
             _p("q", "string", "Only runs whose label, name, command, user or tags contain this text."),
+            _p("source", "string", "tracked (opened by a client) or auto (detected)."),
             _p("format", "string", "csv for a download instead of JSON.")]),
     _route("GET", "/api/runs/summary", "read", "Energy, cost, run count and hours grouped per user, container or process name.",
            [_p("by", "string", "user, container or name. Default user."),
@@ -5334,6 +5712,9 @@ ROUTES = [
             _p("watts", "number", "Draw while it runs, 10 to 20000.", True),
             _p("within", "number", "Only consider starts within this many hours."),
             _p("deadline", "number", "The job must be finished by this Unix time.")]),
+    _route("GET", "/api/track/<id>", "read",
+           "One run so far, live, with the machine's draw now. With an admin key and "
+           "X-Pikneo-Write: 1 it is also the run's heartbeat."),
     _route("GET", "/api/peers", "read", "This machine and the peers it polls, with a combined total."),
     _route("GET", "/api/calibration", "read", "30-second averages used to fit the baseline and PSU efficiency."),
     _route("GET", "/api/settings", "read",
@@ -5358,6 +5739,18 @@ ROUTES = [
     _route("POST", "/api/runs/<id>", "admin", "Label or tag one run.",
            [_p("body", "json", '{"label": "text", "tags": "a, b"}; an empty string clears.', True)],
            write=True),
+    _route("POST", "/api/track", "admin",
+           "Open a tracked run: a job declaring itself. Energy is booked to it until it stops; "
+           "it must send a heartbeat every heartbeat_s or it is closed as lost.",
+           [_p("body", "json", '{"label", "tags", "link", "client", "cmd", "user", "pid"}, all '
+               "optional. pid is read from /proc only for a loopback caller.", True)], write=True),
+    _route("POST", "/api/track/<id>", "admin",
+           "Label, tag or link a tracked run; also its heartbeat. {} is a heartbeat alone.",
+           [_p("body", "json", '{"label": "text", "tags": "a, b", "link": "https://..."}', True)],
+           write=True),
+    _route("POST", "/api/track/<id>/stop", "admin",
+           "Close a tracked run and return it. Stopping a closed run returns it unchanged.",
+           [_p("body", "json", '{} or {"status": "done" | "failed"}.', True)], write=True),
     _route("POST", "/api/contract/text", "admin", "Extract and redact the text of a contract PDF. Nothing is stored.",
            [_p("body", "application/pdf", "The PDF, up to 10 MB.", True)], write=True),
     _route("POST", "/api/contract/analyse", "admin", "Ask the configured language model to read prices out of contract text.",
@@ -5745,6 +6138,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         route = urlparse(self.path)
         path = route.path.rstrip("/") or "/"
+        track_id = re.fullmatch(r"/api/track/(\d{1,12})", path)
+        if track_id:
+            path = "/api/track/<id>"
         try:
             if path in PUBLIC_ROUTES:     # before the token check: see PUBLIC_ROUTES
                 body, ctype = public_asset(path)
@@ -5801,8 +6197,12 @@ class Handler(BaseHTTPRequestHandler):
                     limit = 50
                 tag = (q.get("tag") or [""])[0].strip()
                 text = (q.get("q") or [""])[0].strip()
+                source = (q.get("source") or [""])[0].strip() or None
+                if source is not None and source not in RUN_SOURCES:
+                    return self._json({"error": "source must be tracked or auto"}, 400)
                 runs = runs_list(self.store, limit, g_per_kwh=carbon_factor(self.cfg),
-                                 cmds=self._cmds(), tag=tag, q=text)
+                                 cmds=self._cmds(), tag=tag, q=text, source=source,
+                                 live=self.monitor.tracked.rows())
                 if (q.get("format") or [""])[0] == "csv":
                     self._send(200, runs_csv(runs).encode(), "text/csv; charset=utf-8",
                                extra=[("Content-Disposition",
@@ -5817,6 +6217,19 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": str(exc)}, 400)
                 else:
                     self._json(payload)
+            elif path == "/api/track/<id>":
+                run_id = int(track_id.group(1))
+                # Only a request that could also write keeps a run alive: a
+                # read-only viewer must not hold up a dead client's run, and the
+                # write header is what a cross-origin page cannot send unasked.
+                if self._settings_admin() and (self.headers.get("X-Pikneo-Write") or self.headers.get(
+                        OLD_WRITE_HEADER) or "").strip() == "1":
+                    self.monitor.tracked.heartbeat(run_id, time.time())
+                run = track_run(self.monitor, run_id, self._cmds())
+                if run is None:
+                    return self._json({"error": "no such run"}, 404)
+                self._json({**run, "now": track_now(self.monitor),
+                            "symbol": self.cfg["tariff"]["symbol"]})
             elif path == "/api/peers":
                 self._json(peers_payload(now_payload(self.monitor, self.store, self.cfg),
                                          self.peers, time.time()))
@@ -5894,6 +6307,9 @@ class Handler(BaseHTTPRequestHandler):
     WRITE_ROUTES = {"/api/settings": ("application/json", SETTINGS_BODY_MAX),
                     "/api/calibration": ("application/json", SETTINGS_BODY_MAX),
                     "/api/runs/<id>": ("application/json", 1024),
+                    "/api/track": ("application/json", 4096),
+                    "/api/track/<id>": ("application/json", 2048),
+                    "/api/track/<id>/stop": ("application/json", 1024),
                     "/api/contract/text": ("application/pdf", CONTRACT_PDF_MAX),
                     "/api/contract/analyse": ("application/json", CONTRACT_BODY_MAX),
                     "/api/digest/test": ("application/json", 1024),
@@ -5912,12 +6328,18 @@ class Handler(BaseHTTPRequestHandler):
             run_id = re.fullmatch(r"/api/runs/(\d{1,12})", path)
             if run_id:
                 path = "/api/runs/<id>"
+            track_id = re.fullmatch(r"/api/track/(\d{1,12})(/stop)?", path)
+            if track_id:
+                path = "/api/track/<id>" + (track_id.group(2) or "")
             if path not in self.WRITE_ROUTES:
                 return self._json({"error": "not found"}, 404)
             if path != "/api/settings" and self.command != "POST":
                 return self._json({"error": "only POST is allowed here"}, 405)
             client = self._client()
-            if not self.cfg["server"].get("settings_writable", True):
+            # Tracked runs are measurements, not settings: a box whose settings
+            # are locked still records what its jobs declare.
+            if (not self.cfg["server"].get("settings_writable", True)
+                    and path not in self.TRACK_ROUTES):
                 return self._json({"error": "changing settings from the web is turned off "
                                             "(server.settings_writable)"}, 403)
             ctype, limit = self.WRITE_ROUTES[path]
@@ -5929,6 +6351,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": refusal[1]}, refusal[0])
             if not self._settings_admin():
                 return self._json({"error": "changing settings needs an admin key"}, 403)
+            if path in self.TRACK_ROUTES:
+                return self._track(path, int(track_id.group(1)) if track_id else None, client)
             if path == "/api/runs/<id>":
                 changes = parse_run_edit(self.rfile.read(int(self.headers["Content-Length"])))
                 row = edit_run(self.store, int(run_id.group(1)), changes)
@@ -5983,6 +6407,59 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     do_DELETE = do_POST
+
+    TRACK_ROUTES = ("/api/track", "/api/track/<id>", "/api/track/<id>/stop")
+
+    def _track(self, path: str, run_id: int | None, client: str) -> None:
+        """The tracked-run writes, after do_POST's guards (admin scope included)."""
+        data = _json_body(self.rfile.read(int(self.headers["Content-Length"])))
+        if not isinstance(data, dict):
+            raise ValueError("the body must be a JSON object")
+        tracked, now = self.monitor.tracked, time.time()
+        symbol = self.cfg["tariff"]["symbol"]
+        if path == "/api/track":
+            fields = run_fields(data, ("label", "tags", "link", "client", "cmd", "user", "pid"),
+                                lists=True)
+            pid = fields.pop("pid", None)
+            # A pid names a process on this machine only when the caller is on it.
+            if pid is not None and is_loopback(client):
+                for key, value in resolve_process(pid).items():
+                    if value is not None:
+                        fields.setdefault(key, value)       # what the client said wins
+            if not self._cmds():
+                fields.pop("cmd", None)
+            if not fields.get("label") and fields.get("cmd"):
+                cmd = fields["cmd"]
+                fields["label"] = cmd if len(cmd) <= 80 else cmd[:79] + "\u2026"
+            try:
+                run_id = tracked.open(fields, now)
+            except OverflowError as exc:
+                return self._json({"error": str(exc)}, 429)
+            except sqlite3.Error as exc:
+                print(f"pikneo: could not open a tracked run: {exc!r}", file=sys.stderr, flush=True)
+                return self._json({"error": "the database cannot be written to right now"}, 503)
+            print(f"pikneo: tracked run {run_id} opened by {client}"
+                  + (f" ({fields['client']})" if fields.get("client") else ""),
+                  file=sys.stderr, flush=True)
+            return self._json({"id": run_id, "run": track_run(self.monitor, run_id, self._cmds()),
+                               "heartbeat_s": min(60.0, tracked.timeout / 3.0), "symbol": symbol})
+        if not self.store.query("SELECT 1 FROM runs WHERE id=? AND source='tracked'", (run_id,)):
+            return self._json({"error": "no such tracked run"}, 404)
+        if path == "/api/track/<id>/stop":
+            unknown = sorted(set(map(str, data)) - {"status"})
+            status = data.get("status", "done")
+            if unknown or status not in TRACK_STATUSES:
+                raise ValueError('expected {} or {"status": "done" | "failed"}')
+            # Already closed (or lost) is not an error: a client retrying a stop
+            # must not see its run fail. It gets the run as stored.
+            if tracked.stop(run_id, status, now, self.monitor._write):
+                print(f"pikneo: tracked run {run_id} stopped ({status})", file=sys.stderr, flush=True)
+        else:
+            changes = run_fields(data, ("label", "tags", "link"), lists=True)
+            tracked.heartbeat(run_id, now)
+            if changes:
+                edit_run(self.store, run_id, changes)
+        return self._json({**track_run(self.monitor, run_id, self._cmds()), "symbol": symbol})
 
     def _contract(self, path: str, client: str) -> None:
         """The two contract steps, after do_POST's guards. Content-Length was
@@ -6398,6 +6875,15 @@ DEMO_JOBS = {"python train.py": ("ana", "python train.py --config resnet50.yaml"
 DEMO_CONTAINER = "trainer-7f3a"
 DEMO_LABELS = ((1, "resnet baseline", "vision,lr-sweep"), (3, "lr 3e-5 retry", "nlp,lr-sweep"),
                (6, "final eval run", "vision"))
+# Runs that were tracked (opened by a client), counted from the newest like the labels:
+# n -> (label, tags, link, client, status, a shared pair).
+DEMO_TRACKED = {0: ("resnet50 lr 0.1", "vision,lr-sweep", "https://example.com/runs/abc",
+                    "python-api 0.2.0", "done", False),
+                2: ("bert finetune", "nlp", "https://example.com/runs/def",
+                    "python-api 0.2.0", "lost", False),
+                4: ("vit pretrain", "vision", "https://example.com/runs/ghi",
+                    "python-api 0.2.0", "done", True),
+                5: ("python finetune.py --lr 3e-5", None, None, "pikneo run", "failed", False)}
 
 
 def demo_training(ts: float) -> bool:
@@ -6514,14 +7000,31 @@ def seed_demo(store: Store, cfg: dict, now: float, seed: int = 7) -> None:
         store.note_day(day, 0.0)
     # Counted from the newest run, so the labelled ones have energy on record.
     labels = {len(runs) - 1 - n: (label, tags) for n, label, tags in DEMO_LABELS}
+    tracked = {len(runs) - 1 - n: t for n, t in DEMO_TRACKED.items()}
+    idle_w = (DEMO_WATTS[False][0] + DEMO_WATTS[False][1] + base) / eff
     for n, (start, stop, name, _, wh, peak, secs, cost) in enumerate(runs):
         user, cmd = DEMO_JOBS[name]
         container = DEMO_CONTAINER if name == DEMO_NAMES[0] and n % 3 == 0 else None
         label, tags = labels.get(n, (None, None))
-        store.execute("INSERT INTO runs (start_ts, end_ts, updated_ts, wh, cost, peak_w, secs_known,"
-                      " name, user, container, cmd, label, tags) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (start, stop, stop, wh, cost, peak, secs, name, user, container, cmd,
-                       label, tags))
+        row = {"start_ts": start, "end_ts": stop, "updated_ts": stop, "wh": wh, "cost": cost,
+               "peak_w": peak, "secs_known": secs, "name": name, "user": user,
+               "container": container, "cmd": cmd, "label": label, "tags": tags}
+        copies = [row]
+        if n in tracked:
+            # Declared by a client rather than detected. A shared pair is one
+            # stretch of energy split in two, so the tables still agree.
+            t_label, t_tags, link, client, status, pair = tracked[n]
+            above = max(0.0, wh - idle_w * secs / 3600.0)
+            row.update(source="tracked", status=status, link=link, client=client,
+                       label=t_label, tags=t_tags, heartbeat_ts=stop, shared=int(pair),
+                       above_idle_wh=above, above_idle_cost=cost * above / wh if wh else 0.0)
+            if pair:
+                for key in ("wh", "cost", "above_idle_wh", "above_idle_cost"):
+                    row[key] /= 2.0
+                copies.append({**row, "label": t_label + " (eval)", "link": None})
+        for r in copies:
+            store.execute(f"INSERT INTO runs ({', '.join(r)}) VALUES ({', '.join('?' * len(r))})",
+                          tuple(r.values()))
 
 
 def build_demo(tmp: Path) -> Monitor:
@@ -7112,6 +7615,405 @@ def platform_readers(cfg: dict) -> dict:
     return mac_readers(cfg) if IS_APPLE_SILICON else {}
 
 
+# --------------------------------------------------------------------------- Python API
+#
+# For training code that wants to record its own energy and cost:
+#
+#     import pikneo
+#     with pikneo.track("resnet50 baseline", tags=["vision"]) as run:
+#         for step, batch in enumerate(loader):
+#             loss = train_step(batch)
+#             log({"loss": loss, **run.metrics()})   # cheap: the cached reading
+#     print(run)      # resnet50 baseline: 1 h 12 m, 0.41 kWh, €0.12, 0.16 kg CO2
+#
+# The run is opened on the daemon (POST /api/track), which books the machine's
+# energy to it until it stops. The rule above every other here: this must never
+# break or slow the training. Each request has a short timeout, every failure
+# is swallowed, kept on the run (`measured`, `error`) and warned about once,
+# and after start() all waiting on the network happens on one background
+# thread per run. Importing the module starts nothing: no thread, no socket.
+#
+# Fork: a child (a DataLoader worker) inherits the run but not its thread, and
+# maybe a lock held mid-request. Everything below checks the pid first and is
+# inert in a child, which therefore never reports, stops or waits.
+
+_TRACK_OPEN: set = set()        # sessions open in this process, for the exit hook
+_TRACK_HOOKED: list = []        # non-empty once the exit hook is registered
+_TRACK_RETRY_S = 30.0           # how often an unreachable daemon is tried again
+
+
+def _track_why(exc: BaseException) -> str:
+    """A short reason for a failed request: never the URL or the token."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            return f"HTTP {exc.code}: {str(json.loads(exc.read(2000))['error'])[:120]}"
+        except Exception:
+            return f"HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        return str(exc.reason)[:120]
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timed out"
+    return type(exc).__name__
+
+
+def _track_number(value) -> float | None:
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return float(value) if ok and math.isfinite(value) else None
+
+
+class _TrackSession:
+    """What a TrackedRun shares with its background thread. The thread holds
+    this and never the run, so an abandoned run can be collected; collecting
+    it only raises a flag, and the thread closes the run."""
+
+    def __init__(self, label: str, url: str, token: str | None, timeout: float, body: dict,
+                 min_interval: float):
+        self.label, self.url, self.token, self.timeout = label, url, token, timeout
+        self.body, self.pending = body, {}       # the open request; updates not yet sent
+        self.pid, self.lock, self.wake = os.getpid(), threading.Lock(), threading.Event()
+        self.id = self.run = self.symbol = self.error = self.note = None
+        self.metrics: dict = {}
+        self.heartbeat_s, self.min_interval = 60.0, min_interval
+        self.started, self.asked = time.monotonic(), float("-inf")
+        self.ended: float | None = None
+        self.closed = self.final = self.abandoned = self.warned = False
+        self.tries = 0
+
+    def call(self, method: str, path: str, body: dict | None = None,
+             timeout: float | None = None, heartbeat: bool = False):
+        headers = {}
+        if self.token:      # both names: see the COMPATIBILITY block
+            headers["X-Pikneo-Token"] = headers[OLD_TOKEN_HEADER] = self.token
+        if body is not None or heartbeat:
+            headers["X-Pikneo-Write"] = headers[OLD_WRITE_HEADER] = "1"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(self.url + path, method=method, headers=headers,
+                                         data=None if body is None else json.dumps(body).encode())
+        with _open(request, self.timeout if timeout is None else timeout) as response:
+            return json.loads(read_capped(response))
+
+    def fail(self, exc: BaseException | None, why: str | None = None) -> None:
+        self.error = why or _track_why(exc)
+        if not self.warned:
+            self.warned = True
+            warnings.warn(f"pikneo: run {self.label!r} is not being measured ({self.error}); "
+                          "training carries on", RuntimeWarning, stacklevel=4)
+
+    def apply(self, data: dict, final: bool = False) -> None:
+        run, now = data.get("run", data), data.get("now") or {}
+        m = {}
+        for key, value in (("power_w", now.get("power_w")), ("gpu_w", now.get("gpu_w")),
+                           ("cpu_w", now.get("cpu_w")), ("energy_kwh", run.get("kwh")),
+                           ("cost", run.get("cost")), ("cost_per_h", now.get("cost_per_h")),
+                           ("co2_kg", run.get("co2_kg")),
+                           ("energy_above_idle_kwh", run.get("kwh_above_idle"))):
+            if _track_number(value) is not None:     # unknown is left out, never 0 or NaN
+                m[key] = float(value)
+        with self.lock:
+            if self.final and not final:
+                return      # a reading that crossed the stop in flight is older than it
+            self.final = self.final or final
+            self.run, self.metrics = run, m
+            self.symbol = data.get("symbol") or self.symbol
+
+    def open(self) -> None:
+        self.tries += 1
+        try:
+            data = self.call("POST", "/api/track", self.body)
+            run_id = int(data["id"])
+        except Exception as exc:
+            return self.fail(exc)
+        with self.lock:
+            self.id, closed = run_id, self.closed
+            self.heartbeat_s = min(60.0, max(5.0, _track_number(data.get("heartbeat_s")) or 60.0))
+        self.apply(data)
+        self.error = None
+        if self.tries > 1:
+            self.note = ("Pikneo answered only after the run had begun: the figures cover "
+                         "the part it measured.")
+        if closed:          # stop() came while this was in flight
+            self.close_remote("done", None)
+
+    def refresh(self, timeout: float | None = None) -> None:
+        with self.lock:
+            pending, self.pending = self.pending, {}
+        try:
+            if pending:
+                self.call("POST", f"/api/track/{self.id}", pending, timeout)
+            self.apply(self.call("GET", f"/api/track/{self.id}", timeout=timeout, heartbeat=True))
+            self.error = None
+        except Exception as exc:
+            with self.lock:
+                self.pending = {**pending, **self.pending}
+            self.fail(exc)
+
+    def close_remote(self, status: str, timeout: float | None) -> None:
+        try:
+            self.apply(self.call("POST", f"/api/track/{self.id}/stop", {"status": status},
+                                 timeout), final=True)
+        except Exception as exc:
+            self.fail(exc)
+            self.note = "The final figures did not arrive: these are from the last reading."
+
+    def finish(self, status: str, timeout: float | None = None) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            self.closed, self.ended = True, time.monotonic()
+            run_id = self.id
+        self.wake.set()
+        _TRACK_OPEN.discard(self)
+        if run_id is not None:
+            self.close_remote(status, timeout)
+
+    def abandon(self) -> None:          # weakref.finalize: no network, no waiting
+        if self.pid == os.getpid():
+            self.abandoned = True
+            self.wake.set()
+
+    def loop(self) -> None:
+        while True:
+            self.wake.wait(self.heartbeat_s if self.id is not None else _TRACK_RETRY_S)
+            self.wake.clear()
+            if self.closed:
+                return
+            if self.abandoned:
+                return self.finish("done")
+            if self.id is None:
+                self.open()
+            else:
+                self.refresh()
+
+
+def _track_exit() -> None:
+    """Close what is still open when the interpreter exits, briefly: the run
+    then ends as done rather than lost minutes later."""
+    for s in list(_TRACK_OPEN):
+        if s.pid == os.getpid():
+            try:
+                s.finish("done", min(0.5, s.timeout))
+            except Exception:
+                pass
+
+
+def _track_figure(name: str, doc: str):
+    return property(lambda self: _track_number((self._s.run or {}).get(name) if self._s else None),
+                    doc=doc)
+
+
+class TrackedRun:
+    """One run declared to the Pikneo daemon. Use it as a context manager, as
+    a decorator (each call is its own run), or with start() and stop().
+
+    Every figure is None until known. `measured` says whether the daemon was
+    reached at all; `error` is the last failure, `note` a caveat on the figures.
+    """
+
+    def __init__(self, label: str | None = None, *, tags=None, link: str | None = None,
+                 url: str | None = None, token: str | None = None, timeout: float = 2.0,
+                 min_interval: float = 10.0):
+        self._args = {"tags": tags, "link": link, "url": url, "token": token,
+                      "timeout": timeout, "min_interval": min_interval}
+        argv = getattr(sys, "argv", None) or [""]
+        script = os.path.basename(str(argv[0])) if argv[0] not in ("", "-c", "-m") else ""
+        text = "".join(c for c in str(label or script or "python") if c.isprintable()).strip()
+        self.label = (text if len(text) <= 80 else text[:79] + "…") or "python"
+        self._explicit = label is not None
+        self._s: _TrackSession | None = None
+
+    # -- control --------------------------------------------------------------
+    def start(self) -> "TrackedRun":
+        """Open the run. Returns at once when the daemon answers, after `timeout`
+        when it hangs; never raises. Starting twice does nothing."""
+        if self._s is not None:
+            return self
+        try:
+            a = self._args
+            url = str(a["url"] or os.environ.get("PIKNEO_URL") or "").rstrip("/")
+            if not url:
+                try:
+                    port = int(load_config(HERE / "config.toml", overrides=False)["server"]["port"])
+                except Exception:
+                    port = 8787
+                url = f"http://127.0.0.1:{port}"
+            token = (a["token"] or os.environ.get("PIKNEO_TOKEN")
+                     or os.environ.get(OLD_TOKEN_ENV) or None)
+            body: dict = {"label": self.label, "client": f"python-api {__version__}",
+                          "cmd": [str(x) for x in (getattr(sys, "orig_argv", None) or sys.argv)],
+                          "pid": os.getpid()}
+            try:
+                body["user"] = pwd.getpwuid(os.getuid()).pw_name
+            except (KeyError, OSError):
+                pass
+            if a["tags"]:
+                body["tags"] = [a["tags"]] if isinstance(a["tags"], str) else list(a["tags"])
+            if a["link"]:
+                body["link"] = a["link"]
+            s = self._s = _TrackSession(self.label, url, token, float(a["timeout"]), body,
+                                        float(a["min_interval"]))
+            if urlparse(url).scheme not in ("http", "https") or not urlparse(url).hostname:
+                s.closed = True
+                s.fail(None, "the daemon URL must be http:// or https://")
+                return self
+            _TRACK_OPEN.add(s)
+            if not _TRACK_HOOKED:
+                _TRACK_HOOKED.append(atexit.register(_track_exit))
+            fin = weakref.finalize(self, s.abandon)
+            fin.atexit = False              # exit is _track_exit's job
+            s.open()
+            threading.Thread(target=s.loop, name="pikneo-track", daemon=True).start()
+        except Exception as exc:            # never the caller's problem
+            if self._s is not None:
+                self._s.fail(exc)
+        return self
+
+    def stop(self, status: str = "done") -> "TrackedRun":
+        """Close the run ("done" or "failed") and fetch its final figures.
+        Bounded by `timeout`; never raises; a second call does nothing."""
+        s = self._s
+        try:
+            if s is not None and s.pid == os.getpid():
+                s.finish(status if status in TRACK_STATUSES else "done")
+        except Exception:
+            pass
+        return self
+
+    def update(self, label: str | None = None, tags=None, link: str | None = None) -> "TrackedRun":
+        """Change the label, tags or link; sent by the background thread."""
+        s = self._s
+        try:
+            changes = {k: v for k, v in (("label", label), ("tags", tags), ("link", link))
+                       if v is not None}
+            if isinstance(changes.get("tags"), (list, tuple)):
+                changes["tags"] = list(changes["tags"])
+            if s is None:
+                if "label" in changes:
+                    self.label = str(changes["label"])
+                self._args.update({k: v for k, v in changes.items() if k != "label"})
+            elif s.pid == os.getpid() and not s.closed:
+                with s.lock:
+                    if s.id is None:
+                        s.body.update(changes)
+                    else:
+                        s.pending.update(changes)
+                s.wake.set()
+        except Exception:
+            pass
+        return self
+
+    def refresh(self) -> "TrackedRun":
+        """Fetch the figures now, in this thread (bounded by `timeout`)."""
+        s = self._s
+        try:
+            if s is not None and s.pid == os.getpid() and s.id is not None and not s.closed:
+                s.refresh()
+        except Exception:
+            pass
+        return self
+
+    def __enter__(self) -> "TrackedRun":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.stop("failed" if exc_type is not None else "done")
+        return False                        # the caller's exception goes on unchanged
+
+    def __call__(self, fn):
+        """As a decorator: every call of `fn` is a run of its own."""
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with TrackedRun(self.label if self._explicit else fn.__name__, **self._args):
+                return fn(*args, **kwargs)
+        return wrapper
+
+    # -- figures ----------------------------------------------------------------
+    kwh = _track_figure("kwh", "Energy booked to the run, kWh.")
+    cost = _track_figure("cost", "Its cost in the tariff currency (see `symbol`).")
+    co2_kg = _track_figure("co2_kg", "CO2, kg; None without a carbon intensity.")
+    seconds = _track_figure("seconds", "Duration as the daemon saw it.")
+    avg_w = _track_figure("avg_w", "Average draw over the measured time, W.")
+    peak_w = _track_figure("peak_w", "Highest machine draw seen during the run, W.")
+    kwh_above_idle = _track_figure("kwh_above_idle", "Energy above the machine's idle draw.")
+    cost_above_idle = _track_figure("cost_above_idle", "Cost of the energy above idle.")
+
+    id = property(lambda self: self._s.id if self._s else None)
+    symbol = property(lambda self: self._s.symbol if self._s else None)
+    measured = property(lambda self: bool(self._s and self._s.run is not None))
+    error = property(lambda self: self._s.error if self._s else None)
+    note = property(lambda self: self._s.note if self._s else None)
+
+    def metrics(self, prefix: str = "pikneo/") -> dict:
+        """The last reading as {prefix + name: float}, unknowns left out. Costs
+        microseconds: at most every `min_interval` it asks the background
+        thread for a fresh one, and never waits for it."""
+        s = self._s
+        if s is None or s.pid != os.getpid():
+            return {}
+        now = time.monotonic()
+        if now - s.asked >= s.min_interval:
+            s.asked = now
+            s.wake.set()
+        m = s.metrics
+        if not m:
+            return {}
+        out = {prefix + k: v for k, v in m.items()}
+        out[prefix + "elapsed_s"] = (s.ended or now) - s.started
+        return out
+
+    def summary(self, prefix: str = "pikneo/") -> dict:
+        """The run's figures as a flat dict, for an experiment tracker; unknowns left out."""
+        out = {prefix + key: value for key, value in (
+            ("energy_kwh", self.kwh), ("cost", self.cost), ("co2_kg", self.co2_kg),
+            ("seconds", self.seconds), ("avg_w", self.avg_w), ("peak_w", self.peak_w),
+            ("energy_above_idle_kwh", self.kwh_above_idle),
+            ("cost_above_idle", self.cost_above_idle)) if value is not None}
+        if self.id is not None:
+            out[prefix + "run_id"] = self.id
+        return out
+
+    def __str__(self) -> str:
+        try:
+            if not self.measured:
+                return f"{self.label}: not measured ({self.error or 'not started'})"
+            def num(v: float) -> str:       # 0.41, but 0.0023 rather than 0.00
+                return f"{v:.2f}" if v >= 0.1 or v == 0 else f"{v:.2g}"
+            parts = []
+            if self.seconds is not None:
+                h, rest = divmod(int(self.seconds), 3600)
+                parts.append(f"{h} h {rest // 60} m" if h else
+                             f"{rest // 60} m {rest % 60} s" if rest >= 60 else f"{rest} s")
+            if self.kwh is not None:
+                parts.append(f"{num(self.kwh)} kWh")
+            if self.cost is not None:
+                sym = self.symbol or ""
+                parts.append(f"{sym} {num(self.cost)}" if sym.isalpha() else f"{sym}{num(self.cost)}")
+            if self.co2_kg is not None:
+                parts.append(f"{num(self.co2_kg)} kg CO2")
+            return f"{self.label}: {', '.join(parts) or 'no figures yet'}"
+        except Exception:
+            return f"{getattr(self, 'label', 'run')}: (no summary)"
+
+    def __repr__(self) -> str:
+        try:
+            return f"<TrackedRun id={self.id} {str(self)!r}>"
+        except Exception:
+            return "<TrackedRun>"
+
+
+def track(label: str | None = None, *, tags=None, link: str | None = None,
+          url: str | None = None, token: str | None = None, timeout: float = 2.0) -> TrackedRun:
+    """A run of this training job, recorded by the Pikneo daemon: use it as
+    `with pikneo.track("name") as run:`, as `@pikneo.track("name")`, or call
+    .start() and .stop(). The daemon is `url`, else $PIKNEO_URL, else this
+    machine on the port in config.toml. It never raises and never blocks for
+    longer than `timeout`; see TrackedRun."""
+    return TrackedRun(label, tags=tags, link=link, url=url, token=token, timeout=timeout)
+
+
+# --------------------------------------------------------------------------- main
+
+
 def main() -> int:
     # Everything this process creates -- database, backups, keys, settings --
     # is for its owner only. The systemd unit sets the same; this covers a
@@ -7269,6 +8171,8 @@ def main() -> int:
         monitor.stop()
         httpd.server_close()
         sampler.join(15)     # a write in flight finishes before the file is closed
+        # Open tracked runs keep their last heartbeat's figures, for a restart to resume.
+        monitor.tracked.tick(time.time(), monitor._write, force=True)
         store.close()
     return 0
 

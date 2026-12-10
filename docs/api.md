@@ -50,6 +50,7 @@ fields they do not know. A breaking change bumps the API number.
 | GET | [`/api/runs/summary`](#get-apirunssummary) | read | Energy, cost, run count and hours grouped per user, container or process name. |
 | GET | [`/api/prices`](#get-apiprices) | read | The price per kWh over the coming hours, as far as it is known. |
 | GET | [`/api/prices/plan`](#get-apipricesplan) | read | The cheapest start for a continuous job of given hours and watts. |
+| GET | [`/api/track/<id>`](#get-apitrackid) | read | One run so far, live, with the machine's draw now. With an admin key and X-Pikneo-Write: 1 it is also the run's heartbeat. |
 | GET | [`/api/peers`](#get-apipeers) | read | This machine and the peers it polls, with a combined total. |
 | GET | [`/api/calibration`](#get-apicalibration) | read | 30-second averages used to fit the baseline and PSU efficiency. |
 | GET | [`/api/settings`](#get-apisettings) | read | The settings the dashboard can change. Secret URLs are blanked unless the key is admin. |
@@ -66,6 +67,9 @@ fields they do not know. A breaking change bumps the API number.
 | DELETE | [`/api/settings`](#delete-apisettings) | admin | Drop one saved override so config.toml applies again. |
 | POST | [`/api/calibration`](#post-apicalibration) | admin | Propose the baseline and PSU efficiency from meter readings. Saves nothing. |
 | POST | [`/api/runs/<id>`](#post-apirunsid) | admin | Label or tag one run. |
+| POST | [`/api/track`](#post-apitrack) | admin | Open a tracked run: a job declaring itself. Energy is booked to it until it stops; it must send a heartbeat every heartbeat_s or it is closed as lost. |
+| POST | [`/api/track/<id>`](#post-apitrackid) | admin | Label, tag or link a tracked run; also its heartbeat. {} is a heartbeat alone. |
+| POST | [`/api/track/<id>/stop`](#post-apitrackidstop) | admin | Close a tracked run and return it. Stopping a closed run returns it unchanged. |
 | POST | [`/api/contract/text`](#post-apicontracttext) | admin | Extract and redact the text of a contract PDF. Nothing is stored. |
 | POST | [`/api/contract/analyse`](#post-apicontractanalyse) | admin | Ask the configured language model to read prices out of contract text. |
 | POST | [`/api/alerts/test`](#post-apialertstest) | admin | Push a plain test notification to every configured channel, at most once a minute. 409 when none is set. |
@@ -361,6 +365,7 @@ Scope: **read**.
 | `limit` | integer | no | 1 to 1000. Default 50. |
 | `tag` | string | no | Only runs carrying this tag. |
 | `q` | string | no | Only runs whose label, name, command, user or tags contain this text. |
+| `source` | string | no | tracked (opened by a client) or auto (detected). |
 | `format` | string | no | csv for a download instead of JSON. |
 
 Example (the demo, arrays cut to one element):
@@ -369,7 +374,7 @@ Example (the demo, arrays cut to one element):
 {
   "runs": [
     {
-      "id": 36,
+      "id": 37,
       "start": 1794808800.0,
       "end": 1794815100.0,
       "seconds": 6300.0,
@@ -382,9 +387,18 @@ Example (the demo, arrays cut to one element):
       "user": "ben",
       "container": null,
       "cmd": "python finetune.py --lr 3e-5",
-      "label": null,
-      "tags": [],
-      "running": false
+      "label": "resnet50 lr 0.1",
+      "tags": [
+        "vision"
+      ],
+      "running": false,
+      "source": "tracked",
+      "status": "done",
+      "link": "https://example.com/runs/abc",
+      "client": "python-api 0.2.0",
+      "shared": false,
+      "kwh_above_idle": 0.63,
+      "cost_above_idle": 0.2
     }
   ]
 }
@@ -417,10 +431,10 @@ Example (the demo, arrays cut to one element):
     }
   ],
   "total": {
-    "runs": 35,
+    "runs": 36,
     "kwh": 45.63,
     "cost": 13.71,
-    "hours": 95.5
+    "hours": 96.75
   }
 }
 ```
@@ -447,6 +461,12 @@ Scope: **read**.
 | `watts` | number | yes | Draw while it runs, 10 to 20000. |
 | `within` | number | no | Only consider starts within this many hours. |
 | `deadline` | number | no | The job must be finished by this Unix time. |
+
+## `GET /api/track/<id>`
+
+One run so far, live, with the machine's draw now. With an admin key and X-Pikneo-Write: 1 it is also the run's heartbeat.
+
+Scope: **read**.
 
 ## `GET /api/peers`
 
@@ -489,7 +509,7 @@ Example (the demo, arrays cut to one element):
   "title": "Pikneo weekly: €7.23 for 25.2 kWh",
   "lines": [
     "Idle: 15.1 kWh, €4.22 (60 % of the energy).",
-    "8 runs, 21 h 15 m. Most expensive: python finetune.py --lr 3e-5, 2 h 45 m, €0.48.",
+    "9 runs, 22 h 30 m. Most expensive: python finetune.py --lr 3e-5, 2 h 45 m, €0.48.",
     "Up 11 % on the week before.",
     "Peak draw: 482 W.",
     "CO2: 9.6 kg."
@@ -505,8 +525,8 @@ Example (the demo, arrays cut to one element):
     "idle_kwh": 15.08,
     "idle_cost": 4.22,
     "idle_pct": 59.95,
-    "runs": 8,
-    "run_hours": 21.25,
+    "runs": 9,
+    "run_hours": 22.5,
     "top_run": {
       "name": "python finetune.py --lr 3e-5",
       "seconds": 9900.0,
@@ -626,6 +646,36 @@ Scope: **admin**. Write route: needs the write headers.
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `body` | json | yes | {"label": "text", "tags": "a, b"}; an empty string clears. |
+
+## `POST /api/track`
+
+Open a tracked run: a job declaring itself. Energy is booked to it until it stops; it must send a heartbeat every heartbeat_s or it is closed as lost.
+
+Scope: **admin**. Write route: needs the write headers.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `body` | json | yes | {"label", "tags", "link", "client", "cmd", "user", "pid"}, all optional. pid is read from /proc only for a loopback caller. |
+
+## `POST /api/track/<id>`
+
+Label, tag or link a tracked run; also its heartbeat. {} is a heartbeat alone.
+
+Scope: **admin**. Write route: needs the write headers.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `body` | json | yes | {"label": "text", "tags": "a, b", "link": "https://..."} |
+
+## `POST /api/track/<id>/stop`
+
+Close a tracked run and return it. Stopping a closed run returns it unchanged.
+
+Scope: **admin**. Write route: needs the write headers.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `body` | json | yes | {} or {"status": "done" | "failed"}. |
 
 ## `POST /api/contract/text`
 

@@ -171,6 +171,9 @@ run_gap_s = 120            # seconds
 # Store and show each GPU process's command line (secrets are always masked).
 # false: none is stored or returned; the user and container are still recorded.
 record_commands = true
+# A tracked run (pikneo.track() or pikneo run) whose client has not been heard
+# from for this long is closed as lost, at its figures when last heard from.
+track_timeout_s = 300      # seconds; at least 30
 
 [alerts]
 # Notifies when the box draws real power while the GPU is idle — a stuck

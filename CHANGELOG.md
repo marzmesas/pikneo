@@ -85,6 +85,20 @@ still change shape between minor versions.
 - **Fixed:** the since-start cost used the current price for all energy, which
   was wrong under a time-of-day or dynamic tariff.
 
+### From your training code
+
+- **Tracked runs.** Training code can declare its own run: `with
+  pikneo.track("name") as run:` (also a decorator, or `start()`/`stop()`) opens
+  it on the daemon (`POST /api/track`), which books every interval's energy,
+  cost and CO2 to it, split evenly between runs open at once, until it stops or
+  its client goes silent for `activity.track_timeout_s` (then `lost`, at its
+  last heartbeat). `run.metrics()` is cheap enough for every step and leaves
+  unknowns out; `run.summary()` gives the final figures; nothing it does can
+  raise into or hold up the training. Runs gain `source`, `status`, `link`,
+  `shared` and `kwh_above_idle`/`cost_above_idle` (above the learned idle draw),
+  and `/api/runs?source=` filters. The detector opens no run while a tracked one
+  is open. `pikneo run` now uses a tracked run when the server has them.
+
 ### Alerts and power saving
 
 - **Idle-draw alerts.** `[alerts]` pushes to an ntfy topic when the machine

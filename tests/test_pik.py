@@ -210,6 +210,91 @@ class Width(unittest.TestCase):
                             self.assertLessEqual(len(line), max(44, min(64, cols)), line)
 
 
+class TrackedRunCommandTests(unittest.TestCase):
+    """`pikneo run` inside a tracked run, and its fall-back to the totals."""
+
+    def args(self, command, host=None, **kw):
+        base = {"host": host, "url": "http://x", "token": None, "no_color": True, "color": False,
+                "label": None, "tag": [], "command": command}
+        return type("A", (), {**base, **kw})()
+
+    def drive(self, args, call=None, fail_open=None):
+        import contextlib
+        import io
+        posted = []
+        final = {"id": 7, "kwh": 0.5, "cost": 0.15, "co2_kg": 0.2, "kwh_above_idle": 0.3,
+                 "symbol": "€", "status": "done"}
+
+        def write(a, path, body):
+            posted.append((path, body))
+            if path == "/api/track":
+                if fail_open:
+                    raise fail_open
+                return {"id": 7, "heartbeat_s": 60, "run": {}}
+            return final
+        saved = (pik.write, pik.run_untracked, pik.subprocess.call)
+        pik.write = write
+        pik.run_untracked = lambda a: posted.append(("untracked", None)) or 0
+        if call:
+            pik.subprocess.call = call
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                code = pik.run_command(args)
+        finally:
+            pik.write, pik.run_untracked, pik.subprocess.call = saved
+        return code, posted, err.getvalue()
+
+    def test_the_tracked_path_passes_the_exit_code_through(self):
+        import sys
+        code, posted, err = self.drive(self.args([sys.executable, "-c", "import sys; sys.exit(3)"],
+                                                 label="L", tag=["a", "b"]))
+        self.assertEqual(code, 3)
+        path, body = posted[0]
+        self.assertEqual((path, body["client"], body["label"], body["tags"]),
+                         ("/api/track", "pikneo run", "L", "a,b"))
+        self.assertEqual(body["cmd"][1:], ["-c", "import sys; sys.exit(3)"])
+        self.assertIn("pid", body)
+        self.assertEqual(posted[-1], ("/api/track/7/stop", {"status": "failed"}))
+        self.assertEqual(err.count("\n"), 1)
+        self.assertIn("0.500 kWh, €0.150, 0.200 kg CO2 (0.300 kWh above idle)", err)
+
+    def test_ctrl_c_stops_the_run_and_still_says_what_it_cost(self):
+        def interrupted(cmd):
+            raise KeyboardInterrupt
+        code, posted, err = self.drive(self.args(["sleep", "9"]), call=interrupted)
+        self.assertEqual(code, 130)
+        self.assertEqual(posted[-1], ("/api/track/7/stop", {"status": "failed"}))
+        self.assertIn("kWh", err)
+
+    def test_an_older_or_unreachable_server_falls_back_to_the_totals(self):
+        import urllib.error
+        for exc in (urllib.error.HTTPError("http://x/api/track", 404, "nf", {}, None),
+                    urllib.error.URLError("refused"), pik.SshError("no")):
+            with self.subTest(exc=type(exc).__name__):
+                _, posted, _ = self.drive(self.args(["true"]), fail_open=exc)
+                self.assertEqual([p for p, _ in posted], ["/api/track", "untracked"])
+
+    def test_over_ssh_the_body_and_the_command_stay_off_the_command_line(self):
+        seen = []
+        def run(cmd, **kw):
+            seen.append((cmd, kw))
+            return SshHostTests.Done(0, '{"id": 5, "heartbeat_s": 60}')
+        saved = pik.fetch_ssh
+        pik.fetch_ssh = lambda target, path, body=None: saved(target, run, path, body)
+        try:
+            out = pik.track_open(self.args(["python", "t.py", "--token", "s3cret"], host="box"))
+        finally:
+            pik.fetch_ssh = saved
+        self.assertEqual(out["id"], 5)
+        cmd, kw = seen[0]
+        self.assertNotIn("s3cret", " ".join(cmd))
+        body = json.loads(kw["input"])
+        self.assertEqual(body["cmd"], ["python", "t.py", "--token", "s3cret"])
+        self.assertNotIn("pid", body)               # a local pid means nothing over there
+        self.assertIn("127.0.0.1:8787/api/track", cmd[-1])
+
+
 if __name__ == "__main__":
     unittest.main()
 
