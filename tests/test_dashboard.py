@@ -189,8 +189,113 @@ class DemoServer(unittest.TestCase):
         self.assertEqual(out.count('class="setup-state'), 3)
         self.assertNotIn("banner error", out)
 
+    def _dump_dom(self, url):
+        profile = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, profile, ignore_errors=True)
+        chrome = subprocess.Popen(
+            [CHROME, "--headless=new", "--disable-gpu", "--no-sandbox",
+             f"--user-data-dir={profile}", "--virtual-time-budget=6000", "--dump-dom", url],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        try:
+            return chrome.communicate(timeout=40)[0]
+        except subprocess.TimeoutExpired:
+            return ""
+        finally:
+            try:
+                os.killpg(chrome.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            chrome.wait()
+
+    @unittest.skipUnless(CHROME, "no Chrome or Chromium found")
+    def test_tracked_runs_render_hostile_input_inert(self):
+        """The real page script, fed an API whose runs carry hostile text and links."""
+        demo = self.base
+        evil = "<img src=x onerror=\"document.title='pwned'\">"
+        base_run = {"start": 1_700_000_000, "end": 1_700_003_600, "seconds": 3600, "kwh": 1.0,
+                    "cost": 0.3, "running": False, "tags": [], "user": None, "container": None,
+                    "cmd": None, "name": "python", "avg_w": 300, "peak_w": 400, "co2_kg": 0.1,
+                    "source": "tracked", "status": "done", "shared": False,
+                    "kwh_above_idle": 0.7, "cost_above_idle": 0.2}
+        runs = [
+            dict(base_run, id=901, label=evil, link="javascript:alert(1)", client=evil, status="failed"),
+            dict(base_run, id=902, label="good one", link="https://example.com/r?a=1&b=2", shared=True),
+            dict(base_run, id=903, label="vbs", link="  data:text/html,<script>1</script>"),
+            dict(base_run, id=904, label="detected", source="auto", status=None, link=None,
+                 kwh_above_idle=None, cost_above_idle=None),
+        ]
+        now = self.json("/api/now")
+        now["busy"] = True
+        now["run"] = dict(runs[0], tracked_open=3)
+
+        class Fake(Handler.__bases__[0]):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if path == "/api/runs" and "source=" not in self.path:
+                    body, ctype = json.dumps({"runs": runs}).encode(), "application/json"
+                elif path == "/api/now":
+                    body, ctype = json.dumps(now).encode(), "application/json"
+                else:
+                    try:
+                        _, ctype, body = get(demo + self.path)
+                    except urllib.error.HTTPError as e:
+                        self.send_error(e.code)
+                        return
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        out = self._dump_dom(f"http://127.0.0.1:{httpd.server_address[1]}/")
+        if "state-chip" not in out:
+            self.skipTest("headless Chrome did not render the page on this machine")
+        table = re.search(r'id="runs"(.*?)id="runs-sum"', out, re.S).group(1)
+        say = re.search(r'id="say"[^>]*>(.*?)</p>|id="say"[^>]*>(.*?)</div>', out, re.S).group(0)
+        self.assertNotIn("<img", table)                      # text, not markup
+        self.assertNotIn("<img", say)
+        self.assertIn("&lt;img", table)
+        self.assertIn("&lt;img", say)
+        self.assertNotIn("pwned</title>", out)               # onerror never ran
+        self.assertNotIn('href="javascript', out)
+        self.assertNotIn('href="data:', table)
+        anchors = re.findall(r"<a [^>]*>", table)
+        self.assertEqual(len(anchors), 1, anchors)           # only the https link
+        self.assertIn('href="https://example.com/r?a=1&amp;b=2"', anchors[0])
+        self.assertIn('rel="noopener noreferrer"', anchors[0])
+        self.assertIn('target="_blank"', anchors[0])
+        self.assertIn("tracked", table)
+        self.assertIn(">failed<", table)
+        self.assertIn("above idle", table)
+        self.assertIn("(+2 more)", say)                      # tracked_open 3
+        self.assertRegex(out, r'id="runs-src"(?![^>]*hidden)')   # both kinds present
+        self.assertIn(">Detected<", out)
+
 
 class Script(unittest.TestCase):
+    def test_tracked_runs_ui_is_wired_safely(self):
+        page = (ROOT / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("function safeUrl(", page)
+        self.assertIn("u.protocol === \"http:\" || u.protocol === \"https:\"", page)
+        self.assertIn('a.rel = "noopener noreferrer"', page)
+        self.assertIn("ended with an error", page)
+        self.assertIn("its client stopped reporting; figures are as of its last report", page)
+        self.assertIn("the machine's energy was split between them", page)
+        self.assertIn('id="runs-src"', page)
+        self.assertIn("p.set(\"source\", RF.src)", page)         # the filter survives the refresh
+        self.assertIn("pikneo.track()", page)
+        self.assertIn("pikneo run", page)
+        runs_js = page[page.index("function runTitleCell"):page.index("function syncPicks")]
+        self.assertNotIn("innerHTML", runs_js)
+        self.assertNotIn("insertAdjacentHTML", runs_js)
+
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_page_script_parses(self):
         scripts = re.findall(r"<script>(.*?)</script>",

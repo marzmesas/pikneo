@@ -343,7 +343,7 @@
   .runs-tools input[type=search] { flex: 1 1 160px; max-width: 260px; }
   .runs-tools input:focus-visible, .rt-edit input:focus-visible { outline: 2px solid var(--power); outline-offset: 0; border-color: var(--power); }
   .tagrow { display: inline-flex; gap: 4px; flex-wrap: wrap; }
-  .tag { font: 600 10.5px/1 var(--mono); letter-spacing: .04em; text-transform: none; padding: 3px 6px;
+  .tag { font: 600 10.5px/1 var(--mono); letter-spacing: .04em; text-transform: none; white-space: nowrap; padding: 3px 6px;
          border-radius: var(--r-sm); background: var(--panel-2); color: var(--ink-2);
          box-shadow: inset 0 0 0 1px var(--rule-strong); border: 0; }
   button.tag[aria-pressed="true"] { background: var(--ink-2); color: var(--on-chip); }
@@ -351,6 +351,15 @@
   .rt-title { font-weight: 700; overflow-wrap: anywhere; }
   .rt-sub { font: 11px/1.5 var(--mono); color: var(--ink-3); overflow-wrap: anywhere; }
   .rt-sub .tag { margin-right: 3px; }
+  .mark { display: inline-block; font: 600 9.5px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase;
+          color: var(--ink-3); padding: 2px 4px; margin-right: 4px; border-radius: var(--r-sm);
+          box-shadow: inset 0 0 0 1px var(--rule-strong); cursor: help; }
+  .chip.s-fail { --c: var(--crit); }
+  .rt-title a { color: inherit; text-decoration: underline; text-decoration-color: var(--rule-strong); text-underline-offset: 3px; }
+  .rt-title a:hover { text-decoration-color: var(--power); }
+  .xs { display: block; font: 11px/1.3 var(--mono); color: var(--ink-3); }
+  td.money .xs { color: var(--money); }
+  .src-tools { display: inline-flex; gap: 4px; }
   .rt-act { margin-top: 3px; display: flex; gap: 8px; }
   button.link { border: 0; background: none; padding: 2px 0; font-size: 10.5px; text-decoration: underline;
                 text-underline-offset: 3px; color: var(--ink-3); letter-spacing: .06em; }
@@ -996,6 +1005,7 @@ model = "model-id"</pre>
     </div>
     <div class="runs-tools" id="runs-tools">
       <input type="search" id="runs-q" placeholder="filter runs" maxlength="60" aria-label="Filter runs by text">
+      <span class="tagrow src-tools hidden" id="runs-src" role="group" aria-label="Show runs by how they were recorded"></span>
       <span class="tagrow" id="runs-tags"></span>
     </div>
     <div class="table-scroll hidden" id="run-compare"></div>
@@ -1403,6 +1413,10 @@ function speak(st) {
   // Older daemons send no run; a partial one falls back to the open run in api/runs.
   const run = d.run && d.run.start != null ? d.run
     : (d.run ? RUNS.find((r) => r.running) : null);
+  const tracked = !!run && isTracked(run);
+  const lead = tracked
+    ? `The tracked run \u201c${runTitle(run).slice(0, 60)}\u201d${run.tracked_open > 1 ? ` (+${run.tracked_open - 1} more)` : ""}`
+    : "This run";
   const since = (ts) => {
     const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
     return ts * 1000 >= midnight.getTime() ? fmt.clock(ts) : fmt.dayTime(ts);
@@ -1420,9 +1434,9 @@ function speak(st) {
     if (money) { put(", which is "); put(cash(P.cost_per_h) + " an hour", "money"); put("."); }
     else put(".");
     if (run && run.start != null) {
-      if (money && run.cost != null) { put(" This run has cost "); put(cash(run.cost), "money"); }
-      else if (run.kwh != null) put(` This run has used ${fmt.kwh(run.kwh)} kWh`);
-      else put(" This run has been going");
+      if (money && run.cost != null) { put(` ${lead} has cost `); put(cash(run.cost), "money"); }
+      else if (run.kwh != null) put(` ${lead} has used ${fmt.kwh(run.kwh)} kWh`);
+      else put(` ${lead} has been going`);
       put(` since ${since(run.start)}.`);
     }
   } else {
@@ -1435,6 +1449,7 @@ function speak(st) {
       put(` It goes to sleep in ${m} minute${m === 1 ? "" : "s"}.`);
     }
   }
+  if (tracked && !d.busy && run.start != null) put(` ${lead} is open since ${since(run.start)}.`);
   if (others.length) {
     put(" Alert: " + others[0].message + (others.length > 1 ? `, and ${others.length - 1} more.` : "."));
   }
@@ -2171,10 +2186,23 @@ async function tickHistory() {
   document.querySelectorAll(".plot").forEach((c) => c.classList.remove("loading"));
 }
 
-const RF = { q: "", tag: "", by: "runs", sel: [], editing: null, open: new Set() };
+const RF = { q: "", tag: "", src: "", by: "runs", sel: [], editing: null, open: new Set() };
 let CAN_EDIT = false;   // from api/settings.editable: unknown or read-only hides the rename control
 let RUN_VIEW = [];      // what the table shows: RUNS, or the server-filtered subset
 const runTitle = (r) => r.label || r.cmd || r.name || "run #" + r.id;
+// A link comes from an API client: only a parsed http(s) URL is ever made clickable.
+function safeUrl(s) {
+  if (typeof s !== "string") return null;
+  try {
+    const u = new URL(s);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
+  } catch (e) { return null; }
+}
+const isTracked = (r) => r.source === "tracked";
+const RUN_STATUS = {
+  failed: ["s-fail", "it ended with an error"],
+  lost: ["s-unreach", "its client stopped reporting; figures are as of its last report"],
+};
 const runById = (id) => RUN_VIEW.find((r) => r.id === id) || RUNS.find((r) => r.id === id);
 
 async function tickRuns() {
@@ -2189,10 +2217,11 @@ async function tickRuns() {
 
 async function loadRunView() {
   RUN_VIEW = RUNS;
-  if (RF.q || RF.tag) {
+  if (RF.q || RF.tag || RF.src) {
     const p = new URLSearchParams({ limit: "50" });
     if (RF.q) p.set("q", RF.q);
     if (RF.tag) p.set("tag", RF.tag);
+    if (RF.src) p.set("source", RF.src);
     const r = await fetch("api/runs?" + p, { cache: "no-store" });
     if (r.ok) RUN_VIEW = (await r.json()).runs || [];
   }
@@ -2208,6 +2237,21 @@ function renderTagChips() {
     b.type = "button";
     b.setAttribute("aria-pressed", String(RF.tag === t));
     b.addEventListener("click", () => { RF.tag = RF.tag === t ? "" : t; loadRunView().catch(() => {}); });
+  });
+}
+
+function renderSourceFilter() {
+  const box = $("runs-src");
+  const both = RUNS.some(isTracked) && RUNS.some((r) => !isTracked(r));
+  if (!both && RF.src) { RF.src = ""; loadRunView().catch(() => {}); }
+  box.classList.toggle("hidden", !both);
+  box.textContent = "";
+  if (!both) return;
+  [["", "All"], ["tracked", "Tracked"], ["auto", "Detected"]].forEach(([v, name]) => {
+    const b = hel("button", "tag", box, name);
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(RF.src === v));
+    b.addEventListener("click", () => { RF.src = v; loadRunView().catch(() => {}); });
   });
 }
 
@@ -2251,10 +2295,25 @@ function runTitleCell(r, tr) {
   const td = hel("td", "rt", tr);
   const draw = () => {
     td.textContent = "";
-    const t = hel("div", "rt-title", td, runTitle(r));
+    const t = hel("div", "rt-title", td);
+    const url = safeUrl(r.link);
+    if (url) {
+      const a = hel("a", null, t, runTitle(r));
+      a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      a.title = "Open the experiment page in a new tab";
+      hel("span", null, a, " \u2197").setAttribute("aria-hidden", "true");
+    } else t.append(runTitle(r));
     if (r.running) { t.append(" "); hel("span", "chip sm s-work", t, "running"); }
+    else if (RUN_STATUS[r.status]) {
+      t.append(" ");
+      const c = hel("span", "chip sm " + RUN_STATUS[r.status][0], t, r.status);
+      c.title = RUN_STATUS[r.status][1];
+    }
     const who = [r.user, r.container].filter(Boolean).join(" · ");
-    const sub = hel("div", "rt-sub", td, who);
+    const sub = hel("div", "rt-sub", td);
+    if (isTracked(r)) hel("span", "mark", sub, "tracked").title = "Tracked: this run was declared by the job itself, not detected from GPU activity";
+    if (r.shared) hel("span", "mark", sub, "shared").title = "Ran alongside another tracked run; the machine's energy was split between them";
+    if (who) sub.append(who + " ");
     (r.tags || []).forEach((tag) => hel("span", "tag", sub, tag));
     const act = hel("div", "rt-act", td);
     if (CAN_EDIT) {
@@ -2279,12 +2338,20 @@ function runDetails(r, tr) {
   td.colSpan = 6;
   const dl = hel("dl", null, td);
   const per = r.seconds > 0 && r.cost != null ? r.cost / (r.seconds / 3600) : null;
-  [["Process", r.name], ["Command", r.cmd], ["Average", r.avg_w == null ? null : fmt.w(r.avg_w) + " W"],
+  const idle = r.kwh_above_idle == null ? null
+    : fmt.kwh(r.kwh_above_idle) + " kWh" + (NO_TARIFF || r.cost_above_idle == null ? "" : " · " + cash(r.cost_above_idle));
+  [["Process", r.name], ["Command", r.cmd], ["Recorded", isTracked(r) ? "tracked" + (r.client ? " by " + r.client : "") : null],
+   ["Page", safeUrl(r.link)], ["Above idle", idle], ["Average", r.avg_w == null ? null : fmt.w(r.avg_w) + " W"],
    ["Peak", r.peak_w == null ? null : fmt.w(r.peak_w) + " W"],
    ["Cost per hour", NO_TARIFF || per == null ? null : cash(per)],
    ["CO2", r.co2_kg == null ? null : fmt.n1(r.co2_kg) + " kg"]].forEach(([k, v]) => {
     hel("dt", null, dl, k);
-    hel("dd", null, dl, v == null || v === "" ? "-" : v);
+    const dd = hel("dd", null, dl, v == null || v === "" ? "-" : v);
+    if (k === "Page" && v) {
+      dd.textContent = "";
+      const a = hel("a", null, dd, v);
+      a.href = v; a.target = "_blank"; a.rel = "noopener noreferrer";
+    }
   });
 }
 
@@ -2303,6 +2370,8 @@ const CMP = [
   ["Peak", (r) => r.peak_w, (v) => fmt.w(v) + " W", false],
   ["Cost per hour", (r) => r.seconds > 0 && r.cost != null ? r.cost / (r.seconds / 3600) : null,
     (v) => cash(v) + "/h", true],
+  ["Energy above idle", (r) => r.kwh_above_idle, (v) => fmt.kwh(v) + " kWh", false, true],
+  ["Cost above idle", (r) => r.cost_above_idle, (v) => cash(v), true, true],
 ];
 
 function renderCompare() {
@@ -2316,8 +2385,9 @@ function renderCompare() {
   hel("th", null, htr, "Compare");
   runs.forEach((r, i) => hel("th", null, htr, (i ? "" : "baseline: ") + runTitle(r).slice(0, 40)));
   const tb = hel("tbody", null, tbl);
-  CMP.forEach(([name, get, show, isMoney]) => {
+  CMP.forEach(([name, get, show, isMoney, optional]) => {
     if (isMoney && NO_TARIFF) return;
+    if (optional && runs.every((r) => get(r) == null)) return;
     const tr = hel("tr", null, tb);
     hel("td", null, tr, name);
     const v0 = get(runs[0]);
@@ -2345,9 +2415,11 @@ function renderRuns() {
   }
   $("runs-sum").classList.add("hidden");
   renderTagChips();
+  renderSourceFilter();
   const runs = RUN_VIEW;
-  const filtered = !!(RF.q || RF.tag);
-  $("runs-empty").textContent = filtered ? "No run matches." : "No runs recorded yet.";
+  const filtered = !!(RF.q || RF.tag || RF.src);
+  $("runs-empty").textContent = filtered ? "No run matches."
+    : "No runs recorded yet. Track one from code with pikneo.track() or pikneo run.";
   $("runs-empty").classList.toggle("hidden", runs.length > 0);
   const box = $("runs");
   box.classList.toggle("hidden", runs.length === 0);
@@ -2376,8 +2448,10 @@ function renderRuns() {
     runTitleCell(r, tr);
     hel("td", null, tr, fmt.dayTime(r.start));
     hel("td", null, tr, fmt.dur(r.seconds));
-    hel("td", null, tr, fmt.kwh(r.kwh) + " kWh");
-    hel("td", "money", tr, NO_TARIFF ? "-" : cash(r.cost));
+    const e = hel("td", null, tr, fmt.kwh(r.kwh) + " kWh");
+    if (r.kwh_above_idle != null) hel("span", "xs", e, fmt.kwh(r.kwh_above_idle) + " above idle");
+    const m = hel("td", "money", tr, NO_TARIFF ? "-" : cash(r.cost));
+    if (!NO_TARIFF && r.cost_above_idle != null) hel("span", "xs", m, cash(r.cost_above_idle) + " above idle");
     if (RF.open.has(r.id)) runDetails(r, hel("tr", "rt-more", tb));
   });
   syncPicks();
