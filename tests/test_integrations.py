@@ -372,16 +372,16 @@ class CallbackTests(ServerCase):
             self.assertIsInstance(pikneo.lightning_callback(), old.Callback)
 
     # -- Keras ----------------------------------------------------------------
-    def test_keras_lifecycle_with_a_stable_set_of_names(self):
+    def test_keras_lifecycle_and_a_full_first_epoch_without_nan(self):
         keras = types.SimpleNamespace(callbacks=fake_package("keras.callbacks"))
         with modules(keras=keras, keras__callbacks=keras.callbacks):
             cb = pikneo.keras_callback("keras-x")
         cb.on_train_begin()
         logs = {"loss": 0.5}
-        cb.on_epoch_end(0, logs)
-        names = {"pikneo/" + k for k, _, _ in pikneo._TRACK_LIVE} | {"pikneo/elapsed_s"}
-        self.assertEqual(set(logs), names | {"loss"})
-        self.assertTrue(math.isnan(logs["pikneo/co2_kg"]))     # the demo has no CO2 figure
+        cb.on_epoch_end(0, logs)        # at once: the reading fetched at the start is there
+        self.assertIn("pikneo/power_w", logs)       # which the opening answer alone lacks
+        self.assertNotIn("pikneo/co2_kg", logs)     # the demo has no CO2 figure: left out
+        self.assertFalse([k for k, v in logs.items() if math.isnan(v)])
         cb.on_train_end()
         cb.on_train_begin()
         cb.on_train_end()
@@ -395,6 +395,51 @@ class CallbackTests(ServerCase):
         cb.on_train_end()
         self.assertEqual(logs, {"loss": 0.5})           # unmeasured: no names at all
 
+    def test_hf_tensorboard_writes_beside_the_trainers_directory(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        runs = Path(tmp.name, "runs")
+        for name, pid in (("Dec10_10-00-00_h", 1), ("Dec11_10-00-00_h", os.getpid())):
+            (runs / name).mkdir(parents=True)          # another process's run, then ours
+            (runs / name / f"events.out.tfevents.1.h.{pid}.0").touch()
+        writers = []
+
+        class Writer:
+            def __init__(self, log_dir):
+                self.dir, self.scalars, self.closed = log_dir, [], False
+                writers.append(self)
+
+            def add_scalar(self, key, value, step):
+                self.scalars.append((key, value, step))
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+        tb = types.SimpleNamespace(SummaryWriter=Writer)
+        env = {k: v for k, v in os.environ.items() if k != "TENSORBOARD_LOGGING_DIR"}
+        with modules(torch=types.SimpleNamespace(), torch__utils=types.SimpleNamespace(),
+                     torch__utils__tensorboard=tb), mock.patch.dict(os.environ, env, clear=True):
+            cb = self.hf(label="hf-tb")
+            args = types.SimpleNamespace(run_name=None, output_dir=tmp.name,
+                                         report_to="tensorboard")      # the string form too
+            state = types.SimpleNamespace(is_world_process_zero=True, global_step=40)
+            cb.on_train_begin(args, state, None)
+            cb.on_step_end(args, state, types.SimpleNamespace(should_log=True))
+            state.global_step = 50
+            cb.on_train_end(args, state, None)
+        (w,) = writers
+        self.assertEqual(w.dir, str(runs / "Dec11_10-00-00_h" / "pikneo"))
+        live = {k: step for k, _, step in w.scalars if not k.startswith("pikneo/final/")}
+        final = {k: step for k, _, step in w.scalars if k.startswith("pikneo/final/")}
+        self.assertEqual((live["pikneo/energy_kwh"], final["pikneo/final/energy_kwh"]), (40, 50))
+        self.assertTrue(w.closed)
+        with modules(torch=types.SimpleNamespace(), torch__utils=types.SimpleNamespace(),
+                     torch__utils__tensorboard=tb), \
+                mock.patch.dict(os.environ, {"TENSORBOARD_LOGGING_DIR": "/tb/fixed"}):
+            self.assertEqual(pikneo._hf_tensorboard_dir(args), "/tb/fixed")
+
     # -- missing frameworks ----------------------------------------------------
     def test_a_missing_framework_is_a_clear_import_error(self):
         for factory, mods, package in (
@@ -405,6 +450,46 @@ class CallbackTests(ServerCase):
             with self.subTest(package=package), modules(**mods):
                 with self.assertRaisesRegex(ImportError, f"needs the {package} package"):
                     factory()
+
+
+class ExitTests(ServerCase):
+    """How a run still open at the end of the program is closed."""
+
+    def ends(self, body):
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); import pikneo\n"
+                  "run = pikneo.track('exit', url=sys.argv[2])\n" + body)
+        out = subprocess.run([sys.executable, "-W", "ignore", "-c", script, str(ROOT), self.base],
+                             capture_output=True, text=True, timeout=30)
+        rid = self.monitor.store.query("SELECT MAX(id) id FROM runs WHERE label='exit'")[0]["id"]
+        return self.stored(rid)["status"], out.returncode
+
+    def test_a_crash_is_failed_and_a_normal_end_done(self):
+        for body, want in (("run.start()\nraise RuntimeError('boom')", ("failed", 1)),
+                           ("run.start()\nraise KeyboardInterrupt", ("failed", -2)),   # dies of SIGINT
+                           ("run.start()", ("done", 0)),
+                           ("run.start()\nsys.exit(3)", ("done", 3)),   # no trace of the code
+                           ("with run:\n    sys.exit(0)", ("done", 0)),
+                           ("with run:\n    sys.exit(2)", ("failed", 2)),
+                           ("with run:\n    raise SystemExit('bad')", ("failed", 1))):
+            with self.subTest(body=body):
+                self.assertEqual(self.ends(body), want)
+
+
+class SummaryLineTests(unittest.TestCase):
+    def line(self, symbol, **run):
+        r = pikneo.TrackedRun("x")
+        s = r._s = pikneo._TrackSession("x", "http://h", None, 1.0, {}, 10.0)
+        s.apply({"run": {"seconds": 8.0, **run}, "symbol": symbol})
+        return str(r)
+
+    def test_no_exponents_and_the_symbol_as_written_elsewhere(self):
+        self.assertEqual(self.line("EUR", kwh=0.0000176, cost=0.0000641),
+                         "x: 8 s, 0.000018 kWh, EUR 0.000064")
+        self.assertEqual(self.line("€", kwh=0.41, cost=0.12, co2_kg=0.0),
+                         "x: 8 s, 0.410 kWh, €0.120, 0.000 kg CO2")
+        for v, text in ((0.000288, "0.00029"), (0.0000288, "0.000029"), (0.0, "0.000"),
+                        (0.41, "0.410"), (12.3456, "12.346")):    # as pik.small, test_pik
+            self.assertEqual(pikneo._track_small(v), text)
 
 
 class ImportTests(unittest.TestCase):

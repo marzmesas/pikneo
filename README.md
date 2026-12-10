@@ -501,7 +501,7 @@ with pikneo.track("resnet50 baseline", tags=["vision"]) as run:
     for step, batch in enumerate(loader):
         loss = train_step(batch)
         log({"loss": loss, **run.metrics()})     # cheap; safe to call every step
-print(run)    # resnet50 baseline: 1 h 12 m, 0.41 kWh, €0.12, 0.16 kg CO2
+print(run)    # resnet50 baseline: 1 h 12 m, 0.410 kWh, €0.120, 0.160 kg CO2
 ```
 
 A tracked run is one the job declares itself: the daemon books the machine's
@@ -516,7 +516,7 @@ missing, and you get one warning. In a training environment of its own,
 | W&B, MLflow | `pikneo.track()` while their run is active | link to the run's page; final figures in its summary / metrics |
 | TensorBoard | `run.log_to(writer, step)` | the live figures, as scalars |
 | PyTorch Lightning | `callbacks=[pikneo.lightning_callback()]` | live figures in every logger, at Lightning's step; summary at the end |
-| Hugging Face Trainer | `callbacks=[pikneo.hf_callback()]` | live figures to the `wandb` and `mlflow` targets at `global_step` (not TensorBoard) |
+| Hugging Face Trainer | `callbacks=[pikneo.hf_callback()]` | live figures and summary to the `tensorboard`, `wandb` and `mlflow` targets at `global_step` |
 | Keras 3 | `callbacks=[pikneo.keras_callback(), ...]` (first) | the figures in each epoch's `logs` |
 
 [docs/tracking.md](docs/tracking.md) is the full guide: every integration with an

@@ -109,15 +109,21 @@ still change shape between minor versions.
   writer, or to a function `fn(metrics, step)`.
 - **Framework callbacks**: `pikneo.lightning_callback()` (live figures through
   `log_dict` to every Lightning logger, summary at fit end, `failed` on an
-  exception), `pikneo.hf_callback()` (live figures to the Trainer's W&B and
-  MLflow targets at `global_step`; TensorBoard is not reachable from a
-  callback) and `pikneo.keras_callback()` (figures in each epoch's `logs`).
+  exception), `pikneo.hf_callback()` (live figures and summary to the
+  Trainer's TensorBoard, W&B and MLflow targets at `global_step`; TensorBoard
+  through a `pikneo` run beside the Trainer's) and `pikneo.keras_callback()`
+  (figures in each epoch's `logs`, unknown ones left out).
   Each opens one run per training, on the main process only, and imports its
   framework only when called.
 - **`pip install`** of the module alone into a training environment, from a
   new `pyproject.toml`; the daemon still runs from the checkout. User guide:
   `docs/tracking.md`.
 - **Fixed:** an `update()` made just before `stop()` could be lost.
+- **A run left open when the program dies of an uncaught exception** (Ctrl-C
+  included) is closed as `failed`, not `done`; `sys.exit(0)` inside
+  `with pikneo.track()` is `done`, any other exit code `failed`.
+- **The summary line** (`print(run)`) writes small figures out, as `pikneo run`
+  does: `0.000064`, never `6.4e-05`.
 
 ### Alerts and power saving
 

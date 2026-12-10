@@ -15,6 +15,7 @@ Weights & Biases, MLflow, TensorBoard, or whatever the training already logs to.
 - [PyTorch Lightning](#pytorch-lightning)
 - [Hugging Face Trainer](#hugging-face-trainer)
 - [Keras](#keras)
+- [How a run ends](#how-a-run-ends)
 - [Anything that is not Python: `pikneo run`](#anything-that-is-not-python-pikneo-run)
 - [Reading the numbers](#reading-the-numbers)
 - [A daemon on another machine](#a-daemon-on-another-machine)
@@ -69,7 +70,7 @@ with pikneo.track("linear demo", tags=["demo"]) as run:
         opt.zero_grad(); loss.backward(); opt.step()
         if step % 500 == 0:
             print(step, loss.item(), run.metrics())
-print(run)            # linear demo: 1 h 12 m, 0.41 kWh, €0.12, 0.16 kg CO2
+print(run)            # linear demo: 1 h 12 m, 0.410 kWh, €0.120, 0.160 kg CO2
 print(run.summary())
 ```
 
@@ -78,7 +79,8 @@ timeout=2.0, report=True)` returns a `TrackedRun`. The label defaults to the
 script's name; `link` is any http(s) page about the run (an experiment page, a
 commit). Ways to use it:
 
-- `with pikneo.track("name") as run:` — the run is `failed` if the block raises.
+- `with pikneo.track("name") as run:` — the run is `failed` if the block raises
+  (other than `sys.exit(0)`); see [how a run ends](#how-a-run-ends).
 - `@pikneo.track("name")` on a function — every call is a run of its own.
 - `run = pikneo.track("name").start()` … `run.stop()` (or `run.stop("failed")`).
 - `run.update(label=..., tags=..., link=...)` changes them while it runs.
@@ -253,7 +255,7 @@ config = GPT2Config(n_layer=2, n_head=2, n_embd=64, vocab_size=1000, n_positions
 model = GPT2LMHeadModel(config)          # random weights: nothing is downloaded
 data = [{"input_ids": ids, "labels": ids} for ids in torch.randint(0, 1000, (2048, 32))]
 args = TrainingArguments(output_dir="out/tiny-gpt2", max_steps=300, logging_steps=20,
-                         report_to=["wandb", "mlflow"])
+                         report_to=["tensorboard", "wandb", "mlflow"])
 trainer = Trainer(model=model, args=args, train_dataset=data, callbacks=[pikneo.hf_callback()])
 trainer.train()
 ```
@@ -262,26 +264,36 @@ trainer.train()
 begins and closes it when it ends. The label defaults to `args.run_name`, else
 the output directory's name.
 
-What reaches which `report_to` target:
+What reaches which `report_to` target (these three are the ones supported):
 
 | Target | Live figures | Final summary |
 |---|---|---|
+| `tensorboard` | yes, at `global_step`, as the run `<logging dir>/pikneo` | yes, `pikneo/final/*` at the last step |
 | `wandb` | yes, in the Trainer's own rows, against `train/global_step` | yes, `pikneo/final/*` in the run summary |
 | `mlflow` | yes, at `global_step` | yes, `pikneo/final/*` and the `pikneo.run_id` tag |
-| `tensorboard` and the others | no | no |
+| any other | no | no |
 
 The Trainer hands each log to its reporting callbacks before any callback the
 user adds, in a dictionary it has just built, so a callback cannot add values
-to it in time. Pikneo's callback therefore logs, at each step where the Trainer
-is about to log, to the W&B run without committing (the values join the
-Trainer's row a moment later, with its step) and to the active MLflow run with
-`global_step`. The Trainer's TensorBoard writer is not reachable from a
-callback, so TensorBoard gets nothing; use the Lightning integration or
-`run.log_to` with a writer of your own if you need the figures there.
+to it in time. Pikneo's callback therefore sends the figures itself at each step
+where the Trainer is about to log:
 
-The Trainer has no hook for a crash: a run that dies inside `train()` is closed
-as `done` when Python exits, or as `failed` if the same callback starts another
-training first.
+- to the W&B run without committing, so they join the Trainer's row a moment
+  later, with its step;
+- to the active MLflow run with `global_step`;
+- to TensorBoard through a writer of its own, in a `pikneo` subdirectory of the
+  directory the Trainer's TensorBoard writer uses (`TENSORBOARD_LOGGING_DIR`,
+  else `<output_dir>/runs/<time>_<host>`). TensorBoard shows it as a run of its
+  own next to the Trainer's, with the same steps. It is not written into the
+  Trainer's directory itself: TensorBoard's Python loader (`--load_fast=false`,
+  or wherever its faster data server is not available) reads only the newest
+  event file of a directory while it grows, and the Trainer's own curves would
+  stop updating. A `tb_writer` passed to `TensorBoardCallback` by hand, or a
+  hyperparameter search, leaves the directory unknown, and then TensorBoard
+  gets nothing.
+
+A crash inside `train()` closes the run as `failed` (see
+[how a run ends](#how-a-run-ends)).
 
 ## Keras
 
@@ -305,11 +317,37 @@ print(history.history["pikneo/energy_kwh"])
 when `fit` begins and closes it when `fit` ends. At each epoch's end it adds the
 figures to the epoch's `logs`, which Keras passes on to the callbacks after it:
 **list it first**, so that `CSVLogger`, `TensorBoard` or W&B's Keras callback
-record them. `History` always does. Once the daemon has answered, every epoch
-carries every name, with `nan` for a value not known: `CSVLogger` fixes its
-columns at the first epoch, and `History` keeps one list per name that must
-line up with the epochs. If the daemon never answers, no names are added. Keras
-has no hook for a crash either: such a run closes as `done` at exit.
+record them. `History` always does.
+
+A value that is not known is left out, as everywhere else, rather than given as
+NaN: W&B and TensorBoard would store a NaN as a point (and W&B as the summary
+of a figure that may simply not be configured, such as CO2). The callback
+fetches a reading when `fit` begins, so the first epoch already carries every
+figure the daemon knows. That matters to `CSVLogger`, which takes the names of
+the first epoch as its columns for good: a name missing at a later epoch is
+written as `NA`, and a name that first appears later is not written at all.
+`History` appends per name, so a name missing at some epoch has a shorter list
+that no longer lines up with the epochs. In practice the names are stable: once
+a figure is known it stays in every later reading. If the daemon never answers,
+no names are added.
+
+## How a run ends
+
+| What happens | Status |
+|---|---|
+| `stop()`, or the `with` block ends normally | `done` |
+| an exception leaves the `with` block (Ctrl-C included) | `failed` |
+| `sys.exit(0)` or `sys.exit()` inside the `with` block | `done` |
+| `sys.exit(n)` with any other code inside the `with` block | `failed` |
+| the program ends with the run still open | `done` |
+| the program dies of an uncaught exception (Ctrl-C included) with the run open | `failed` |
+| `sys.exit(n)` with the run open but outside a `with` block | `done`: the exit code is not visible to the hook that closes it |
+| the process is killed, or the machine loses power | `lost`, after `activity.track_timeout_s` |
+
+The framework callbacks close their run when training ends, and on Lightning's
+exception hook. Hugging Face and Keras have no such hook, so a crash there
+reaches the end of the program as an uncaught exception, and the run is
+`failed`.
 
 ## Anything that is not Python: `pikneo run`
 
@@ -397,5 +435,3 @@ closed as `lost` at its last heartbeat.
 - **No logging to a tracker on its own while training.** Live values reach a
   tracker through your own log calls or a framework callback; Pikneo writes
   only the final summary itself.
-- **No exception status where the framework has no hook** (Hugging Face
-  Trainer, Keras): such a run is closed as `done` when Python exits.

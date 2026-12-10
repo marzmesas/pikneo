@@ -2711,7 +2711,7 @@ class TrackedRuns:
         acc = {"wh": row["wh"], "cost": row["cost"], "co2_g": row["co2_g"] or 0.0,
                "co2_wh": row["co2_wh"] or 0.0, "secs": row["secs_known"], "peak": row["peak_w"],
                "above_wh": aw or 0.0, "above_cost": row["above_idle_cost"] or 0.0,
-               "idle_ok": aw is not None, "shared": bool(row["shared"])}
+               "idle_ok": aw is not None or not row["secs_known"], "shared": bool(row["shared"])}
         return {"id": row["id"], "start": row["start_ts"], "since": since,
                 "hb": row["heartbeat_ts"] or row["updated_ts"], "acc": acc, "snap": dict(acc),
                 "status": "running", "end": None, "dirty": False, "saved": since}
@@ -2724,7 +2724,8 @@ class TrackedRuns:
             " shared=? WHERE id=?",
             (r["end"], r["hb"] if r["end"] is None else r["end"], r["hb"], r["status"],
              s["wh"], s["cost"], s["peak"], s["secs"], s["co2_g"], s["co2_wh"],
-             s["above_wh"] if s["idle_ok"] else None, s["above_cost"] if s["idle_ok"] else None,
+             s["above_wh"] if s["idle_ok"] and s["secs"] else None,
+             s["above_cost"] if s["idle_ok"] and s["secs"] else None,
              int(s["shared"]), r["id"]))
 
     def _running(self) -> list[dict]:
@@ -2850,8 +2851,10 @@ class TrackedRuns:
                             "heartbeat_ts": r["hb"], "wh": a["wh"], "cost": a["cost"],
                             "peak_w": a["peak"], "secs_known": a["secs"], "co2_g": a["co2_g"],
                             "co2_wh": a["co2_wh"],
-                            "above_idle_wh": a["above_wh"] if a["idle_ok"] else None,
-                            "above_idle_cost": a["above_cost"] if a["idle_ok"] else None,
+                            # Nothing booked yet is not "0 above idle": the idle
+                            # level has not been asked for, so it is unknown.
+                            "above_idle_wh": a["above_wh"] if a["idle_ok"] and a["secs"] else None,
+                            "above_idle_cost": a["above_cost"] if a["idle_ok"] and a["secs"] else None,
                             "shared": int(a["shared"])}
             return out
 
@@ -7624,7 +7627,7 @@ def platform_readers(cfg: dict) -> dict:
 #         for step, batch in enumerate(loader):
 #             loss = train_step(batch)
 #             log({"loss": loss, **run.metrics()})   # cheap: the cached reading
-#     print(run)      # resnet50 baseline: 1 h 12 m, 0.41 kWh, €0.12, 0.16 kg CO2
+#     print(run)      # resnet50 baseline: 1 h 12 m, 0.410 kWh, €0.120, 0.160 kg CO2
 #
 # The run is opened on the daemon (POST /api/track), which books the machine's
 # energy to it until it stops. The rule above every other here: this must never
@@ -7799,11 +7802,15 @@ class _TrackSession:
 
 def _track_exit() -> None:
     """Close what is still open when the interpreter exits, briefly: the run
-    then ends as done rather than lost minutes later."""
+    then ends rather than being lost minutes later. As failed when the program
+    is dying of an uncaught exception (Ctrl-C included), which Python records
+    in sys.last_exc (3.12+) or sys.last_value before the exit hooks run; as
+    done otherwise. sys.exit() leaves no trace there, whatever its code."""
+    crashed = (getattr(sys, "last_exc", None) or getattr(sys, "last_value", None)) is not None
     for s in list(_TRACK_OPEN):
         if s.pid == os.getpid():
             try:
-                s.finish("done", min(0.5, s.timeout))
+                s.finish("failed" if crashed else "done", min(0.5, s.timeout))
             except Exception:
                 pass
 
@@ -7849,6 +7856,14 @@ def _framework(names, attr: str, what: str, package: str):
             continue
     raise ImportError(f"pikneo.{what}() needs the {package} package, which is not installed "
                       f"(pip install {package})")
+
+
+def _track_small(v: float) -> str:
+    """As the terminal client's small(): three decimals, or two significant
+    digits below 0.1, written out (0.000064, never 6.4e-05)."""
+    if abs(v) >= 0.1 or not v:
+        return f"{v:.3f}"
+    return f"{v:.{min(9, 1 - math.floor(math.log10(abs(v))))}f}"
 
 
 def _track_figure(name: str, doc: str):
@@ -8052,7 +8067,8 @@ class TrackedRun:
         return self.start()
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        self.stop("failed" if exc_type is not None else "done")
+        ok = exc_type is None or (issubclass(exc_type, SystemExit) and exc.code in (None, 0))
+        self.stop("done" if ok else "failed")
         return False                        # the caller's exception goes on unchanged
 
     def __call__(self, fn):
@@ -8113,8 +8129,7 @@ class TrackedRun:
         try:
             if not self.measured:
                 return f"{self.label}: not measured ({self.error or 'not started'})"
-            def num(v: float) -> str:       # 0.41, but 0.0023 rather than 0.00
-                return f"{v:.2f}" if v >= 0.1 or v == 0 else f"{v:.2g}"
+            num = _track_small
             parts = []
             if self.seconds is not None:
                 h, rest = divmod(int(self.seconds), 3600)
@@ -8123,7 +8138,7 @@ class TrackedRun:
             if self.kwh is not None:
                 parts.append(f"{num(self.kwh)} kWh")
             if self.cost is not None:
-                sym = self.symbol or ""
+                sym = self.symbol or ""     # "EUR 0.120" but "€0.120", as in notifications
                 parts.append(f"{sym} {num(self.cost)}" if sym.isalpha() else f"{sym}{num(self.cost)}")
             if self.co2_kg is not None:
                 parts.append(f"{num(self.co2_kg)} kg CO2")
@@ -8159,39 +8174,76 @@ def track(label: str | None = None, *, tags=None, link: str | None = None,
 # begins, because training died where the framework has no hook for it, is
 # closed as failed, and one open at exit by the exit hook.
 
+def _hf_tensorboard_dir(args) -> str | None:
+    """Where the Trainer's TensorBoardCallback writes in this process: the
+    TENSORBOARD_LOGGING_DIR it reads, else the newest output_dir/runs/<time>_<host>
+    holding an event file of this process (the file names carry the pid); the
+    directory is not known before that callback's on_train_begin has run."""
+    fixed = os.environ.get("TENSORBOARD_LOGGING_DIR")
+    if fixed:
+        return os.path.expanduser(fixed)
+    runs, mine = os.path.join(str(args.output_dir), "runs"), f".{os.getpid()}."
+    found = [path for path in (os.path.join(runs, n) for n in os.listdir(runs))
+             if os.path.isdir(path) and any(f.startswith("events.out.tfevents.") and mine in f
+                                            for f in os.listdir(path))]
+    return max(found, key=os.path.getmtime) if found else None
+
+
 def hf_callback(label: str | None = None, **track_kwargs):
     """A Hugging Face Trainer callback: `Trainer(..., callbacks=[pikneo.hf_callback()])`.
 
-    The live figures go to the W&B and MLflow runs of `report_to`, at the
-    Trainer's `global_step`: to W&B as part of the Trainer's own next log row
-    (logged uncommitted just before it), to MLflow with that step. TensorBoard
-    is not reached: the Trainer builds the log dict and hands it to its
-    TensorBoard writer before any user callback sees it, and that writer is not
-    reachable from a callback; nor is any other `report_to` target. The label
-    defaults to `args.run_name`, else the output directory's name."""
+    The live figures go to the `report_to` targets W&B, MLflow and TensorBoard,
+    at the Trainer's `global_step`. The Trainer hands each log to its
+    reporting callbacks before any user callback, in a dict it has just built,
+    so they are sent to each tracker directly when the Trainer is about to
+    log: to W&B uncommitted, so they join the Trainer's own row; to MLflow with
+    the step; to TensorBoard through a writer of its own in a `pikneo`
+    subdirectory of the Trainer's, which shows as a run of its own beside the
+    Trainer's. Other `report_to` targets get nothing. The label defaults to
+    `args.run_name`, else the output directory's name."""
     base = _framework(("transformers",), "TrainerCallback", "hf_callback", "transformers")
 
     class PikneoCallback(base):
-        run = None
+        run = tb = None
 
         def on_train_begin(self, args, state, control, **kwargs):
             self._end("failed")
-            if state.is_world_process_zero:
-                out = getattr(args, "output_dir", None)
-                name = (label or getattr(args, "run_name", None)
-                        or (os.path.basename(os.path.normpath(str(out))) if out else None))
-                self.run = track(name, **track_kwargs).start()
+            if not state.is_world_process_zero:
+                return
+            out = getattr(args, "output_dir", None)
+            name = (label or getattr(args, "run_name", None)
+                    or (os.path.basename(os.path.normpath(str(out))) if out else None))
+            run = self.run = track(name, **track_kwargs).start()
+            if "tensorboard" in self._targets(args) and run.measured:
+                try:
+                    # The Trainer's own choice of class, so nothing new is needed.
+                    try:
+                        from torch.utils.tensorboard import SummaryWriter
+                    except ImportError:
+                        from tensorboardX import SummaryWriter
+                    where = _hf_tensorboard_dir(args)
+                    if where:
+                        # Not the Trainer's directory itself: TensorBoard's Python
+                        # loader follows only the newest event file of a directory,
+                        # and would stop showing the Trainer's curves.
+                        self.tb = SummaryWriter(os.path.join(where, "pikneo"))
+                except Exception as exc:
+                    run._oops("TensorBoard", exc)
+
+        @staticmethod
+        def _targets(args):
+            targets = getattr(args, "report_to", None) or ()
+            return [targets] if isinstance(targets, str) else targets
 
         def on_step_end(self, args, state, control, **kwargs):
-            # The Trainer logs right after this when should_log is set, through
-            # callbacks that run before any user one, with a dict built afresh.
+            # The Trainer logs right after this when should_log is set.
             run = self.run
             if run is None or not control.should_log:
                 return
             m = run.metrics()
-            targets = getattr(args, "report_to", None) or ()
             if not m:
                 return
+            targets = self._targets(args)
             if "wandb" in targets:
                 try:
                     wb = _wandb_run()
@@ -8205,14 +8257,32 @@ def hf_callback(label: str | None = None, **track_kwargs):
                         sys.modules["mlflow"].log_metrics(m, step=state.global_step)
                 except Exception as exc:
                     run._oops("MLflow", exc)
+            self._scalars(run, m, state.global_step)
+
+        def _scalars(self, run, m: dict, step) -> None:
+            if self.tb is not None:
+                try:
+                    for key, value in m.items():
+                        self.tb.add_scalar(key, value, step)
+                    self.tb.flush()
+                except Exception as exc:
+                    run._oops("TensorBoard", exc)
 
         def on_train_end(self, args, state, control, **kwargs):
-            self._end("done")
+            self._end("done", state.global_step)
 
-        def _end(self, status: str) -> None:
+        def _end(self, status: str, step=None) -> None:
             run, self.run = self.run, None
-            if run is not None:
-                run.stop(status)
+            if run is None:
+                return
+            run.stop(status)
+            if self.tb is not None:
+                self._scalars(run, run.summary("pikneo/final/"), step)
+                try:
+                    self.tb.close()
+                except Exception as exc:
+                    run._oops("TensorBoard", exc)
+                self.tb = None
 
     return PikneoCallback()
 
@@ -8272,27 +8342,23 @@ def keras_callback(label: str | None = None, **track_kwargs):
 
     At each epoch's end the figures are added to the epoch's `logs`, which the
     callbacks after this one receive: list it first so CSVLogger, TensorBoard
-    or W&B's Keras callback record them (History always does). Once the
-    daemon has answered, every epoch carries every name, an unknown one as
-    NaN: CSVLogger fixes its columns at the first epoch, and History's lists
-    must stay aligned with the epochs."""
+    or W&B's Keras callback record them (History always does). An unknown
+    value is left out, as everywhere: W&B and TensorBoard would store a NaN as
+    a point, and W&B as the summary. A reading is fetched when training begins
+    so that the first epoch, whose names CSVLogger takes as its columns for
+    good, already has every figure the daemon knows."""
     base = _framework(("keras.callbacks",), "Callback", "keras_callback", "keras")
-    names = [k for k, _, _ in _TRACK_LIVE] + ["elapsed_s"]
 
     class PikneoCallback(base):
         run = None
 
         def on_train_begin(self, logs=None):
             self._end("failed")
-            self.run = track(label, **track_kwargs).start()
+            self.run = track(label, **track_kwargs).start().refresh()
 
         def on_epoch_end(self, epoch, logs=None):
-            run = self.run
-            if run is not None and logs is not None:
-                m = run.metrics()
-                if run.measured:
-                    logs.update({f"pikneo/{k}": math.nan for k in names})
-                logs.update(m)
+            if self.run is not None and logs is not None:
+                logs.update(self.run.metrics())
 
         def on_train_end(self, logs=None):
             self._end("done")

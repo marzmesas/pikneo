@@ -290,6 +290,18 @@ class AboveIdleTests(TrackCase):
         self.assertAlmostEqual(run["kwh_above_idle"], wh(300, 20) / 1000)
         self.assertAlmostEqual(run["cost_above_idle"], wh(300, 20) / 1000 * 0.15)
 
+    def test_nothing_booked_yet_is_unknown_not_zero(self):
+        self.make()
+        rid = self.open()
+        self.assertIsNone(self.m.tracked.rows()[rid]["above_idle_wh"])
+        self.stop(rid)
+        run = runs_list(self.store, now=self.clock.wall)[0]
+        self.assertIsNone(run["kwh_above_idle"])
+        self.assertIsNone(run["cost_above_idle"])
+        # ...and a run resumed at that point can still earn a figure.
+        row = dict(self.store.query("SELECT * FROM runs WHERE id=?", (rid,))[0])
+        self.assertTrue(pikneo.TrackedRuns._from_row(row, 0.0)["acc"]["idle_ok"])
+
     def test_unknown_and_partly_unknown_are_none_not_a_part(self):
         self.assertIsNone(self.drive([None])["kwh_above_idle"])
         self.assertIsNone(self.drive([None, 100.0])["kwh_above_idle"])
