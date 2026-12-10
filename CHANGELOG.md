@@ -98,6 +98,26 @@ still change shape between minor versions.
   `shared` and `kwh_above_idle`/`cost_above_idle` (above the learned idle draw),
   and `/api/runs?source=` filters. The detector opens no run while a tracked one
   is open. `pikneo run` now uses a tracked run when the server has them.
+- **Experiment trackers.** With a W&B or MLflow run active, `pikneo.track()`
+  sets its link to that run's page (picked up later if the tracker starts
+  after it; none for offline, disabled or local-file runs) and, at the stop,
+  writes the final figures into it as `pikneo/final/*` (W&B summary, MLflow
+  metrics plus a `pikneo.run_id` tag). It never logs to a tracker from its
+  background thread, which in W&B would make the training's own stepped logs be
+  dropped. `report=False` turns this off.
+- **`run.log_to(writer, step)`** logs the live figures to a TensorBoard-style
+  writer, or to a function `fn(metrics, step)`.
+- **Framework callbacks**: `pikneo.lightning_callback()` (live figures through
+  `log_dict` to every Lightning logger, summary at fit end, `failed` on an
+  exception), `pikneo.hf_callback()` (live figures to the Trainer's W&B and
+  MLflow targets at `global_step`; TensorBoard is not reachable from a
+  callback) and `pikneo.keras_callback()` (figures in each epoch's `logs`).
+  Each opens one run per training, on the main process only, and imports its
+  framework only when called.
+- **`pip install`** of the module alone into a training environment, from a
+  new `pyproject.toml`; the daemon still runs from the checkout. User guide:
+  `docs/tracking.md`.
+- **Fixed:** an `update()` made just before `stop()` could be lost.
 
 ### Alerts and power saving
 

@@ -1,0 +1,28 @@
+# Installs only the importable module, for training code that calls
+# pikneo.track() in an environment of its own:
+#   pip install git+https://github.com/marzmesas/pikneo
+# The daemon itself runs from a checkout (install.sh), not from this package.
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pikneo"
+dynamic = ["version"]
+description = "The client for Pikneo, a self-hosted power and cost monitor: record a training run's energy, cost and CO2"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mario Mesas" }]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/marzmesas/pikneo"
+Documentation = "https://github.com/marzmesas/pikneo/blob/main/docs/tracking.md"
+
+[tool.setuptools]
+py-modules = ["pikneo"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pikneo.__version__" }

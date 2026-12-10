@@ -7633,6 +7633,11 @@ def platform_readers(cfg: dict) -> dict:
 # and after start() all waiting on the network happens on one background
 # thread per run. Importing the module starts nothing: no thread, no socket.
 #
+# Experiment trackers (W&B, MLflow) and frameworks (Hugging Face, Lightning,
+# Keras) are only ever used when the training code has imported them: they are
+# looked up in sys.modules, or imported by the factory the caller asked for.
+# docs/tracking.md is the user guide.
+#
 # Fork: a child (a DataLoader worker) inherits the run but not its thread, and
 # maybe a lock held mid-request. Everything below checks the pid first and is
 # inert in a child, which therefore never reports, stops or waits.
@@ -7640,6 +7645,10 @@ def platform_readers(cfg: dict) -> dict:
 _TRACK_OPEN: set = set()        # sessions open in this process, for the exit hook
 _TRACK_HOOKED: list = []        # non-empty once the exit hook is registered
 _TRACK_RETRY_S = 30.0           # how often an unreachable daemon is tried again
+_TRACK_LIVE = (("power_w", "now", "power_w"), ("gpu_w", "now", "gpu_w"),   # metrics() names,
+               ("cpu_w", "now", "cpu_w"), ("energy_kwh", "run", "kwh"),    # and where each is read
+               ("cost", "run", "cost"), ("cost_per_h", "now", "cost_per_h"),
+               ("co2_kg", "run", "co2_kg"), ("energy_above_idle_kwh", "run", "kwh_above_idle"))
 
 
 def _track_why(exc: BaseException) -> str:
@@ -7703,11 +7712,8 @@ class _TrackSession:
     def apply(self, data: dict, final: bool = False) -> None:
         run, now = data.get("run", data), data.get("now") or {}
         m = {}
-        for key, value in (("power_w", now.get("power_w")), ("gpu_w", now.get("gpu_w")),
-                           ("cpu_w", now.get("cpu_w")), ("energy_kwh", run.get("kwh")),
-                           ("cost", run.get("cost")), ("cost_per_h", now.get("cost_per_h")),
-                           ("co2_kg", run.get("co2_kg")),
-                           ("energy_above_idle_kwh", run.get("kwh_above_idle"))):
+        for key, where, name in _TRACK_LIVE:
+            value = (now if where == "now" else run).get(name)
             if _track_number(value) is not None:     # unknown is left out, never 0 or NaN
                 m[key] = float(value)
         with self.lock:
@@ -7761,10 +7767,15 @@ class _TrackSession:
             if self.closed:
                 return
             self.closed, self.ended = True, time.monotonic()
-            run_id = self.id
+            run_id, pending, self.pending = self.id, self.pending, {}
         self.wake.set()
         _TRACK_OPEN.discard(self)
         if run_id is not None:
+            if pending:     # an update made just before the stop, such as a late link
+                try:
+                    self.call("POST", f"/api/track/{run_id}", pending, timeout)
+                except Exception as exc:
+                    self.fail(exc)
             self.close_remote(status, timeout)
 
     def abandon(self) -> None:          # weakref.finalize: no network, no waiting
@@ -7797,6 +7808,49 @@ def _track_exit() -> None:
                 pass
 
 
+def _wandb_run():
+    """The W&B run to report to, or None. Never imports wandb: a library the
+    training code has not imported is not in use. A disabled run (a NoopRun)
+    has nowhere to write, and a finished one raises on any write."""
+    run = getattr(sys.modules.get("wandb"), "run", None)
+    if run is None or getattr(run, "disabled", False) or getattr(run, "_is_finished", False):
+        return None
+    return run
+
+
+def _mlflow_run():
+    """MLflow's active run in this thread (it is thread-local), or None."""
+    active = getattr(sys.modules.get("mlflow"), "active_run", None)
+    return active() if callable(active) else None
+
+
+def _tracker_link() -> str | None:
+    """The page of the experiment-tracker run in progress, when it has one."""
+    run = _wandb_run()
+    if run is not None and not run.offline:     # .url on an offline run prints a warning
+        if run.url:
+            return str(run.url)
+    active = _mlflow_run()
+    if active is not None:
+        p = urlparse(str(sys.modules["mlflow"].get_tracking_uri()))
+        if p.scheme in ("http", "https") and p.hostname:   # a file: store has no page
+            host = p.netloc.rpartition("@")[2]               # never the credentials
+            return (f"{p.scheme}://{host}{p.path.rstrip('/')}/#/experiments/"
+                    f"{active.info.experiment_id}/runs/{active.info.run_id}")
+    return None
+
+
+def _framework(names, attr: str, what: str, package: str):
+    """The framework base class a callback factory needs, imported only now."""
+    for name in names:
+        try:
+            return getattr(__import__(name, fromlist=[attr]), attr)
+        except ImportError:
+            continue
+    raise ImportError(f"pikneo.{what}() needs the {package} package, which is not installed "
+                      f"(pip install {package})")
+
+
 def _track_figure(name: str, doc: str):
     return property(lambda self: _track_number((self._s.run or {}).get(name) if self._s else None),
                     doc=doc)
@@ -7808,13 +7862,21 @@ class TrackedRun:
 
     Every figure is None until known. `measured` says whether the daemon was
     reached at all; `error` is the last failure, `note` a caveat on the figures.
+
+    With `report` (the default), a W&B or MLflow run the training code has
+    going is used: its page becomes the link when none was given, and at stop
+    the summary is written into it. Nothing is logged to it while training:
+    a background thread logging to W&B advances its step and makes the
+    caller's own `wandb.log(step=...)` be dropped.
     """
 
     def __init__(self, label: str | None = None, *, tags=None, link: str | None = None,
                  url: str | None = None, token: str | None = None, timeout: float = 2.0,
-                 min_interval: float = 10.0):
+                 min_interval: float = 10.0, report: bool = True):
         self._args = {"tags": tags, "link": link, "url": url, "token": token,
-                      "timeout": timeout, "min_interval": min_interval}
+                      "timeout": timeout, "min_interval": min_interval, "report": report}
+        self._linked = bool(link)       # a link given, or one picked up: never looked for again
+        self._mlflow_id = None          # the MLflow run seen, for the summary at stop
         argv = getattr(sys, "argv", None) or [""]
         script = os.path.basename(str(argv[0])) if argv[0] not in ("", "-c", "-m") else ""
         text = "".join(c for c in str(label or script or "python") if c.isprintable()).strip()
@@ -7856,6 +7918,7 @@ class TrackedRun:
                 s.closed = True
                 s.fail(None, "the daemon URL must be http:// or https://")
                 return self
+            self._look()                    # a link found now goes in with the open
             _TRACK_OPEN.add(s)
             if not _TRACK_HOOKED:
                 _TRACK_HOOKED.append(atexit.register(_track_exit))
@@ -7873,11 +7936,84 @@ class TrackedRun:
         Bounded by `timeout`; never raises; a second call does nothing."""
         s = self._s
         try:
-            if s is not None and s.pid == os.getpid():
+            if s is not None and s.pid == os.getpid() and not s.closed:
+                self._look()
                 s.finish(status if status in TRACK_STATUSES else "done")
+                self._report()
         except Exception:
             pass
         return self
+
+    def _oops(self, where: str, exc: BaseException) -> None:
+        """A failure outside the daemon (a tracker, a writer): kept, warned once."""
+        s = self._s
+        if s is not None:
+            s.error = f"{where}: {type(exc).__name__}"
+            if not s.warned:
+                s.warned = True
+                warnings.warn(f"pikneo: could not report run {self.label!r} to {where} "
+                              f"({type(exc).__name__}); training carries on",
+                              RuntimeWarning, stacklevel=3)
+
+    def _look(self) -> None:
+        """Note the tracker run in progress, in the caller's thread (MLflow's
+        active run is per thread): its page as the link, once, and the MLflow
+        run for the summary, which may have ended by the time this stops."""
+        if not self._args["report"]:
+            return
+        try:
+            active = _mlflow_run()
+            if active is not None:
+                self._mlflow_id = active.info.run_id
+            if not self._linked:
+                link = _tracker_link()
+                if link:
+                    self._linked = True
+                    self.update(link=link)
+        except Exception as exc:
+            self._oops("the experiment tracker", exc)
+
+    def _report(self) -> None:
+        """Write the summary into the tracker runs seen: W&B's summary (no step,
+        so the caller's step counter is untouched) and MLflow's metrics. Under
+        pikneo/final/, not the live names: W&B commits a row logged with an
+        explicit step only at its next step or finish, and that row's live value
+        would then replace a summary of the same name; in MLflow an unstepped
+        value lands at step 0, behind the series."""
+        data = self.summary("pikneo/final/")
+        if not self._args["report"] or not self.measured or not data:
+            return
+        try:
+            run = _wandb_run()
+            if run is not None:
+                run.summary.update(data)
+        except Exception as exc:
+            self._oops("W&B", exc)
+        mlflow = sys.modules.get("mlflow")
+        if mlflow is not None and self._mlflow_id:
+            try:
+                mlflow.log_metrics({k: float(v) for k, v in data.items()
+                                    if not k.endswith("run_id")}, run_id=self._mlflow_id)
+                mlflow.MlflowClient().set_tag(self._mlflow_id, "pikneo.run_id", str(self.id))
+            except Exception as exc:
+                self._oops("MLflow", exc)
+
+    def log_to(self, writer, step) -> dict:
+        """Log metrics() at `step` to a TensorBoard-style writer
+        (`writer.add_scalar(key, value, step)` each) or a callable
+        `writer(metrics, step)`. Returns what it logged; never raises."""
+        m = self.metrics()
+        if m:
+            try:
+                add = getattr(writer, "add_scalar", None)
+                if add is None:
+                    writer(m, step)
+                else:
+                    for key, value in m.items():
+                        add(key, value, step)
+            except Exception as exc:
+                self._oops(type(writer).__name__, exc)
+        return m
 
     def update(self, label: str | None = None, tags=None, link: str | None = None) -> "TrackedRun":
         """Change the label, tags or link; sent by the background thread."""
@@ -7954,6 +8090,7 @@ class TrackedRun:
         if now - s.asked >= s.min_interval:
             s.asked = now
             s.wake.set()
+            self._look()        # a tracker run begun after this one: its link, late
         m = s.metrics
         if not m:
             return {}
@@ -8002,13 +8139,170 @@ class TrackedRun:
 
 
 def track(label: str | None = None, *, tags=None, link: str | None = None,
-          url: str | None = None, token: str | None = None, timeout: float = 2.0) -> TrackedRun:
+          url: str | None = None, token: str | None = None, timeout: float = 2.0,
+          report: bool = True) -> TrackedRun:
     """A run of this training job, recorded by the Pikneo daemon: use it as
     `with pikneo.track("name") as run:`, as `@pikneo.track("name")`, or call
     .start() and .stop(). The daemon is `url`, else $PIKNEO_URL, else this
     machine on the port in config.toml. It never raises and never blocks for
-    longer than `timeout`; see TrackedRun."""
-    return TrackedRun(label, tags=tags, link=link, url=url, token=token, timeout=timeout)
+    longer than `timeout`. `report=False` leaves W&B and MLflow alone; see
+    TrackedRun."""
+    return TrackedRun(label, tags=tags, link=link, url=url, token=token, timeout=timeout,
+                      report=report)
+
+
+# Framework callbacks. Each factory imports its framework only when called,
+# and raises ImportError if it is missing: that happens while the training is
+# being set up, before there is anything to break. Each callback opens a run
+# when training begins (on the main process only, so a distributed job is one
+# run) and closes it when training ends; a run still open when the next one
+# begins, because training died where the framework has no hook for it, is
+# closed as failed, and one open at exit by the exit hook.
+
+def hf_callback(label: str | None = None, **track_kwargs):
+    """A Hugging Face Trainer callback: `Trainer(..., callbacks=[pikneo.hf_callback()])`.
+
+    The live figures go to the W&B and MLflow runs of `report_to`, at the
+    Trainer's `global_step`: to W&B as part of the Trainer's own next log row
+    (logged uncommitted just before it), to MLflow with that step. TensorBoard
+    is not reached: the Trainer builds the log dict and hands it to its
+    TensorBoard writer before any user callback sees it, and that writer is not
+    reachable from a callback; nor is any other `report_to` target. The label
+    defaults to `args.run_name`, else the output directory's name."""
+    base = _framework(("transformers",), "TrainerCallback", "hf_callback", "transformers")
+
+    class PikneoCallback(base):
+        run = None
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            self._end("failed")
+            if state.is_world_process_zero:
+                out = getattr(args, "output_dir", None)
+                name = (label or getattr(args, "run_name", None)
+                        or (os.path.basename(os.path.normpath(str(out))) if out else None))
+                self.run = track(name, **track_kwargs).start()
+
+        def on_step_end(self, args, state, control, **kwargs):
+            # The Trainer logs right after this when should_log is set, through
+            # callbacks that run before any user one, with a dict built afresh.
+            run = self.run
+            if run is None or not control.should_log:
+                return
+            m = run.metrics()
+            targets = getattr(args, "report_to", None) or ()
+            if not m:
+                return
+            if "wandb" in targets:
+                try:
+                    wb = _wandb_run()
+                    if wb is not None:
+                        wb.log(m, commit=False)     # joins the Trainer's row and its step
+                except Exception as exc:
+                    run._oops("W&B", exc)
+            if "mlflow" in targets:
+                try:
+                    if _mlflow_run() is not None:
+                        sys.modules["mlflow"].log_metrics(m, step=state.global_step)
+                except Exception as exc:
+                    run._oops("MLflow", exc)
+
+        def on_train_end(self, args, state, control, **kwargs):
+            self._end("done")
+
+        def _end(self, status: str) -> None:
+            run, self.run = self.run, None
+            if run is not None:
+                run.stop(status)
+
+    return PikneoCallback()
+
+
+def lightning_callback(label: str | None = None, **track_kwargs):
+    """A PyTorch Lightning callback: `Trainer(callbacks=[pikneo.lightning_callback()])`.
+
+    The live figures are logged with `self.log` from on_train_batch_end, so
+    every logger receives them at Lightning's step and `log_every_n_steps`;
+    the summary goes to every logger with `log_metrics` once fit ends (it is
+    a result, not a hyperparameter). An exception or Ctrl-C marks the run
+    failed. Works with `lightning.pytorch` and `pytorch_lightning`, whichever
+    is imported."""
+    names = sorted(("lightning.pytorch", "pytorch_lightning"), key=lambda n: n not in sys.modules)
+    base = _framework(names, "Callback", "lightning_callback", "lightning")
+
+    class PikneoCallback(base):
+        run = None
+
+        def on_fit_start(self, trainer, pl_module):
+            self._end(trainer, "failed")
+            if trainer.is_global_zero:
+                self.run = track(label, **track_kwargs).start()
+
+        def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+            run = self.run
+            m = run.metrics() if run is not None else None
+            if m:
+                try:     # rank_zero_only: the other ranks log nothing, so nothing to sync
+                    pl_module.log_dict(m, on_step=True, on_epoch=False, rank_zero_only=True)
+                except Exception as exc:
+                    run._oops("Lightning", exc)
+
+        def on_fit_end(self, trainer, pl_module):
+            self._end(trainer, "done")
+
+        def on_exception(self, trainer, pl_module, exception):
+            self._end(trainer, "failed")
+
+        def _end(self, trainer, status: str) -> None:
+            run, self.run = self.run, None
+            if run is None:
+                return
+            run.stop(status)
+            summary = run.summary()
+            for logger in (getattr(trainer, "loggers", None) or []) if summary else []:
+                try:
+                    logger.log_metrics(summary, step=trainer.global_step)
+                except Exception as exc:
+                    run._oops(type(logger).__name__, exc)
+
+    return PikneoCallback()
+
+
+def keras_callback(label: str | None = None, **track_kwargs):
+    """A Keras 3 callback: `model.fit(..., callbacks=[pikneo.keras_callback(), ...])`.
+
+    At each epoch's end the figures are added to the epoch's `logs`, which the
+    callbacks after this one receive: list it first so CSVLogger, TensorBoard
+    or W&B's Keras callback record them (History always does). Once the
+    daemon has answered, every epoch carries every name, an unknown one as
+    NaN: CSVLogger fixes its columns at the first epoch, and History's lists
+    must stay aligned with the epochs."""
+    base = _framework(("keras.callbacks",), "Callback", "keras_callback", "keras")
+    names = [k for k, _, _ in _TRACK_LIVE] + ["elapsed_s"]
+
+    class PikneoCallback(base):
+        run = None
+
+        def on_train_begin(self, logs=None):
+            self._end("failed")
+            self.run = track(label, **track_kwargs).start()
+
+        def on_epoch_end(self, epoch, logs=None):
+            run = self.run
+            if run is not None and logs is not None:
+                m = run.metrics()
+                if run.measured:
+                    logs.update({f"pikneo/{k}": math.nan for k in names})
+                logs.update(m)
+
+        def on_train_end(self, logs=None):
+            self._end("done")
+
+        def _end(self, status: str) -> None:
+            run, self.run = self.run, None
+            if run is not None:
+                run.stop(status)
+
+    return PikneoCallback()
 
 
 # --------------------------------------------------------------------------- main

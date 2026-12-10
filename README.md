@@ -471,21 +471,26 @@ from the dashboard ("label…" on a row, admin only) or
 24; an empty string clears). History is never deleted from here. Filter with the
 box or tag chips above the table (`/api/runs?tag=` and `?q=`), and tick two or
 three runs to compare duration, energy, cost, draw and cost per hour against the
-first. `pikneo run --label "baseline" --tag vision -- python train.py` labels the
-daemon's run that overlaps the command's time the most, or says that none does.
-It needs an admin token when the server is remote; over `--host` the request goes
-to the server's loopback.
+first.
 
 To price a single command, whether or not the GPU is involved:
 
 ```sh
 pikneo run -- python train.py     # prints duration, kWh and cost afterwards
+pikneo run --label "baseline" --tag vision -- python train.py
 ```
 
-That figure is the whole machine over the command's wall-clock time, so it
-includes anything else running meanwhile. The command's exit code is passed
-through; if the daemon cannot be reached the command still runs and `pikneo` says
-the cost could not be measured.
+It opens a [tracked run](docs/tracking.md) for the command, with the label and
+tags given, keeps it alive while the command runs, closes it as `done` or (on a
+non-zero exit) `failed`, and prints the duration, energy, cost and, when known,
+CO2 and the energy above idle. The figure is the whole machine over the
+command's time, so it includes anything else running meanwhile (runs open at the
+same time share it). The command's exit code is passed through. Against an older
+server without tracked runs it falls back to the difference of the all-time
+totals before and after, and labels the detected run that overlaps the command
+most; if the daemon cannot be reached the command still runs and `pikneo` says
+the cost could not be measured. It needs an admin token when the server is
+remote; over `--host` the requests go to the server's loopback.
 
 ### From your training code
 
@@ -503,9 +508,20 @@ A tracked run is one the job declares itself: the daemon books the machine's
 energy, cost and CO2 to it from start to stop, whether the GPU is busy or not,
 and lists it with the detected runs. It never interferes with training: if the
 daemon is slow or unreachable the code carries on, the figures are simply
-missing, and you get one warning. "Above idle" is what the run drew above the
-machine's learned idle level, the part of the cost the job itself added; it is
-shown only when that level was known for the whole run.
+missing, and you get one warning. In a training environment of its own,
+`pip install git+https://github.com/marzmesas/pikneo` installs just the module.
+
+| With | One line | What it records |
+|---|---|---|
+| W&B, MLflow | `pikneo.track()` while their run is active | link to the run's page; final figures in its summary / metrics |
+| TensorBoard | `run.log_to(writer, step)` | the live figures, as scalars |
+| PyTorch Lightning | `callbacks=[pikneo.lightning_callback()]` | live figures in every logger, at Lightning's step; summary at the end |
+| Hugging Face Trainer | `callbacks=[pikneo.hf_callback()]` | live figures to the `wandb` and `mlflow` targets at `global_step` (not TensorBoard) |
+| Keras 3 | `callbacks=[pikneo.keras_callback(), ...]` (first) | the figures in each epoch's `logs` |
+
+[docs/tracking.md](docs/tracking.md) is the full guide: every integration with an
+example, what "above idle", "shared" and "lost" mean, a daemon on another
+machine, and multi-GPU jobs.
 
 ## When to run
 
@@ -1119,6 +1135,7 @@ service, and systemd restarts the process if it ever does die.
 | `config.example.toml` | every setting with comments; the installer copies it to `config.toml`, which is not in the repository |
 | `90-rapl-readable.rules` | optional udev rule for measured CPU power |
 | `install.sh` | sets everything up as a systemd user service |
+| `pyproject.toml` | packages `pikneo.py` alone, for `pip install` into a training environment (the daemon runs from the checkout) |
 | `uninstall.sh` | removes the service and the `pikneo` and `pik` links; `--purge` also deletes the data files |
 | `systemd/` | `pikneo.service`, the unit installed to `~/.config/systemd/user/` |
 | `Dockerfile` | container image: `python:3.12-slim`, no pip installs |
@@ -1131,7 +1148,7 @@ service, and systemd restarts the process if it ever does die.
 | `dev.py` | serves the local `dashboard.html` against a running Pikneo and reloads on save, for working on the UI |
 | `macos/` | the macOS menu bar app, see [`macos/README.md`](macos/README.md) |
 | `tests/` | regression tests: `python3 -m unittest discover -s tests`, standard library only |
-| `docs/` | `api.md` (the generated API reference), `dashboard.png` (the screenshot above) and `macos-menubar-app.md` (the menu bar app spec) |
+| `docs/` | `api.md` (the generated API reference), `tracking.md` (tracked runs from training code), `dashboard.png` (the screenshot above) and `macos-menubar-app.md` (the menu bar app spec) |
 | `README.md` | this file |
 | `CHANGELOG.md` | what changed per release |
 | `CONTRIBUTING.md` | how to run the tests, and the two constraints to know first |

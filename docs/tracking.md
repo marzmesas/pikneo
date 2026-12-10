@@ -1,0 +1,401 @@
+# Tracking training runs from your code
+
+Pikneo measures the whole machine. A **tracked run** is a stretch of that
+measurement a job claims for itself: the training code opens the run when it
+starts and closes it when it ends, and the daemon books every interval's energy,
+cost and CO2 to it in between. The figures can go next to loss and accuracy in
+Weights & Biases, MLflow, TensorBoard, or whatever the training already logs to.
+
+- [Tracked and detected runs](#tracked-and-detected-runs)
+- [Installing the module where the training runs](#installing-the-module-where-the-training-runs)
+- [The plain API](#the-plain-api)
+- [Weights & Biases](#weights--biases)
+- [MLflow](#mlflow)
+- [TensorBoard](#tensorboard)
+- [PyTorch Lightning](#pytorch-lightning)
+- [Hugging Face Trainer](#hugging-face-trainer)
+- [Keras](#keras)
+- [Anything that is not Python: `pikneo run`](#anything-that-is-not-python-pikneo-run)
+- [Reading the numbers](#reading-the-numbers)
+- [A daemon on another machine](#a-daemon-on-another-machine)
+- [Multi-GPU, DDP and DataLoader workers](#multi-gpu-ddp-and-dataloader-workers)
+- [What it does not do](#what-it-does-not-do)
+
+## Tracked and detected runs
+
+Without any code, the daemon already **detects** runs: a stretch during which
+the GPU is busy, opened after `activity.run_min_s` of activity and closed after
+`activity.run_gap_s` of idleness. A detected run knows only what the machine
+did. It splits a job that pauses for long enough, merges two jobs that follow
+each other closely, and misses work that does not use the GPU.
+
+A tracked run is declared by the job: it starts and stops exactly when the job
+says, has the label, tags and link the job gives it, and records its outcome
+(`done` or `failed`). While a tracked run is open the detector opens no run of
+its own, so the same energy is never counted twice. Both kinds are listed
+together on the dashboard and in `/api/runs`; `/api/runs?source=tracked` lists
+only the tracked ones.
+
+## Installing the module where the training runs
+
+The daemon runs from a checkout (see the README). Training code usually lives
+in an environment of its own, which needs only the importable module:
+
+```sh
+pip install git+https://github.com/marzmesas/pikneo
+pip install /path/to/a/checkout          # the same, from a local copy
+```
+
+This installs one file, `pikneo.py`, with no dependencies, on Python 3.10 or
+later. It does not install or start the daemon, and importing it starts
+nothing: no thread, no connection. It finds the daemon at `PIKNEO_URL` if set,
+else at `http://127.0.0.1:8787` (from inside a checkout it reads the port from
+the `config.toml` beside it). It imports no third-party package, ever: the
+integrations below only use libraries the training code has imported itself.
+
+## The plain API
+
+```python
+import torch
+import pikneo
+
+model = torch.nn.Linear(64, 1)
+opt = torch.optim.SGD(model.parameters(), lr=0.01)
+
+with pikneo.track("linear demo", tags=["demo"]) as run:
+    for step in range(2000):
+        x = torch.randn(32, 64)
+        loss = ((model(x) - x[:, :1]) ** 2).mean()
+        opt.zero_grad(); loss.backward(); opt.step()
+        if step % 500 == 0:
+            print(step, loss.item(), run.metrics())
+print(run)            # linear demo: 1 h 12 m, 0.41 kWh, €0.12, 0.16 kg CO2
+print(run.summary())
+```
+
+`pikneo.track(label=None, tags=None, link=None, url=None, token=None,
+timeout=2.0, report=True)` returns a `TrackedRun`. The label defaults to the
+script's name; `link` is any http(s) page about the run (an experiment page, a
+commit). Ways to use it:
+
+- `with pikneo.track("name") as run:` — the run is `failed` if the block raises.
+- `@pikneo.track("name")` on a function — every call is a run of its own.
+- `run = pikneo.track("name").start()` … `run.stop()` (or `run.stop("failed")`).
+- `run.update(label=..., tags=..., link=...)` changes them while it runs.
+
+`run.metrics(prefix="pikneo/")` returns the latest reading as a dict of floats,
+ready to merge into a log call: `power_w`, `gpu_w`, `cpu_w`, `cost_per_h` (the
+machine now), `energy_kwh`, `cost`, `co2_kg`, `energy_above_idle_kwh` (the run
+so far) and `elapsed_s`. It costs microseconds and is safe to call every step:
+it returns a cached reading, and at most every 10 s asks a background thread
+for a fresh one without waiting for it. A value that is not known is left out
+rather than given as 0.
+
+`run.summary(prefix="pikneo/")` gives the final figures once the run has
+stopped: `energy_kwh`, `cost`, `co2_kg`, `seconds`, `avg_w`, `peak_w`,
+`energy_above_idle_kwh`, `cost_above_idle` and `run_id`. The same are
+attributes: `run.kwh`, `run.cost`, `run.co2_kg`, `run.seconds`, `run.avg_w`,
+`run.peak_w`, `run.kwh_above_idle`, with `run.symbol` the currency symbol and
+`run.id` the run's number on the daemon. Each is `None` until known.
+
+**It never gets in the way.** Nothing it does raises into the training or holds
+it up for longer than `timeout` (when the run opens and when it closes). If the
+daemon cannot be reached, or an experiment tracker misbehaves, the training
+carries on, the figures are simply missing, and Python shows one
+`RuntimeWarning`. `run.measured` says whether the daemon answered at all,
+`run.error` holds the last failure and `run.note` any caveat on the figures.
+
+## Weights & Biases
+
+```python
+import torch
+import wandb
+import pikneo
+
+model = torch.nn.Linear(64, 1)
+opt = torch.optim.SGD(model.parameters(), lr=0.01)
+
+with wandb.init(project="demo") as wb, pikneo.track("linear demo") as run:
+    for step in range(2000):
+        x = torch.randn(32, 64)
+        loss = ((model(x) - x[:, :1]) ** 2).mean()
+        opt.zero_grad(); loss.backward(); opt.step()
+        wb.log({"loss": loss.item(), **run.metrics()}, step=step)
+```
+
+With a W&B run active, `pikneo.track()` does two things on its own:
+
+- **Link.** The Pikneo run's link is set to the W&B run's page, unless `link`
+  was given. If `wandb.init` comes after `pikneo.track()`, the link is picked
+  up later, on the next refresh or at the stop. Offline and disabled runs have
+  no page and get no link.
+- **Summary.** When the Pikneo run stops, its final figures are written into
+  the W&B run's summary as `pikneo/final/energy_kwh`, `pikneo/final/cost` and
+  so on (not the live names, which W&B would overwrite with the last logged
+  value when it commits the last step). This writes no history row, so it does
+  not touch the step counter. Close the Pikneo run before `wandb.finish()`, as
+  nesting the `with` blocks above does: a finished W&B run accepts nothing.
+
+The live figures go into the history only when the training code logs them, as
+above. Pikneo never logs to W&B from its own background thread: a log call
+without a step advances W&B's step counter, after which the training code's own
+`wandb.log(..., step=n)` calls for lower steps are dropped.
+
+`pikneo.track(..., report=False)` turns both off.
+
+## MLflow
+
+```python
+import mlflow
+import torch
+import pikneo
+
+model = torch.nn.Linear(64, 1)
+opt = torch.optim.SGD(model.parameters(), lr=0.01)
+
+with mlflow.start_run(), pikneo.track("linear demo") as run:
+    for step in range(2000):
+        x = torch.randn(32, 64)
+        loss = ((model(x) - x[:, :1]) ** 2).mean()
+        opt.zero_grad(); loss.backward(); opt.step()
+        if step % 100 == 0:
+            mlflow.log_metrics({"loss": loss.item(), **run.metrics()}, step=step)
+```
+
+With an MLflow run active in the thread that calls `pikneo.track()`:
+
+- **Link.** When the tracking URI is an `http://` or `https://` server, the link
+  is the run's page there (`<server>/#/experiments/<id>/runs/<run id>`, without
+  any credentials in the URI). A local store (`file:`, `sqlite:`) has no page,
+  so no link. A run started after `pikneo.track()` is picked up later, as with
+  W&B.
+- **Summary.** At the stop the final figures are logged as metrics
+  (`pikneo/final/...`) and the Pikneo run's number as the tag `pikneo.run_id`,
+  to the MLflow run seen during the Pikneo run, even if it has ended since.
+
+## TensorBoard
+
+```python
+import torch
+from torch.utils.tensorboard import SummaryWriter
+import pikneo
+
+model = torch.nn.Linear(64, 1)
+opt = torch.optim.SGD(model.parameters(), lr=0.01)
+writer = SummaryWriter("runs/linear-demo")
+
+with pikneo.track("linear demo") as run:
+    for step in range(2000):
+        x = torch.randn(32, 64)
+        loss = ((model(x) - x[:, :1]) ** 2).mean()
+        opt.zero_grad(); loss.backward(); opt.step()
+        writer.add_scalar("loss", loss.item(), step)
+        if step % 100 == 0:
+            run.log_to(writer, step)
+writer.close()
+```
+
+`run.log_to(writer, step)` calls `writer.add_scalar(name, value, step)` for each
+value of `run.metrics()`, so it works with any writer that has `add_scalar`
+(PyTorch's, tensorboardX). It also accepts a plain function
+`fn(metrics, step)`. It returns the dict it logged, and never raises.
+
+## PyTorch Lightning
+
+```python
+import torch
+import lightning as L
+from lightning.pytorch.loggers import CSVLogger
+import pikneo
+
+
+class Linear(L.LightningModule):
+    def __init__(self):
+        super().__init__()
+        self.layer = torch.nn.Linear(64, 1)
+
+    def training_step(self, batch, batch_idx):
+        x, y = batch
+        loss = ((self.layer(x) - y) ** 2).mean()
+        self.log("loss", loss)
+        return loss
+
+    def configure_optimizers(self):
+        return torch.optim.SGD(self.parameters(), lr=0.01)
+
+
+x = torch.randn(8192, 64)
+data = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(x, x[:, :1]), batch_size=32)
+trainer = L.Trainer(max_epochs=2, logger=CSVLogger("logs"),
+                    callbacks=[pikneo.lightning_callback("linear demo")])
+trainer.fit(Linear(), data)
+```
+
+`pikneo.lightning_callback(label=None, **track_kwargs)` (any argument of
+`pikneo.track()`) opens a run when `fit` starts and closes it when `fit` ends,
+as `failed` if it raises or is interrupted. Each training batch's figures are
+logged with Lightning's own `log_dict`, so every logger configured (CSV,
+TensorBoard, W&B, MLflow, several at once) receives them at Lightning's step and
+at its `log_every_n_steps`. When `fit` ends, the summary goes to every logger
+with `log_metrics` at the final step: it is a result, not a hyperparameter. It
+works with `lightning.pytorch` and with `pytorch_lightning`, whichever the
+training imports.
+
+## Hugging Face Trainer
+
+```python
+import torch
+from transformers import GPT2Config, GPT2LMHeadModel, Trainer, TrainingArguments
+import pikneo
+
+config = GPT2Config(n_layer=2, n_head=2, n_embd=64, vocab_size=1000, n_positions=64,
+                    bos_token_id=0, eos_token_id=0)
+model = GPT2LMHeadModel(config)          # random weights: nothing is downloaded
+data = [{"input_ids": ids, "labels": ids} for ids in torch.randint(0, 1000, (2048, 32))]
+args = TrainingArguments(output_dir="out/tiny-gpt2", max_steps=300, logging_steps=20,
+                         report_to=["wandb", "mlflow"])
+trainer = Trainer(model=model, args=args, train_dataset=data, callbacks=[pikneo.hf_callback()])
+trainer.train()
+```
+
+`pikneo.hf_callback(label=None, **track_kwargs)` opens a run when training
+begins and closes it when it ends. The label defaults to `args.run_name`, else
+the output directory's name.
+
+What reaches which `report_to` target:
+
+| Target | Live figures | Final summary |
+|---|---|---|
+| `wandb` | yes, in the Trainer's own rows, against `train/global_step` | yes, `pikneo/final/*` in the run summary |
+| `mlflow` | yes, at `global_step` | yes, `pikneo/final/*` and the `pikneo.run_id` tag |
+| `tensorboard` and the others | no | no |
+
+The Trainer hands each log to its reporting callbacks before any callback the
+user adds, in a dictionary it has just built, so a callback cannot add values
+to it in time. Pikneo's callback therefore logs, at each step where the Trainer
+is about to log, to the W&B run without committing (the values join the
+Trainer's row a moment later, with its step) and to the active MLflow run with
+`global_step`. The Trainer's TensorBoard writer is not reachable from a
+callback, so TensorBoard gets nothing; use the Lightning integration or
+`run.log_to` with a writer of your own if you need the figures there.
+
+The Trainer has no hook for a crash: a run that dies inside `train()` is closed
+as `done` when Python exits, or as `failed` if the same callback starts another
+training first.
+
+## Keras
+
+```python
+import os
+os.environ.setdefault("KERAS_BACKEND", "torch")
+import keras
+import numpy as np
+import pikneo
+
+model = keras.Sequential([keras.Input((64,)), keras.layers.Dense(1)])
+model.compile(optimizer="sgd", loss="mse")
+x = np.random.randn(65536, 64).astype("float32")
+history = model.fit(x, x[:, :1], epochs=5, batch_size=32,
+                    callbacks=[pikneo.keras_callback("linear demo"),
+                               keras.callbacks.CSVLogger("keras-log.csv")])
+print(history.history["pikneo/energy_kwh"])
+```
+
+`pikneo.keras_callback(label=None, **track_kwargs)`, for Keras 3, opens a run
+when `fit` begins and closes it when `fit` ends. At each epoch's end it adds the
+figures to the epoch's `logs`, which Keras passes on to the callbacks after it:
+**list it first**, so that `CSVLogger`, `TensorBoard` or W&B's Keras callback
+record them. `History` always does. Once the daemon has answered, every epoch
+carries every name, with `nan` for a value not known: `CSVLogger` fixes its
+columns at the first epoch, and `History` keeps one list per name that must
+line up with the epochs. If the daemon never answers, no names are added. Keras
+has no hook for a crash either: such a run closes as `done` at exit.
+
+## Anything that is not Python: `pikneo run`
+
+```sh
+pikneo run --label "baseline" --tag vision -- ./train.sh --epochs 10
+```
+
+opens a tracked run for the command (with its label and tags), keeps it alive
+while the command runs, and closes it as `done` or, if the command exits with a
+non-zero code, `failed`. It then prints the duration, energy, cost and, when
+known, CO2 and the energy above idle. The command's exit code is passed
+through. Against an older server without tracked runs it falls back to the
+difference of the daemon's all-time totals before and after; if the daemon
+cannot be reached at all, the command still runs.
+
+## Reading the numbers
+
+- **Total.** `energy_kwh`, `cost` and `co2_kg` are the whole machine's, from
+  the run's start to its stop, priced at the tariff in force at each moment.
+- **Above idle.** `energy_above_idle_kwh` is the energy above the machine's
+  learned idle draw: what the job added, given that the machine is on anyway.
+  It is the fairer figure for comparing two jobs, and the one that would not
+  have been spent without the job. It is known only when the idle level was
+  known for the whole run (the daemon learns it from hours without runs), and
+  is otherwise missing, never a guess.
+- **Shared.** When tracked runs overlap, each interval's energy is split evenly
+  between the runs open during it, and each is marked `shared`. The runs never
+  add up to more than the machine drew.
+- **Lost.** A run whose client stops sending heartbeats for
+  `activity.track_timeout_s` (default 300 s) is closed as `lost`, at its last
+  heartbeat: the minutes after it are not booked to it. If the client comes
+  back, the run resumes, and the time it was lost stays missing.
+- **Why a value can be missing.** `co2_kg` needs a carbon intensity in
+  `[carbon]`. Above idle needs a learned idle level. Time when the power could
+  not be read adds no energy, and `avg_w` is over the time that could be
+  measured. If the daemon was unreachable when the run began, it is measured
+  from when it answered, and `run.note` says so. And between readings,
+  `metrics()` repeats the last one: live figures are at most about 10 s old.
+
+## A daemon on another machine
+
+```sh
+export PIKNEO_URL=https://monitor.example.net:8787
+export PIKNEO_TOKEN=...          # a key with admin scope
+```
+
+`url=` and `token=` on `pikneo.track()` do the same per run. Opening, updating
+and closing a run are writes, so a remote client needs a key with **admin**
+scope: `./pikneo.py --add-key trainer --scope admin` on the daemon's machine
+prints one (see SECURITY.md). A client on the daemon's own machine needs no key.
+The token travels in a header, never in the URL, and never appears in a
+warning or in `run.error`.
+
+The energy measured is always the daemon's machine. Tracking a job that runs
+elsewhere records that machine's draw over the job's time, which is only
+meaningful when the job runs there.
+
+If the daemon is unreachable when the run starts, `start()` gives up after
+`timeout`, the training goes on, and one warning says so. The background thread
+tries again every 30 s; if the daemon answers later, the run is measured from
+then on. If the daemon goes away during the run, the live figures stop
+changing; if it does not return within `activity.track_timeout_s`, the run is
+closed as `lost` at its last heartbeat.
+
+## Multi-GPU, DDP and DataLoader workers
+
+- **One job, one run.** Under DDP each rank is a process; call `pikneo.track()`
+  on rank 0 only (or the global main process). Every rank opening its own run
+  would split the same machine's energy between them. The Lightning and Hugging
+  Face callbacks do this already: they are inert on every rank but the main
+  one. The Keras callback does not check.
+- **DataLoader workers** and other forked children inherit the run object but
+  do nothing with it: in a child `metrics()` returns `{}` and `stop()` is
+  ignored, so a worker exiting never closes the parent's run.
+- **Several GPUs, one machine.** The figures are the machine's: all its GPUs,
+  CPU and the rest. Two jobs on different GPUs at once, each tracked, share the
+  machine's energy evenly.
+
+## What it does not do
+
+- **No per-process or per-GPU attribution.** Energy is measured for the whole
+  machine and booked to the tracked runs open at the time, split evenly. A
+  small job running next to a big one is booked half of the machine.
+- **No figures for a machine that is not running the daemon.**
+- **No logging to a tracker on its own while training.** Live values reach a
+  tracker through your own log calls or a framework callback; Pikneo writes
+  only the final summary itself.
+- **No exception status where the framework has no hook** (Hugging Face
+  Trainer, Keras): such a run is closed as `done` when Python exits.

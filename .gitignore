@@ -14,6 +14,11 @@ docs/product-audit-*.md
 
 __pycache__/
 *.pyc
+
+# Building the importable module (pip wheel ., pip install .)
+build/
+dist/
+*.egg-info/
 .DS_Store
 
 # macOS app: project.yml is the source of truth, the .xcodeproj is generated
