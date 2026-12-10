@@ -1055,12 +1055,15 @@ const fmt = {
   dur: (s) => {
     if (s == null) return "-";
     const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
-    return d ? `${d}d ${h}h` : (h ? `${h}h ${m}m` : `${m}m`);
+    return d ? `${d}d ${h}h` : (h ? `${h}h ${m}m` : (s >= 60 ? `${m}m` : `${Math.round(s)}s`));
   },
 };
 let SYM = "€";
 let NO_TARIFF = false;
 const cash = (v) => v == null ? "-" : SYM + fmt.money(v);
+// A run of a minute costs something: 0.00 kWh and 0.00 would say it did not.
+const runKwh = (v) => v > 0 && v < 0.01 ? (v * 1000).toFixed(1) + " Wh" : fmt.kwh(v) + " kWh";
+const runCash = (v) => v > 0 && v < 0.005 ? "<" + cash(0.01) : cash(v);
 
 /* ---------------------------------------------------------------- svg helpers */
 function el(tag, attrs, parent) {
@@ -1449,7 +1452,7 @@ function speak(st) {
       put(` It goes to sleep in ${m} minute${m === 1 ? "" : "s"}.`);
     }
   }
-  if (tracked && !d.busy && run.start != null) put(` ${lead} is open since ${since(run.start)}.`);
+  if (tracked && !d.busy && run.start != null) put(` ${lead} has been open since ${since(run.start)}.`);
   if (others.length) {
     put(" Alert: " + others[0].message + (others.length > 1 ? `, and ${others.length - 1} more.` : "."));
   }
@@ -2339,7 +2342,7 @@ function runDetails(r, tr) {
   const dl = hel("dl", null, td);
   const per = r.seconds > 0 && r.cost != null ? r.cost / (r.seconds / 3600) : null;
   const idle = r.kwh_above_idle == null ? null
-    : fmt.kwh(r.kwh_above_idle) + " kWh" + (NO_TARIFF || r.cost_above_idle == null ? "" : " · " + cash(r.cost_above_idle));
+    : runKwh(r.kwh_above_idle) + (NO_TARIFF || r.cost_above_idle == null ? "" : " · " + runCash(r.cost_above_idle));
   [["Process", r.name], ["Command", r.cmd], ["Recorded", isTracked(r) ? "tracked" + (r.client ? " by " + r.client : "") : null],
    ["Page", safeUrl(r.link)], ["Above idle", idle], ["Average", r.avg_w == null ? null : fmt.w(r.avg_w) + " W"],
    ["Peak", r.peak_w == null ? null : fmt.w(r.peak_w) + " W"],
@@ -2370,8 +2373,8 @@ const CMP = [
   ["Peak", (r) => r.peak_w, (v) => fmt.w(v) + " W", false],
   ["Cost per hour", (r) => r.seconds > 0 && r.cost != null ? r.cost / (r.seconds / 3600) : null,
     (v) => cash(v) + "/h", true],
-  ["Energy above idle", (r) => r.kwh_above_idle, (v) => fmt.kwh(v) + " kWh", false, true],
-  ["Cost above idle", (r) => r.cost_above_idle, (v) => cash(v), true, true],
+  ["Energy above idle", (r) => r.kwh_above_idle, (v) => runKwh(v), false, true],
+  ["Cost above idle", (r) => r.cost_above_idle, (v) => runCash(v), true, true],
 ];
 
 function renderCompare() {
@@ -2448,10 +2451,10 @@ function renderRuns() {
     runTitleCell(r, tr);
     hel("td", null, tr, fmt.dayTime(r.start));
     hel("td", null, tr, fmt.dur(r.seconds));
-    const e = hel("td", null, tr, fmt.kwh(r.kwh) + " kWh");
-    if (r.kwh_above_idle != null) hel("span", "xs", e, fmt.kwh(r.kwh_above_idle) + " above idle");
-    const m = hel("td", "money", tr, NO_TARIFF ? "-" : cash(r.cost));
-    if (!NO_TARIFF && r.cost_above_idle != null) hel("span", "xs", m, cash(r.cost_above_idle) + " above idle");
+    const e = hel("td", null, tr, runKwh(r.kwh));
+    if (r.kwh_above_idle != null) hel("span", "xs", e, runKwh(r.kwh_above_idle) + " above idle");
+    const m = hel("td", "money", tr, NO_TARIFF ? "-" : runCash(r.cost));
+    if (!NO_TARIFF && r.cost_above_idle != null) hel("span", "xs", m, runCash(r.cost_above_idle) + " above idle");
     if (RF.open.has(r.id)) runDetails(r, hel("tr", "rt-more", tb));
   });
   syncPicks();
