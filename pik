@@ -762,8 +762,9 @@ def run_tracked(args, run: dict) -> int:
         print(f"pikneo: {took}; cost could not be measured (Pikneo unreachable)", file=sys.stderr)
         return code
     mode = color_mode(sys.stderr.isatty(), os.environ, args.no_color, args.color)
+    sym = clean(final.get("symbol") or "")
     line = f"pikneo: {took}, {small(kwh)} kWh, " + paint(
-        [("money", f"{clean(final.get('symbol') or '')}{small(cost)}")], mode)
+        [("money", sym + " " * sym.isalpha() + small(cost))], mode)   # "EUR 0.12", "€0.12"
     if final.get("co2_kg") is not None:
         line += f", {small(float(final['co2_kg']))} kg CO2"
     if final.get("kwh_above_idle") is not None:
