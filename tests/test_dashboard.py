@@ -278,6 +278,78 @@ class DemoServer(unittest.TestCase):
         self.assertRegex(out, r'id="runs-src"(?![^>]*hidden)')   # both kinds present
         self.assertIn(">Detected<", out)
 
+    @unittest.skipUnless(CHROME, "no Chrome or Chromium found")
+    def test_emergency_controls_render_hostile_input_inert(self):
+        """Guard banner and process list from an API full of markup; a stop refused with 401."""
+        demo = self.base
+        evil = "<img src=x onerror=\"document.title='pwned'\">"
+        now = self.json("/api/now")
+        now["control"] = {"stop": True, "poweroff": True, "poweroff_ready": "challenge"}
+        now["guard"] = {"limits": {"gpu_temp_c": None, "cpu_temp_c": None, "power_w": 150.0},
+                        "action": "poweroff", "state": "stopped", "since": 1.0,
+                        "next_step_in_s": 26.0, "reason": evil}
+        procs = {"processes": [
+            {"pid": 7, "start": 5, "user": evil, "name": evil, "cmd": evil, "on_gpu": True,
+             "gpu_mem_mib": 1056.0, "cpu_pct": 102.0, "stoppable": True, "why_not": None},
+            {"pid": 8, "start": 6, "user": "root", "name": "init", "cmd": None, "on_gpu": False,
+             "gpu_mem_mib": None, "cpu_pct": 1.0, "stoppable": False, "why_not": evil}],
+            "window_s": 0.5, "control": now["control"]}
+        drive = ("<script>addEventListener('load',()=>{const Q=(i)=>document.getElementById(i);"
+                 "setTimeout(()=>Q('procs-all').click(),1500);"
+                 "setTimeout(()=>document.querySelector('.pr-act button').click(),3500);"
+                 "setTimeout(()=>document.querySelector('.pr-act button.solid').click(),4500)})</script>")
+
+        class Fake(Handler.__bases__[0]):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, body, ctype="application/json"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self._send(401, json.dumps({"error": "an admin key is needed"}).encode())
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if path == "/api/now":
+                    self._send(200, json.dumps(now).encode())
+                elif path == "/api/processes":
+                    self._send(200, json.dumps(procs).encode())
+                else:
+                    try:
+                        _, ctype, body = get(demo + self.path)
+                    except urllib.error.HTTPError as e:
+                        self.send_error(e.code)
+                        return
+                    if path == "/":      # no CSP is forwarded here, so the driver may run
+                        body = body.replace(b"</body>", drive.encode() + b"</body>")
+                    self._send(200, body, ctype)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        out = self._dump_dom(f"http://127.0.0.1:{httpd.server_address[1]}/")
+        if "state-chip" not in out:
+            self.skipTest("headless Chrome did not render the page on this machine")
+        guard = re.search(r'id="guard-banner"[^>]*>(.*?)</div>', out, re.S).group(0)
+        plist = re.search(r'id="pr-list">(.*?)</section>', out, re.S).group(1)
+        self.assertNotRegex(guard, r'id="guard-banner"[^>]*hidden')
+        self.assertIn("Stopped a process", guard)
+        self.assertIn("Next: power off in 0:", guard)
+        for part in (guard, plist):
+            self.assertNotIn("<img", part)                   # text, not markup
+            self.assertIn("&lt;img", part)
+        self.assertNotIn("pwned</title>", out)               # onerror never ran
+        self.assertRegex(out, r'id="guard-on"(?![^>]*hidden)')
+        self.assertIn("an admin key is needed", re.search(r'id="procs-msg"[^>]*>(.*?)</p>', out, re.S).group(1))
+        self.assertIn("The system will refuse", out)
+
 
 class Script(unittest.TestCase):
     def test_tracked_runs_ui_is_wired_safely(self):
@@ -295,6 +367,25 @@ class Script(unittest.TestCase):
         runs_js = page[page.index("function runTitleCell"):page.index("function syncPicks")]
         self.assertNotIn("innerHTML", runs_js)
         self.assertNotIn("insertAdjacentHTML", runs_js)
+
+    def test_emergency_controls_are_wired_safely(self):
+        page = (ROOT / "dashboard.html").read_text(encoding="utf-8")
+        for ident in ("guard-banner", "guard-on", "procs-all", "pr-list", "pane-safety",
+                      "off-box", "off-confirm", "off-go", "off-state", "f-g-action"):
+            self.assertIn(f'id="{ident}"', page)
+        script = max(re.findall(r"<script>(.*?)</script>", page, re.S), key=len)
+        self.assertNotRegex(script, r"\b(?:window\.)?(?:confirm|alert)\(")   # inline asks only
+        # power off is live only while the field holds the machine's name, exactly
+        self.assertIn('$("off-go").disabled = !(host && $("off-confirm").value === host)', script)
+        self.assertIn('if (!host || $("off-confirm").value !== host) return;', script)
+        self.assertIn("{ confirm: host }", script)
+        self.assertIn("X-Pikneo-Write", script)
+        self.assertIn("data.error", script)                    # the server's reason, not a generic one
+        section = script[script.index("function showGuard"):script.index("/* ---- Safety tab */")]
+        self.assertNotIn("innerHTML", section)
+        self.assertNotIn("insertAdjacentHTML", section)
+        self.assertIn("api/processes", script)
+        self.assertNotIn("setInterval(loadProcs", script)       # measured on demand, never polled
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_page_script_parses(self):

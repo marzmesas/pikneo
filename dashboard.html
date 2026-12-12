@@ -508,6 +508,42 @@
                   border: 1px solid var(--rule-strong); border-radius: var(--r-sm); padding: 8px 10px; }
   @media (max-width: 560px) { .setup-list li { grid-template-columns: minmax(0, 1fr); } }
 
+  /* ================================================================ emergency controls */
+  .banner.guard { border-left-width: 5px; border-color: var(--crit); font-size: var(--fs-md); color: var(--ink); }
+  .banner.guard .g-next { font-family: var(--mono); font-weight: 700; color: var(--crit); }
+  .banner.off-state { border-color: var(--crit); border-left-width: 5px; display: block; width: 100%; font-size: 16px; padding: 14px 16px; }
+  .banner[hidden], #allprocs[hidden], .off-box[hidden] { display: none; }
+  button.danger { color: var(--crit); border-color: var(--crit); }
+  button.danger:hover { color: var(--crit); border-color: var(--crit); filter: brightness(1.15); }
+  button.danger.solid { background: var(--crit); color: var(--on-chip); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .pr-bar { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+  .pr-bar button, .pr-act button, .off-box button { min-height: 36px; }
+  #procs-msg { color: var(--ink-2); font-size: var(--fs-sm); margin: 0 0 6px; }
+  #procs-msg.err { color: var(--crit); }
+  #procs-msg:empty { display: none; }
+  .pr-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: center;
+            padding: 10px 0; border-top: 1px solid var(--rule); }
+  .pr-main { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; min-width: 0; }
+  .pr-name { font-weight: 600; overflow-wrap: anywhere; }
+  .pr-meta { font: 11.5px/1.4 var(--mono); color: var(--ink-3); }
+  .pr-cmd { grid-column: 1 / -1; font: 11.5px/1.4 var(--mono); color: var(--ink-3); overflow: hidden;
+            text-overflow: ellipsis; white-space: nowrap; }
+  .pr-act { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+  .pr-ask { font-size: var(--fs-sm); color: var(--ink); }
+  .pr-why { font-size: var(--fs-sm); color: var(--ink-3); max-width: 28ch; text-align: right; }
+  .off-box { border: 2px solid var(--crit); border-radius: var(--r-sm); padding: 12px 14px; margin-top: 18px; }
+  .off-box h3 { margin: 0 0 8px; font: 700 var(--fs-xs)/1.3 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--crit); }
+  .off-box p { margin: 0 0 10px; font-size: var(--fs-sm); color: var(--ink-2); }
+  .off-warn { border-left: 3px solid var(--warn); padding: 4px 10px; color: var(--ink); }
+  #off-err { color: var(--crit); font-size: var(--fs-sm); margin-left: 8px; }
+  @media (max-width: 560px) {
+    .pr-row { grid-template-columns: minmax(0, 1fr); }
+    .pr-act, .pr-why { justify-content: flex-start; text-align: left; max-width: none; }
+    .tabs { flex-wrap: wrap; }
+    .tabs [role="tab"] { padding: 9px 10px 8px; }
+  }
+
   /* ================================================================ widths */
   @media (max-width: 860px) {
     .hero-grid { grid-template-columns: 1fr; }
@@ -546,6 +582,7 @@
   <span class="chip" id="state-chip" role="status" aria-label="State: connecting">Connecting</span>
   <span class="chip sm s-alert" id="demo-badge" title="Synthetic data from pikneo --demo" hidden>DEMO DATA</span>
   <span class="host" id="host">-</span>
+  <span class="pill" id="guard-on" hidden>Guard on</span>
   <span class="spacer"></span>
   <span class="pill" id="cpu-src" title="How CPU power is obtained"></span>
   <span class="pill" id="tariff-pill"></span>
@@ -567,6 +604,7 @@
     <button type="button" role="tab" id="tab-alerts" aria-controls="pane-alerts" aria-selected="false" tabindex="-1">Alerts</button>
     <button type="button" role="tab" id="tab-sleep" aria-controls="pane-sleep" aria-selected="false" tabindex="-1">Sleep</button>
     <button type="button" role="tab" id="tab-accuracy" aria-controls="pane-accuracy" aria-selected="false" tabindex="-1">Accuracy</button>
+    <button type="button" role="tab" id="tab-safety" aria-controls="pane-safety" aria-selected="false" tabindex="-1">Safety</button>
   </div>
   <fieldset id="set-fields">
     <fieldset class="pane" id="pane-price" role="tabpanel" aria-labelledby="tab-price">
@@ -789,6 +827,42 @@ model = "model-id"</pre>
       </div>
       <p class="hint" style="margin:14px 0 0">The command that puts the machine to sleep can only be changed in config.toml.</p>
     </fieldset>
+
+    <fieldset class="pane" id="pane-safety" role="tabpanel" aria-labelledby="tab-safety" hidden>
+      <legend class="sr-only">Safety</legend>
+      <p class="hint pane-intro">The guard watches temperatures and the wall draw. Empty or 0 turns a limit off. Changing anything here needs an admin key.</p>
+      <div class="fields">
+        <div class="field"><span class="lrow"><label for="f-g-gpu">GPU temperature above (°C)</label></span>
+          <input id="f-g-gpu" type="number" step="any" min="0" data-key="guard.gpu_temp_c"></div>
+        <div class="field"><span class="lrow"><label for="f-g-cpu">CPU temperature above (°C)</label></span>
+          <input id="f-g-cpu" type="number" step="any" min="0" data-key="guard.cpu_temp_c"></div>
+        <div class="field"><span class="lrow"><label for="f-g-w">Wall draw above (W)</label></span>
+          <input id="f-g-w" type="number" step="any" min="0" data-key="guard.power_w"></div>
+        <div class="field"><span class="lrow"><label for="f-g-after">Held for (minutes, 0.5 to 1440)</label></span>
+          <input id="f-g-after" type="number" step="any" min="0.5" max="1440" data-key="guard.after_min">
+          <span class="hint">Each step waits this long after the one before.</span></div>
+        <div class="field"><span class="lrow"><label for="f-g-action">When a limit holds</label></span>
+          <select id="f-g-action" data-key="guard.action">
+            <option value="notify">Notify only</option>
+            <option value="stop">Notify, then stop a process</option>
+            <option value="poweroff">Notify, stop a process, then power off</option>
+          </select>
+          <span class="hint" id="g-action-hint"></span></div>
+        <div class="field check"><input id="f-g-stop" type="checkbox" data-key="control.stop_processes">
+          <span class="lrow"><label for="f-g-stop">Allow stopping processes</label></span></div>
+        <p class="hint" id="g-stop-hint" style="grid-column: 1 / -1; margin: 0">Lets this page and the guard end a process on the machine. Off: nothing here can stop anything.</p>
+      </div>
+      <section class="off-box" id="off-box" aria-labelledby="off-title" hidden>
+        <h3 id="off-title">Power off this machine</h3>
+        <p><b>This is one-way.</b> Nothing turns it back on remotely unless something on the local network sends Wake-on-LAN, or a smart plug restores its power.</p>
+        <p class="off-warn" id="off-ready" hidden></p>
+        <p class="hint" id="off-cmd"></p>
+        <div class="field"><span class="lrow"><label for="off-confirm">Type the machine's name, <b id="off-host"></b>, to confirm</label></span>
+          <input id="off-confirm" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+        <p style="margin-top:10px"><button type="button" id="off-go" class="danger" disabled>Power off this machine</button>
+          <span id="off-err" role="alert"></span></p>
+      </section>
+    </fieldset>
   </fieldset>
   <div class="set-actions">
     <button type="submit" id="set-save" class="primary">Save</button>
@@ -807,6 +881,10 @@ model = "model-id"</pre>
     <div id="con-body"></div>
   </div>
 </dialog>
+
+<!-- emergency controls: the guard's state, and the one-way power off in progress -->
+<div id="off-state" class="banner off-state" role="alert" hidden></div>
+<div id="guard-banner" class="banner guard" role="status" hidden></div>
 
 <!-- anything that makes the numbers below less than the whole truth -->
 <div id="banners" role="status" aria-live="polite"></div>
@@ -1015,8 +1093,15 @@ model = "model-id"</pre>
   </section>
 
   <section class="panel" aria-labelledby="t4">
-    <div class="chart-head"><h2 class="title" id="t4">On the GPU right now</h2></div>
+    <div class="chart-head"><h2 class="title" id="t4">On the GPU right now</h2><span class="spacer"></span>
+      <button type="button" id="procs-all" aria-pressed="false" hidden>All processes</button></div>
     <div id="procs" class="empty">-</div>
+    <div id="allprocs" hidden>
+      <div class="pr-bar"><button type="button" id="procs-refresh">Refresh</button>
+        <span class="hint" id="procs-note" aria-live="polite"></span></div>
+      <p id="procs-msg" role="status"></p>
+      <div id="pr-list"></div>
+    </div>
   </section>
 </div>
 
@@ -1525,6 +1610,7 @@ function renderLive(d) {
   renderMoney(d);
   renderStrip(d);
   renderProcs(d);
+  renderControl(d);
   renderBanners(bannerItems(d));
 
   const formula = `(CPU + GPU + ${fmt.w(meta.baseline_w)} W baseline) ÷ ${meta.psu_efficiency} PSU efficiency`;
@@ -2170,6 +2256,7 @@ async function tickNow() {
     transportIssue = null;
     lastOk = Date.now();
   } catch (e) {
+    if (OFF_SENT) { applyState(true); return; }   // the server going away is the point
     if (!e.status && !(e instanceof TypeError)) console.error(e);
     transportIssue = describeFailure(e.status);
     // Keep the last render, but say why it is not moving.
@@ -2641,6 +2728,7 @@ function fillSettings(p) {
   setReadOnly(p.editable ? null : (p.redacted && p.redacted.length
     ? "Read-only: this key cannot change settings (it needs admin scope)."
     : "Read-only: changing settings from the web is turned off on the server."));
+  showSafety();
   contractSetup(p.contract);
   showLeads(p);
   renderSetup(p);
@@ -2715,6 +2803,8 @@ $("f-mode").addEventListener("change", showMode);
 $("f-co2src").addEventListener("change", showCo2Source);
 $("f-idleauto").addEventListener("change", showIdleAuto);
 $("f-digest").addEventListener("change", showDigest);
+$("f-g-stop").addEventListener("change", showSafety);
+$("f-g-action").addEventListener("change", showSafety);
 $("digest-test").addEventListener("click", async () => {
   const out = $("digest-test-out");
   out.textContent = "Sending…";
@@ -2759,6 +2849,204 @@ $("bill-fill").addEventListener("click", () => {
   }
   $("bill-out").textContent = done.length ? "Filled in " + done.join(" and ") + ". Save to apply."
     : "Enter the kWh and the charge for them.";
+});
+
+/* ---------------------------------------------------------------- emergency controls
+   Older servers send no `control` or `guard`: then none of this shows. Every
+   string that came from the machine (names, command lines, reasons) goes in
+   with textContent. Nothing destructive happens on one click: a process asks
+   inline first, power off needs the machine's name typed exactly. */
+let CONTROL = null, GUARD = null, GUARD_AT = null, OFF_SENT = false;
+let PROCS = [], PCONF = null, PTERM = new Map(), PTIMER = 0;
+const WRITE_HEADERS = { "Content-Type": "application/json", "X-Pikneo-Write": "1" };
+
+/* POST as an admin; the server's own reason is what the user sees. */
+async function postJson(url, body) {
+  try {
+    const r = await fetch(url, { method: "POST", cache: "no-store", body: JSON.stringify(body), headers: WRITE_HEADERS });
+    const data = await r.json().catch(() => ({}));
+    const error = r.ok ? "" : (data.error
+      || (r.status === 401 ? "This needs an admin key." : `The server returned HTTP ${r.status}.`));
+    return { ok: r.ok, status: r.status, data, error };
+  } catch (e) { return { ok: false, status: 0, data: {}, error: "Cannot reach Pikneo." }; }
+}
+
+const mmss = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+function renderControl(d) {
+  CONTROL = d.control || null;
+  GUARD = d.guard || null;
+  const canStop = !!(CONTROL && CONTROL.stop);
+  $("procs-all").hidden = !canStop;
+  if (!canStop && !$("allprocs").hidden) showProcs(false);
+  $("guard-on").hidden = !(GUARD && Object.values(GUARD.limits || {}).some((v) => v != null));
+  GUARD_AT = GUARD && GUARD.next_step_in_s != null ? Date.now() + GUARD.next_step_in_s * 1000 : null;
+  showGuard();
+  showSafety();
+}
+
+function showGuard() {
+  const g = GUARD, box = $("guard-banner");
+  const active = !!g && (g.state !== "ok" || g.next_step_in_s != null);
+  box.hidden = !active;
+  if (!active) return;
+  box.textContent = "";
+  const ago = g.since ? fmt.dur(Date.now() / 1000 - g.since) : null;
+  hel("b", null, box, "Guard");
+  hel("span", null, box, { warned: ago ? `Warned ${ago} ago` : "Warned", stopped: "Stopped a process",
+    powering_off: "Powering off" }[g.state] || "A limit is being passed");
+  if (g.reason) hel("span", null, box, g.reason + ".");
+  if (GUARD_AT != null) {
+    const step = { ok: "warning", warned: g.action === "notify" ? "reminder" : "stop a process",
+      stopped: g.action === "poweroff" ? "power off" : "reminder" }[g.state] || "next step";
+    const n = hel("span", "g-next", box);
+    n.dataset.step = step;
+    tickGuard();
+  }
+}
+function tickGuard() {
+  const n = document.querySelector("#guard-banner .g-next");
+  if (n && GUARD_AT != null) n.textContent = `Next: ${n.dataset.step} in ${mmss(Math.max(0, (GUARD_AT - Date.now()) / 1000))}`;
+}
+setInterval(tickGuard, 1000);
+
+/* ---- processes */
+function showProcs(on) {
+  $("procs").hidden = on;
+  $("allprocs").hidden = !on;
+  $("procs-all").setAttribute("aria-pressed", String(on));
+  if (on) loadProcs();
+}
+$("procs-all").addEventListener("click", () => showProcs($("allprocs").hidden));
+$("procs-refresh").addEventListener("click", () => loadProcs());
+
+function procsMsg(text, err) {
+  const m = $("procs-msg");
+  m.textContent = text || "";
+  m.classList.toggle("err", !!err);
+}
+
+/* The server measures CPU over half a second, so this is not on the 2 s tick:
+   it runs when the view opens, on Refresh, and after a stop. */
+async function loadProcs() {
+  clearTimeout(PTIMER);
+  $("procs-note").textContent = "Measuring…";
+  try {
+    const r = await fetch("api/processes", { cache: "no-store" });
+    const p = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(p.error || `The server returned HTTP ${r.status}.`);
+    PROCS = p.processes || [];
+    PTERM.forEach((start, pid) => { if (!PROCS.some((q) => q.pid === pid && q.start === start)) PTERM.delete(pid); });
+    if (PCONF && !PROCS.some((q) => q.pid === PCONF.pid && q.start === PCONF.start)) PCONF = null;
+    $("procs-note").textContent = "Updated " + fmt.clockS(Date.now() / 1000);
+    renderProcList();
+  } catch (e) {
+    $("procs-note").textContent = "";
+    procsMsg(e.message || "Cannot reach Pikneo.", true);
+  }
+}
+
+function renderProcList() {
+  const box = $("pr-list");
+  box.textContent = "";
+  if (!PROCS.length) { hel("p", "empty", box, "No processes listed."); return; }
+  PROCS.forEach((p) => {
+    const row = hel("div", "pr-row", box);
+    const main = hel("div", "pr-main", row);
+    hel("span", "pr-name", main, p.name);
+    hel("span", "pr-meta num", main, `pid ${p.pid} · ${p.user || "-"}`);
+    hel("span", "pr-meta num", main, (p.on_gpu ? `GPU ${fmt.n1((p.gpu_mem_mib || 0) / 1024)} GiB` : "not on the GPU")
+      + ` · CPU ${Math.round(p.cpu_pct || 0)}%`);
+    if (p.cmd) hel("span", "pr-cmd", row, p.cmd).title = p.cmd;
+    const act = hel("div", "pr-act", row);
+    const who = `${p.name} (pid ${p.pid})`;
+    const btn = (label, cls, fn, aria) => {
+      const b = hel("button", cls, act, label);
+      b.type = "button";
+      b.setAttribute("aria-label", aria || `${label} ${who}`);
+      b.addEventListener("click", fn);
+      return b;
+    };
+    if (PCONF && PCONF.pid === p.pid) {
+      hel("span", "pr-ask", act, PCONF.force ? `Force kill ${who}? It ends at once and cannot save anything.` : `Stop ${who}?`);
+      btn(PCONF.force ? "Force kill" : "Stop", "danger solid", () => doStop(p, PCONF.force));
+      btn("Cancel", null, () => { PCONF = null; renderProcList(); });
+    } else if (p.stoppable) {
+      btn("Stop", "danger", () => { PCONF = { pid: p.pid, start: p.start, force: false }; renderProcList(); });
+      if (PTERM.get(p.pid) === p.start)
+        btn("Force kill", "danger", () => { PCONF = { pid: p.pid, start: p.start, force: true }; renderProcList(); });
+    } else {
+      const w = hel("span", "pr-why", act, p.why_not || "Cannot be stopped from here");
+      w.title = p.why_not || "";
+    }
+  });
+}
+
+async function doStop(p, force) {
+  const who = `${p.name} (pid ${p.pid})`;
+  PCONF = null;
+  procsMsg(`Stopping ${who}…`);
+  const r = await postJson(`api/processes/${p.pid}/stop`, { start: p.start, force });
+  if (!r.ok) { procsMsg(r.error, true); renderProcList(); return; }
+  const demo = r.data.demo ? " (demo: nothing was stopped)" : "";
+  if (r.data.gone) { PTERM.delete(p.pid); procsMsg(`${who} ${force ? "was killed" : "stopped"}.${demo}`); }
+  else {
+    PTERM.set(p.pid, p.start);
+    procsMsg(`${who}: asked to stop; it will be killed in 10 s if it does not exit.${demo}`);
+    PTIMER = setTimeout(loadProcs, 11000);
+  }
+  renderProcList();
+  if (r.data.gone) loadProcs();
+}
+
+/* ---- Safety tab */
+function showSafety() {
+  const stopOn = $("f-g-stop").checked, can = !!(CONTROL && CONTROL.poweroff);
+  $("f-g-action").querySelector('[value="stop"]').disabled = !stopOn;
+  $("f-g-action").querySelector('[value="poweroff"]').disabled = !can;
+  $("g-action-hint").textContent = { notify: "Only sends an urgent notification.",
+    stop: "Sends the notification, then ends the process most likely to be the cause."
+      + (stopOn ? "" : " Needs “Allow stopping processes”."),
+    poweroff: "Sends the notification, stops the likeliest process, and if the limit still holds, powers the machine off."
+      + (can ? "" : " Power off is not configured on this machine.") }[$("f-g-action").value] || "";
+  $("off-box").hidden = !can;
+  if (!can) return;
+  const host = (NOW && NOW.meta && NOW.meta.host) || "";
+  $("off-host").textContent = host;
+  const ready = CONTROL.poweroff_ready;
+  const w = $("off-ready");
+  w.hidden = ready === "yes";
+  w.textContent = ready === "challenge" || ready === "no"
+    ? "The system will refuse: power off needs a password from where Pikneo runs (usually because no one is logged in on the machine's desktop)."
+    : ready === "unknown" ? "Pikneo cannot tell whether the system will allow it." : "";
+  $("off-cmd").textContent = "The power off command is set in config.toml and is configured on this machine.";
+  offCheck();
+}
+/* The button is live only while the field holds the machine's name, exactly. */
+function offCheck() {
+  const host = (NOW && NOW.meta && NOW.meta.host) || "";
+  $("off-go").disabled = !(host && $("off-confirm").value === host);
+}
+$("off-confirm").addEventListener("input", offCheck);
+$("off-confirm").addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.preventDefault(); });
+$("off-go").addEventListener("click", async () => {
+  const host = (NOW && NOW.meta && NOW.meta.host) || "";
+  if (!host || $("off-confirm").value !== host) return;
+  $("off-go").disabled = true;
+  $("off-err").textContent = "";
+  const r = await postJson("api/power/off", { confirm: host });
+  if (!r.ok) { $("off-err").textContent = r.error; offCheck(); return; }
+  OFF_SENT = true;
+  $("off-confirm").value = "";
+  dlg.close();
+  const box = $("off-state"), demo = r.data.demo ? " (demo: nothing is powered off)" : "";
+  let left = Math.ceil(r.data.in_s != null ? r.data.in_s : 4);
+  box.hidden = false;
+  const tick = () => {
+    box.textContent = left > 0 ? `Powering off in ${left} s…${demo}` : `Sent. The dashboard will stop answering.${demo}`;
+    if (left-- > 0) setTimeout(tick, 1000);
+  };
+  tick();
 });
 
 /* ---------------------------------------------------------------- first-run setup
