@@ -41,6 +41,35 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(notifyOnAlert, forKey: "notifyOnAlert") }
     }
 
+    // Smart plug (see PlugClient). Non-secret values only: the plug's password or
+    // access token is in the Keychain, keyed by the plug's origin.
+    @Published var plugEnabled: Bool {
+        didSet { defaults.set(plugEnabled, forKey: "plug.enabled") }
+    }
+    @Published var plugKind: PlugKind {
+        didSet { defaults.set(plugKind.rawValue, forKey: "plug.kind") }
+    }
+    @Published var plugURLString: String {
+        didSet { defaults.set(plugURLString, forKey: "plug.url") }
+    }
+    @Published var plugSwitchId: Int {
+        didSet { defaults.set(plugSwitchId, forKey: "plug.switchId") }
+    }
+    @Published var plugEntity: String {
+        didSet { defaults.set(plugEntity, forKey: "plug.entity") }
+    }
+    @Published var plugSensor: String {
+        didSet { defaults.set(plugSensor, forKey: "plug.sensor") }
+    }
+    @Published var plugUsername: String {
+        didSet { defaults.set(plugUsername, forKey: "plug.username") }
+    }
+    /// "Power on" refuses when the plug reads more than this: a machine that is
+    /// off draws a few watts.
+    @Published var plugMaxDrawW: Double {
+        didSet { defaults.set(plugMaxDrawW, forKey: "plug.maxDrawW") }
+    }
+
     private let defaults: UserDefaults
     private let store: TokenStore
 
@@ -53,6 +82,14 @@ final class AppSettings: ObservableObject {
         refreshInterval = defaults.double(forKey: "refreshInterval") == 0
             ? 5
             : defaults.double(forKey: "refreshInterval")
+        plugEnabled = defaults.bool(forKey: "plug.enabled")
+        plugKind = PlugKind(rawValue: defaults.string(forKey: "plug.kind") ?? "") ?? .shellyGen2
+        plugURLString = defaults.string(forKey: "plug.url") ?? ""
+        plugSwitchId = defaults.integer(forKey: "plug.switchId")
+        plugEntity = defaults.string(forKey: "plug.entity") ?? ""
+        plugSensor = defaults.string(forKey: "plug.sensor") ?? ""
+        plugUsername = defaults.string(forKey: "plug.username") ?? ""
+        plugMaxDrawW = defaults.object(forKey: "plug.maxDrawW") as? Double ?? 20
         // Before origin-keyed tokens, one entry per host belonged to the one
         // configured server. Remember which origin that was (first launch only)
         // so the migration hands the old token to it and to nothing else.
@@ -115,5 +152,44 @@ final class AppSettings: ObservableObject {
             tokenCache = (tokenAccount, newValue)
             NotificationCenter.default.post(name: .pikneoSettingsChanged, object: nil)
         }
+    }
+
+    // MARK: - Smart plug
+
+    var plugURL: URL? { PlugConfig.validURL(plugURLString) }
+
+    /// Keychain account of the plug's secret: its origin, with a prefix so it can
+    /// never be mistaken for the server token of the same origin.
+    func plugSecretAccount(for url: URL, kind: PlugKind) -> String? {
+        Origin.key(url).map { (kind == .homeAssistant ? "plug-token:" : "plug-password:") + $0 }
+    }
+
+    /// Read from the Keychain only when asked, never at launch.
+    var plugSecret: String? {
+        get { plugURL.flatMap { plugSecretAccount(for: $0, kind: plugKind) }.flatMap(store.token) }
+        set { if let account = plugURL.flatMap({ plugSecretAccount(for: $0, kind: plugKind) }) {
+            store.setToken(newValue, account: account) } }
+    }
+
+    /// URL first, then the secret, which is stored under that URL's origin.
+    func savePlug(urlString: String, secret: String?) {
+        if plugURLString != urlString { plugURLString = urlString }
+        if let secret, (plugSecret ?? "") != secret { plugSecret = secret }
+    }
+
+    /// Enabled and complete enough to act on. Does not touch the Keychain.
+    var plugIsConfigured: Bool { plugEnabled && makePlugConfig(urlString: plugURLString, secret: nil) != nil }
+
+    func plugConfig() -> PlugConfig? {
+        plugIsConfigured ? makePlugConfig(urlString: plugURLString, secret: plugSecret) : nil
+    }
+
+    /// From explicit values, so Test can use what is typed before it is saved.
+    func makePlugConfig(urlString: String, secret: String?) -> PlugConfig? {
+        guard let url = PlugConfig.validURL(urlString) else { return nil }
+        if plugKind == .homeAssistant, !PlugConfig.isEntityID(plugEntity, domain: "switch") { return nil }
+        return PlugConfig(kind: plugKind, baseURL: url, switchId: max(0, plugSwitchId),
+                          entity: plugEntity, sensor: plugSensor,
+                          username: plugUsername, secret: secret)
     }
 }

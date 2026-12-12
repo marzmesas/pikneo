@@ -110,6 +110,17 @@ Mac is on the same local network as the server: a broadcast does not cross a VPN
 such as Tailscale. The server also needs Wake-on-LAN enabled in its firmware and
 network settings.
 
+## Smart plug
+
+Off by default. **Settings → Smart plug** takes a Shelly (Gen2 or Gen1), Tasmota
+or Home Assistant plug. When the server is unreachable the banner then offers
+**Power on** (power-cycles the plug, only if the plug reads under 20 W, or after
+you confirm when it cannot be read) and **Force restart…** (hard reset of a frozen
+machine, always confirmed). The plug's password or token is kept in the Keychain,
+and requests go only to the plug's own address. The Mac must be able to reach
+that address, so away from home it needs a route that does not go through the
+server. The plug needs "restore on AC power loss = power on" set in its firmware.
+
 ## State of the build
 
 Milestones from the spec, §13:
@@ -125,7 +136,7 @@ Milestones from the spec, §13:
 
 ## Tests
 
-`xcodebuild -project Pikneo.xcodeproj -scheme Pikneo test` — 62 tests
+`xcodebuild -project Pikneo.xcodeproj -scheme Pikneo test` — 93 tests
 (the poller tests wait on real timers).
 
 - `SnapshotDecodingTests` — the live payload and the six §15 variants.

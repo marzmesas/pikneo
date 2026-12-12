@@ -27,7 +27,7 @@ func redirectAllowed(from: URL, to: URL) -> Bool {
     return origin == Origin.key(to)
 }
 
-private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+final class RedirectGuard: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,

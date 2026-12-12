@@ -3,14 +3,16 @@ import SwiftUI
 struct PopoverView: View {
     @ObservedObject var poller: Poller
     @ObservedObject var settings: AppSettings
+    @ObservedObject var plug: PlugController
     @State private var showingSettings = false
     @AppStorage("popover.whereExpanded") private var storedWhere = false
     // Set only by the snapshot tests, so they never write to UserDefaults.
     @State private var forcedWhere: Bool?
 
-    init(poller: Poller, settings: AppSettings, expanded: Bool? = nil) {
+    init(poller: Poller, settings: AppSettings, plug: PlugController? = nil, expanded: Bool? = nil) {
         self.poller = poller
         self.settings = settings
+        self.plug = plug ?? PlugController(settings: settings)
         _forcedWhere = State(initialValue: expanded)
     }
 
@@ -22,7 +24,7 @@ struct PopoverView: View {
     var body: some View {
         Group {
             if showingSettings {
-                SettingsPanelView(settings: settings) { showingSettings = false }
+                SettingsPanelView(settings: settings, plug: plug) { showingSettings = false }
                     .frame(width: 336)
             } else {
                 status
@@ -104,6 +106,7 @@ struct PopoverView: View {
     @ViewBuilder
     private var banner: some View {
         StatusBanner(
+            plug: plug,
             state: poller.state,
             host: settings.serverURL?.host,
             mac: settings.knownMac,

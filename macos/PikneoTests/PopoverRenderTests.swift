@@ -133,24 +133,24 @@ final class PopoverRenderTests: XCTestCase {
             json["busy"] = true
             json["ts"] = now
             var meta = json["meta"] as! [String: Any]
-            meta["host"] = "marzmesas-trainbox-with-a-long-name"
+            meta["host"] = "research-gpu-server-with-a-long-name"
             json["meta"] = meta
             monthly(&json, idleCost: 10.41)
         }, label: "long-host")
         write("long-host", longHost)
-        write("trainbox", try await livePoller(body: payload("sample-now") { json in
+        write("gpu-server", try await livePoller(body: payload("sample-now") { json in
             json["busy"] = true
             json["ts"] = now
             var meta = json["meta"] as! [String: Any]
-            meta["host"] = "marzmesas-trainbox"
+            meta["host"] = "gpu-server"
             json["meta"] = meta
             monthly(&json, idleCost: 10.41)
-        }, label: "trainbox"))
+        }, label: "gpu-server"))
 
         // "NOT AUTHORISED", the longest chip: the server starts refusing the token.
         let refused = try await livePoller(body: payload("sample-now") { json in
             var meta = json["meta"] as! [String: Any]
-            meta["host"] = "marzmesas-trainbox"
+            meta["host"] = "gpu-server"
             json["meta"] = meta
         }, label: "not-authorised")
         StubURLProtocol.status = 401
@@ -177,9 +177,55 @@ final class PopoverRenderTests: XCTestCase {
         down.stop()
         write("unreachable", down)
 
-        let settingsImage = render(SettingsPanelView(settings: settings) {}.frame(width: 336).padding(12)
+        let settingsImage = render(SettingsPanelView(settings: settings, plug: PlugController(settings: settings)) {}.frame(width: 336).padding(12)
             .background(Palette.ground), appearance: .darkAqua, scale: 2)
         try? png(from: settingsImage).write(to: directory.appendingPathComponent("settings-dark.png"))
+    }
+
+    /// The plug controls: the banner in each phase and the Smart plug settings.
+    func testWritesPlugSnapshots() throws {
+        let directory = URL(fileURLWithPath: "/tmp/claude-popover", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defaults.set(true, forKey: "plug.enabled")
+        defaults.set("http://192.168.1.50", forKey: "plug.url")
+        defaults.set("admin", forKey: "plug.username")
+        let settings = AppSettings(defaults: defaults, store: FakeStore())
+        let host = "gpu-server"
+        defaults.set("http://\(host):8787", forKey: "serverURL")
+        let withHost = AppSettings(defaults: defaults, store: FakeStore())
+
+        let phases: [(String, ConnectionState, PlugController.Phase)] = [
+            ("idle", .unreachable("The request timed out."), .idle),
+            ("cutting", .unreachable("The request timed out."), .restoring),
+            ("waiting", .unreachable("The request timed out."), .waiting(host: host)),
+            ("back", .live, .back(host: host)),
+            ("refused", .unreachable("The request timed out."),
+             .refused("The plug reports 87 W: the machine looks on. Use Force restart if it has frozen.")),
+            ("stuck-off", .unreachable("The request timed out."),
+             .stuckOff("THE PLUG IS STILL OFF. Switching it on failed 4 times (The request timed out.). Switch it on from the plug's own app or button.")),
+            ("no-answer", .unreachable("The request timed out."), .noAnswer),
+        ]
+        for (name, state, phase) in phases {
+            let plug = PlugController(settings: withHost)
+            plug.phase = phase
+            for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+                let view = StatusBanner(plug: plug, state: state, host: host, mac: "aa:bb:cc:dd:ee:ff",
+                                        onRetry: {}, onSettings: {})
+                    .frame(width: 464).padding(12).background(Palette.ground)
+                let image = render(view, appearance: appearance, scale: 2)
+                XCTAssertGreaterThan(distinctColours(in: image), 8)
+                try png(from: image).write(to: directory.appendingPathComponent("plug-banner-\(name)-\(mode).png"))
+            }
+        }
+
+        for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+            let plug = PlugController(settings: settings)
+            let view = SettingsPanelView(settings: settings, plug: plug) {}.frame(width: 336).padding(12)
+                .background(Palette.ground)
+            let image = render(view, appearance: appearance, scale: 2)
+            XCTAssertGreaterThan(distinctColours(in: image), 8)
+            try png(from: image).write(to: directory.appendingPathComponent("plug-settings-\(mode).png"))
+        }
     }
 
     // MARK: - Helpers

@@ -5,6 +5,7 @@ import SwiftUI
 struct StatusBanner: View {
     @State private var woke = false
 
+    @ObservedObject var plug: PlugController
     let state: ConnectionState
     let host: String?
     /// Remembered MAC of the server, if any: enables Wake while unreachable.
@@ -13,8 +14,9 @@ struct StatusBanner: View {
     let onSettings: () -> Void
 
     var body: some View {
-        if let message {
+        if message != nil || plug.phase != .idle {
             VStack(alignment: .leading, spacing: 4) {
+                if let message {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Circle()
                         .fill(tint)
@@ -40,6 +42,17 @@ struct StatusBanner: View {
                         .buttonStyle(TextButtonStyle())
                     }
                 }
+                }
+                if plug.isConfigured, showsPlugActions {
+                    HStack(spacing: 10) {
+                        Button("Power on") { Task { await plug.powerOn() } }
+                            .disabled(!powerOnAllowed || plug.phase.isBusy)
+                        Button("Force restart…") { Task { await plug.forceRestart() } }
+                            .disabled(plug.phase.isBusy)
+                    }
+                    .buttonStyle(TextButtonStyle())
+                }
+                PlugPhaseLine(plug: plug)
                 if case .unreachable = state, mac != nil {
                     Text(woke ? "Wake signal sent. It can take a minute. Works only on the same local network as the server, not over a VPN."
                               : "Wake works only on the same local network as the server, not over a VPN.")
@@ -66,6 +79,20 @@ struct StatusBanner: View {
         case .samplerStalled:
             return "Server is up but not sampling."
         }
+    }
+
+    /// A frozen machine may be unreachable or up-but-not-sampling.
+    private var showsPlugActions: Bool {
+        switch state {
+        case .unreachable, .samplerStalled: return true
+        default: return false
+        }
+    }
+
+    /// "Power on" is for a machine that is off, so only when it cannot be reached.
+    private var powerOnAllowed: Bool {
+        if case .unreachable = state { return true }
+        return false
     }
 
     private var showsActions: Bool {

@@ -6,12 +6,25 @@ import SwiftUI
 /// opens somewhere unrelated to where you clicked.
 struct SettingsPanelView: View {
     @ObservedObject var settings: AppSettings
+    @ObservedObject var plug: PlugController
     let onBack: () -> Void
+
+    init(settings: AppSettings, plug: PlugController, onBack: @escaping () -> Void) {
+        self.settings = settings
+        self.plug = plug
+        self.onBack = onBack
+        _plugURLDraft = State(initialValue: settings.plugURLString)
+    }
 
     // Edited locally and committed on submit or on the way out. Writing on
     // every keystroke would restart the poller once per character.
     @State private var urlDraft = ""
     @State private var tokenDraft = ""
+
+    @State private var plugURLDraft: String
+    @State private var plugSecretDraft = ""
+    @State private var plugTest: TestResult?
+    @State private var plugTesting = false
 
     @State private var testResult: TestResult?
     @State private var testing = false
@@ -87,10 +100,15 @@ struct SettingsPanelView: View {
             if let launchError {
                 note(launchError, color: Palette.crit)
             }
+
+            Rectangle().fill(Palette.rule).frame(height: 1)
+            plugSection
         }
         .onAppear {
             urlDraft = settings.serverURLString
             tokenDraft = settings.token ?? ""
+            // The Keychain is read only for someone who uses a plug.
+            if settings.plugEnabled { plugSecretDraft = settings.plugSecret ?? "" }
         }
         // A pairing link changes settings behind the drafts; pick that up so
         // leaving the panel does not write the old values back.
@@ -179,6 +197,134 @@ struct SettingsPanelView: View {
         }
     }
 
+    // MARK: - Smart plug
+
+    private var plugSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Smart plug", isOn: $settings.plugEnabled)
+                .font(.mono(11))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .onChange(of: settings.plugEnabled) { on in
+                    if on { plugSecretDraft = settings.plugSecret ?? "" }
+                }
+            if settings.plugEnabled {
+                HStack {
+                    Text("Type").font(.mono(11)).foregroundStyle(Palette.ink2)
+                    Spacer()
+                    Picker("", selection: $settings.plugKind) {
+                        ForEach(PlugKind.allCases) { Text($0.label).tag($0) }
+                    }
+                    .labelsHidden()
+                    .font(.mono(11))
+                    .frame(width: 190)
+                    .onChange(of: settings.plugKind) { _ in
+                        plugSecretDraft = settings.plugSecret ?? ""
+                        plugTest = nil
+                    }
+                }
+                field("Address") {
+                    TextField(settings.plugKind == .homeAssistant ? "https://ha.local:8123" : "http://192.168.1.50",
+                              text: $plugURLDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.mono(11))
+                        .onSubmit(commit)
+                }
+                if !plugURLDraft.isEmpty, PlugConfig.validURL(plugURLDraft) == nil {
+                    note("Needs a full http:// or https:// address with a host, without a login in it.", color: Palette.crit)
+                }
+                if settings.plugKind == .homeAssistant {
+                    field("Switch entity") {
+                        TextField("switch.server_plug", text: $settings.plugEntity)
+                            .textFieldStyle(.roundedBorder).font(.mono(11))
+                    }
+                    if !settings.plugEntity.isEmpty, !PlugConfig.isEntityID(settings.plugEntity, domain: "switch") {
+                        note("Must look like switch.name.", color: Palette.crit)
+                    }
+                    field("Power sensor (optional)") {
+                        TextField("sensor.server_plug_power", text: $settings.plugSensor)
+                            .textFieldStyle(.roundedBorder).font(.mono(11))
+                    }
+                    field("Long-lived access token") {
+                        SecureField("Home Assistant token", text: $plugSecretDraft)
+                            .textFieldStyle(.roundedBorder).font(.mono(11))
+                            .onSubmit(commit)
+                    }
+                } else {
+                    if settings.plugKind != .tasmota {
+                        HStack {
+                            Text("Switch id").font(.mono(11)).foregroundStyle(Palette.ink2)
+                            Spacer()
+                            TextField("0", value: $settings.plugSwitchId, format: .number)
+                                .textFieldStyle(.roundedBorder).font(.mono(11))
+                                .frame(width: 48)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        field("Username (optional)") {
+                            TextField("", text: $settings.plugUsername)
+                                .textFieldStyle(.roundedBorder).font(.mono(11))
+                        }
+                        field("Password") {
+                            SecureField("", text: $plugSecretDraft)
+                                .textFieldStyle(.roundedBorder).font(.mono(11))
+                                .onSubmit(commit)
+                        }
+                    }
+                }
+                HStack {
+                    Text("Power on only below").font(.mono(11)).foregroundStyle(Palette.ink2)
+                    Spacer()
+                    TextField("20", value: $settings.plugMaxDrawW, format: .number)
+                        .textFieldStyle(.roundedBorder).font(.mono(11))
+                        .frame(width: 48)
+                    Text("W").font(.mono(11)).foregroundStyle(Palette.ink2)
+                }
+                note("The password or token is stored in your Keychain, under the plug's address.", color: Palette.ink3)
+
+                HStack(spacing: 8) {
+                    Button(plugTesting ? "Testing…" : "Test") { testPlug() }
+                        .font(.mono(11))
+                        .disabled(plugTesting || settings.makePlugConfig(urlString: plugURLDraft, secret: nil) == nil)
+                    Button("Force restart…") { Task { await plug.forceRestart() } }
+                        .font(.mono(11))
+                        .disabled(!settings.plugIsConfigured || plug.phase.isBusy)
+                    switch plugTest {
+                    case .success(let message):
+                        Label(message, systemImage: "checkmark.circle.fill")
+                            .font(.mono(10)).foregroundStyle(Palette.power).lineLimit(1)
+                    case .failure(let message):
+                        Label(message, systemImage: "xmark.circle.fill")
+                            .font(.mono(10)).foregroundStyle(Palette.crit).lineLimit(2)
+                    case nil:
+                        EmptyView()
+                    }
+                }
+                PlugPhaseLine(plug: plug)
+                note("Test only reads the plug's draw. Force restart cuts the power and restores it.", color: Palette.ink3)
+                note("The Mac must be able to reach the plug's address. At home that is direct; away from home it needs a route to the home network that does not go through the server (another always-on device at home as a Tailscale subnet router, or a Home Assistant reachable remotely). The plug's own app is the fallback.",
+                     color: Palette.ink3)
+            }
+        }
+    }
+
+    private func testPlug() {
+        guard let config = settings.makePlugConfig(
+            urlString: plugURLDraft,
+            secret: plugSecretDraft.isEmpty ? nil : plugSecretDraft) else { return }
+        plugTesting = true
+        plugTest = nil
+        Task {
+            do {
+                let watts = try await PlugClient(config: config).readWatts()
+                plugTest = .success("Plug answers: \(plugWattsText(watts))")
+            } catch {
+                plugTest = .failure((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            }
+            plugTesting = false
+        }
+    }
+
     // MARK: - Actions
 
     /// Mirrors AppSettings.serverURL, but on the draft the user is editing.
@@ -194,6 +340,11 @@ struct SettingsPanelView: View {
 
     private func commit() {
         settings.save(urlString: urlDraft, token: tokenDraft)
+        if settings.plugEnabled {
+            settings.savePlug(urlString: plugURLDraft, secret: plugSecretDraft)
+        } else {
+            settings.plugURLString = plugURLDraft
+        }
     }
 
     private func test() {

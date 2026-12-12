@@ -16,7 +16,7 @@ final class Poller: ObservableObject {
     private let settings: AppSettings
     private let session: URLSession
     private var task: Task<Void, Never>?
-    private var lastSuccess: Date?
+    private(set) var lastSuccess: Date?
     /// Server-side sample timestamp, and when we locally noticed it change.
     /// Comparing the server's clock to itself sidesteps clock skew entirely.
     private var lastServerTs: Double?
@@ -41,6 +41,12 @@ final class Poller: ObservableObject {
         observeSleepWake()
         observeSettingsChanges()
         start()
+    }
+
+    /// True once the server has answered after `date` (used after a power cycle:
+    /// an answer from before the cut does not count).
+    func answered(since date: Date) -> Bool {
+        state == .live && (lastSuccess.map { $0 > date } ?? false)
     }
 
     // MARK: - Loop
