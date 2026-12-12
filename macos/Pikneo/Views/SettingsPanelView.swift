@@ -7,11 +7,17 @@ import SwiftUI
 struct SettingsPanelView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var plug: PlugController
+    @ObservedObject var control: ControlController
+    /// Where the power-off button, the host name and the readiness come from.
+    let snapshot: Snapshot?
     let onBack: () -> Void
 
-    init(settings: AppSettings, plug: PlugController, onBack: @escaping () -> Void) {
+    init(settings: AppSettings, plug: PlugController, control: ControlController? = nil,
+         snapshot: Snapshot? = nil, onBack: @escaping () -> Void) {
         self.settings = settings
         self.plug = plug
+        self.control = control ?? ControlController(settings: settings)
+        self.snapshot = snapshot
         self.onBack = onBack
         _plugURLDraft = State(initialValue: settings.plugURLString)
     }
@@ -103,6 +109,7 @@ struct SettingsPanelView: View {
 
             Rectangle().fill(Palette.rule).frame(height: 1)
             plugSection
+            powerOffSection
         }
         .onAppear {
             urlDraft = settings.serverURLString
@@ -303,6 +310,28 @@ struct SettingsPanelView: View {
                 PlugPhaseLine(plug: plug)
                 note("Test only reads the plug's draw. Force restart cuts the power and restores it.", color: Palette.ink3)
                 note("The Mac must be able to reach the plug's address. At home that is direct; away from home it needs a route to the home network that does not go through the server (another always-on device at home as a Tailscale subnet router, or a Home Assistant reachable remotely). The plug's own app is the fallback.",
+                     color: Palette.ink3)
+            }
+        }
+    }
+
+    // MARK: - Power off
+
+    @ViewBuilder
+    private var powerOffSection: some View {
+        if let snapshot, snapshot.control?.canPowerOff == true {
+            let host = snapshot.meta.host
+            Rectangle().fill(Palette.rule).frame(height: 1)
+            VStack(alignment: .leading, spacing: 6) {
+                Button("Power off \(host)…") { Task { await control.powerOff(host: host) } }
+                    .font(.mono(11))
+                    .foregroundStyle(Palette.crit)
+                    .disabled(control.powerOffPhase.isBusy)
+                if let warning = PowerOffText.warning(snapshot.control?.poweroffReady) {
+                    note(warning, color: Palette.warn)
+                }
+                PowerOffPhaseLine(control: control)
+                note(PowerOffText.oneWay(wake: snapshot.meta.mac != nil, plug: settings.plugIsConfigured),
                      color: Palette.ink3)
             }
         }

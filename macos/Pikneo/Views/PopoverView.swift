@@ -4,15 +4,20 @@ struct PopoverView: View {
     @ObservedObject var poller: Poller
     @ObservedObject var settings: AppSettings
     @ObservedObject var plug: PlugController
+    @ObservedObject var control: ControlController
     @State private var showingSettings = false
+    @State private var showingProcesses = false
     @AppStorage("popover.whereExpanded") private var storedWhere = false
     // Set only by the snapshot tests, so they never write to UserDefaults.
     @State private var forcedWhere: Bool?
 
-    init(poller: Poller, settings: AppSettings, plug: PlugController? = nil, expanded: Bool? = nil) {
+    init(poller: Poller, settings: AppSettings, plug: PlugController? = nil,
+         control: ControlController? = nil, expanded: Bool? = nil, showingProcesses: Bool = false) {
         self.poller = poller
         self.settings = settings
         self.plug = plug ?? PlugController(settings: settings)
+        self.control = control ?? ControlController(settings: settings)
+        _showingProcesses = State(initialValue: showingProcesses)
         _forcedWhere = State(initialValue: expanded)
     }
 
@@ -24,8 +29,13 @@ struct PopoverView: View {
     var body: some View {
         Group {
             if showingSettings {
-                SettingsPanelView(settings: settings, plug: plug) { showingSettings = false }
-                    .frame(width: 336)
+                SettingsPanelView(settings: settings, plug: plug, control: control, snapshot: poller.snapshot) {
+                    showingSettings = false
+                }
+                .frame(width: 336)
+            } else if showingProcesses, let host = poller.snapshot?.meta.host {
+                ProcessesView(control: control, host: host) { showingProcesses = false }
+                    .frame(width: 464)
             } else {
                 status
                     .frame(width: 464)
@@ -39,6 +49,9 @@ struct PopoverView: View {
 
     private var status: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let tripped = poller.snapshot?.guard, tripped.isTripped {
+                GuardBanner(guardState: tripped, receivedAt: poller.snapshotReceivedAt)
+            }
             header
             if let snapshot = poller.snapshot {
                 alertLines(snapshot)
@@ -80,6 +93,14 @@ struct PopoverView: View {
                     if let url = settings.serverURL { NSWorkspace.shared.open(url) }
                 }
                 .disabled(settings.serverURL == nil)
+                if poller.snapshot?.control?.canStop == true {
+                    // An icon: a fourth word would squeeze the host name.
+                    Button { showingProcesses = true } label: {
+                        Image(systemName: "list.bullet.rectangle")
+                    }
+                    .help("Processes")
+                    .accessibilityLabel("Processes")
+                }
                 Button("Settings") { showingSettings = true }
                     .keyboardShortcut(",", modifiers: .command)
                 Button("Quit") { NSApplication.shared.terminate(nil) }

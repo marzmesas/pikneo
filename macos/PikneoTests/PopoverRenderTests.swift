@@ -228,6 +228,98 @@ final class PopoverRenderTests: XCTestCase {
         }
     }
 
+    /// Emergency controls: the guard banner in each state, the processes list and the
+    /// power-off section of Settings.
+    func testWritesControlSnapshots() async throws {
+        let directory = URL(fileURLWithPath: "/tmp/claude-popover", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defaults.set("http://gpu-server:8787", forKey: "serverURL")
+        let settings = AppSettings(defaults: defaults, store: FakeStore())
+        let now = Date().timeIntervalSince1970
+        let reason = "the wall draw at 457 W for 66 s (limit 150 W)"
+
+        func guardBlock(_ state: String, next: Double?, reason: String?) -> [String: Any] {
+            ["limits": ["gpu_temp_c": NSNull(), "cpu_temp_c": NSNull(), "power_w": 150.0],
+             "action": "poweroff", "state": state, "since": now - 30,
+             "next_step_in_s": next ?? NSNull(), "reason": reason ?? NSNull()]
+        }
+        func controlled(ready: String = "yes", _ block: [String: Any]) throws -> Data {
+            try payload("sample-now") { json in
+                json["busy"] = true
+                json["ts"] = now
+                var meta = json["meta"] as! [String: Any]
+                meta["host"] = "gpu-server"
+                json["meta"] = meta
+                monthly(&json, idleCost: 10.41)
+                json["control"] = ["stop": true, "poweroff": true, "poweroff_ready": ready]
+                json["guard"] = block
+            }
+        }
+        func write(_ name: String, _ view: some View, width: CGFloat = 464) {
+            for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+                let framed = view.frame(width: width).padding(12).background(Palette.ground)
+                let image = render(framed, appearance: appearance, scale: 2)
+                XCTAssertGreaterThan(distinctColours(in: image), 8, "\(name)-\(mode) blank")
+                try? png(from: image).write(to: directory.appendingPathComponent("control-\(name)-\(mode).png"))
+            }
+        }
+
+        // Normal state: the Processes entry must not crowd the header.
+        let normal = try await livePoller(body: controlled(guardBlock("ok", next: nil, reason: nil)), label: "ctl-normal")
+        write("normal", PopoverView(poller: normal, settings: settings))
+
+        let states: [(String, [String: Any])] = [
+            ("counting", guardBlock("ok", next: 26, reason: reason)),
+            ("warned", guardBlock("warned", next: 90, reason: reason)),
+            ("stopped", guardBlock("stopped", next: 26, reason: reason)),
+            ("powering-off", guardBlock("powering_off", next: nil, reason: reason)),
+            ("no-reason", guardBlock("stopped", next: nil, reason: nil)),
+        ]
+        for (name, block) in states {
+            let poller = try await livePoller(body: controlled(block), label: name)
+            write("guard-\(name)", PopoverView(poller: poller, settings: settings))
+        }
+
+        // Processes
+        let listBody = #"""
+        {"processes":[
+         {"pid":662457,"start":1,"user":"u","name":"python","cmd":"python train.py","on_gpu":true,"gpu_mem_mib":18227.0,"cpu_pct":102.0,"stoppable":true,"why_not":null},
+         {"pid":4021,"start":2,"user":"u","name":"python","cmd":null,"on_gpu":true,"gpu_mem_mib":1056.0,"cpu_pct":3.0,"stoppable":true,"why_not":null},
+         {"pid":812,"start":3,"user":"root","name":"Xorg","cmd":null,"on_gpu":false,"gpu_mem_mib":null,"cpu_pct":4.5,"stoppable":false,"why_not":"it belongs to another user"}],
+         "window_s":0.5,"control":{"stop":true}}
+        """#
+        PlugStub.reset()
+        PlugStub.handler = { _ in (200, listBody) }
+        let ctl = ControlController(settings: settings, session: PlugStub.session())
+        await ctl.refresh()
+        XCTAssertEqual(ctl.processes.count, 3)
+        write("processes", ProcessesView(control: ctl, host: "gpu-server") {})
+
+        PlugStub.handler = { r in
+            r.httpMethod == "POST" ? (200, #"{"pid":662457,"signal":"TERM","gone":false}"#) : (200, listBody)
+        }
+        let slow = ControlController(settings: settings, session: PlugStub.session(),
+                                     sleep: { _ in try? await Task.sleep(nanoseconds: 30_000_000_000) },
+                                     confirm: { _ in true })
+        await slow.refresh()
+        await slow.stop(slow.processes[0], host: "gpu-server")
+        write("processes-force", ProcessesView(control: slow, host: "gpu-server") {})
+
+        // Settings
+        func settingsView(ready: String, phase: ControlController.PowerOffPhase = .idle) throws -> some View {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let snap = try decoder.decode(Snapshot.self, from: controlled(ready: ready, guardBlock("ok", next: nil, reason: nil)))
+            let c = ControlController(settings: settings, session: PlugStub.session())
+            c.powerOffPhase = phase
+            return SettingsPanelView(settings: settings, plug: PlugController(settings: settings), control: c, snapshot: snap) {}
+        }
+        write("settings-ready", try settingsView(ready: "yes"), width: 336)
+        write("settings-challenge", try settingsView(ready: "challenge"), width: 336)
+        write("settings-countdown", try settingsView(ready: "yes", phase: .countdown(host: "gpu-server", seconds: 4)), width: 336)
+        write("settings-failed", try settingsView(ready: "yes", phase: .failed("power off is not configured")), width: 336)
+    }
+
     // MARK: - Helpers
 
     /// A fixture's JSON after `edit`, as the body the stub server returns.

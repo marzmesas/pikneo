@@ -20,6 +20,8 @@ struct MenuBarLabel: View {
     private var glyph: NSImage {
         switch poller.state {
         case .live:
+            // The guard acting is worse than an alert: red, not yellow.
+            if poller.snapshot?.guardTripped == true { return tinted(Palette.crit) }
             if poller.snapshot?.isAlerting == true { return tinted(Palette.warn) }
             return poller.snapshot?.busy == true ? tinted(Palette.gpu) : WatcherGlyph.image(color: nil)
         case .stale, .connecting:

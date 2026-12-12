@@ -60,6 +60,10 @@ polls at once. Links are received by an `NSApplicationDelegate`
 (`Services/PairingLink.swift`), since a menu-bar-only app has no scene that
 reliably gets URL opens.
 
+## Emergency controls
+
+When the server enables them (`control` in `/api/now`): a red guard banner with a live countdown, a Processes list with Stop and Force kill, and Power off in Settings (type the host name to confirm). Writes need an admin key. Details in `Services/ControlController.swift`.
+
 ## What the panel shows
 
 The panel is compact (464 pt wide) and uses the dashboard's palette in light and

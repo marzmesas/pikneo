@@ -6,6 +6,7 @@ struct PikneoApp: App {
     @StateObject private var settings = AppSettings.shared
     @StateObject private var poller: Poller
     @StateObject private var plug: PlugController
+    @StateObject private var control: ControlController
 
     init() {
         let poller = Poller()
@@ -14,11 +15,13 @@ struct PikneoApp: App {
             settings: .shared,
             serverAnswered: { poller.answered(since: $0) },
             nudge: { poller.refreshNow() }))
+        _control = StateObject(wrappedValue: ControlController(
+            settings: .shared, nudge: { poller.refreshNow() }))
     }
 
     var body: some Scene {
         MenuBarExtra {
-            PopoverView(poller: poller, settings: settings, plug: plug)
+            PopoverView(poller: poller, settings: settings, plug: plug, control: control)
         } label: {
             MenuBarLabel(poller: poller, settings: settings)
         }

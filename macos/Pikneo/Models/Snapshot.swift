@@ -22,9 +22,48 @@ struct Snapshot: Codable, Sendable, Equatable {
     let alerts: [ActiveAlert]?
     /// The training run in progress, null between runs. Absent from older servers.
     let run: Run?
+    /// What the owner may do from here. Absent from older servers.
+    let control: Control?
+    /// The server's temperature / power guard. Absent from older servers.
+    let `guard`: Guard?
     let totals: Totals
     let spark: Spark
     let meta: Meta
+
+    /// Everything is optional or a plain string, so an older server or a value
+    /// this app has never heard of cannot break decoding.
+    struct Control: Codable, Sendable, Equatable {
+        let stop: Bool?
+        let poweroff: Bool?
+        /// "yes", "challenge", "no" or "unknown".
+        let poweroffReady: String?
+
+        var canStop: Bool { stop == true }
+        var canPowerOff: Bool { poweroff == true }
+    }
+
+    struct Guard: Codable, Sendable, Equatable {
+        struct Limits: Codable, Sendable, Equatable {
+            let gpuTempC: Double?
+            let cpuTempC: Double?
+            let powerW: Double?
+        }
+        let limits: Limits?
+        /// "notify", "stop" or "poweroff".
+        let action: String?
+        /// "ok", "warned", "stopped" or "powering_off"; anything else is shown as is.
+        let state: String?
+        let since: Double?
+        /// Seconds until the next step, while the server is counting to it.
+        let nextStepInS: Double?
+        let reason: String?
+
+        /// Something is, or is about to be, done about a hot or hungry machine.
+        var isTripped: Bool { (state ?? "ok") != "ok" || nextStepInS != nil }
+    }
+
+    /// True while the guard has acted or is counting towards acting.
+    var guardTripped: Bool { `guard`?.isTripped == true }
 
     /// The server's idle-draw alert: power above `alerts.idle_w` with the GPU idle.
     struct Alert: Codable, Sendable, Equatable {
@@ -48,7 +87,7 @@ struct Snapshot: Codable, Sendable, Equatable {
     }
 
     /// True for the legacy `alert` flag or any entry of `alerts`.
-    var isAlerting: Bool { alert?.active == true || !(alerts ?? []).isEmpty }
+    var isAlerting: Bool { alert?.active == true || !(alerts ?? []).isEmpty || guardTripped }
 
     struct Power: Codable, Sendable, Equatable {
         let totalW: Double
@@ -149,4 +188,42 @@ struct Snapshot: Codable, Sendable, Equatable {
 struct Health: Codable, Sendable, Equatable {
     let ok: Bool
     let lastSampleAgeS: Double
+}
+
+/// Mirror of `GET /api/processes`.
+struct ProcessList: Codable, Sendable, Equatable {
+    let processes: [Entry]
+    let windowS: Double?
+    let control: Snapshot.Control?
+
+    struct Entry: Codable, Sendable, Equatable, Identifiable {
+        let pid: Int
+        /// The server's start token: sent back so a reused pid is never stopped.
+        let start: Int
+        let user: String?
+        let name: String
+        let cmd: String?
+        let onGpu: Bool?
+        let gpuMemMib: Double?
+        let cpuPct: Double?
+        let stoppable: Bool
+        let whyNot: String?
+
+        var id: String { "\(pid)-\(start)" }
+    }
+}
+
+/// Answer of `POST /api/processes/<pid>/stop`.
+struct StopResult: Codable, Sendable, Equatable {
+    let pid: Int?
+    let signal: String?
+    let gone: Bool?
+    let demo: Bool?
+}
+
+/// Answer of `POST /api/power/off`.
+struct PowerOffResult: Codable, Sendable, Equatable {
+    let poweringOff: Bool?
+    let inS: Double?
+    let demo: Bool?
 }

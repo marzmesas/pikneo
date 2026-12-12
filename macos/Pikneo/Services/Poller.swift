@@ -23,6 +23,9 @@ final class Poller: ObservableObject {
     private var lastServerTsChangedAt: Date?
     private var consecutiveFailures = 0
     private var alertEdge = AlertEdgeDetector()
+    private var guardEdge = GuardEdgeDetector()
+    /// When the current snapshot arrived: the countdown runs from here.
+    @Published private(set) var snapshotReceivedAt = Date()
 
     /// 5 s → 10 s → 30 s → 60 s. A server that is switched off should not mean a
     /// request every 5 s forever.
@@ -109,6 +112,11 @@ final class Poller: ObservableObject {
         if let edge = alertEdge.observe(active: fresh.alert?.active ?? false),
            settings.notifyOnAlert {
             AlertNotifier.post(edge, snapshot: fresh)
+        }
+
+        snapshotReceivedAt = now
+        if let state = guardEdge.observe(state: fresh.guard?.state), settings.notifyOnAlert {
+            AlertNotifier.postGuard(state: state, snapshot: fresh)
         }
 
         if fresh.ts != lastServerTs {
