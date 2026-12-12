@@ -135,6 +135,11 @@ DEFAULTS = {
     # after_idle_min = 0 leaves the machine alone: sleeping is the user's call.
     "suspend": {"after_idle_min": 0.0, "command": "systemctl suspend",
                 "max_cpu_pct": 20.0, "skip_if_logged_in": True},
+    # Emergency controls: all off. poweroff_command is file-only (it is executed).
+    "control": {"stop_processes": False, "poweroff_command": ""},
+    # Acts on its own; each limit 0 = off. action: "notify" | "stop" | "poweroff".
+    "guard": {"gpu_temp_c": 0.0, "cpu_temp_c": 0.0, "power_w": 0.0, "after_min": 3.0,
+              "action": "notify"},
     "peers": {"hosts": "", "poll_s": 15.0, "timeout": 4.0},
     # setup_done: the first-run panel on the dashboard was finished or dismissed.
     "ui": {"setup_done": False},
@@ -2231,34 +2236,45 @@ class Notifier:
                                       "tags": tags, "host": self.host, "kind": kind})
 
 
-def top_cpu_process(window: float = 0.5, proc: Path = Path("/proc"), sleep=time.sleep) -> str:
-    """Name whatever used the most CPU over a short window, for an alert body.
+def _cpu_snapshot(proc: Path) -> dict:
+    """pid -> (comm, utime + stime in ticks, start token or None)."""
+    out = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text()
+            fields = text[text.rindex(")") + 2:].split()
+            out[int(entry.name)] = (text[text.index("(") + 1:text.rindex(")")],
+                                    int(fields[11]) + int(fields[12]),
+                                    int(fields[19]) if len(fields) > 19 else None)
+        except (OSError, ValueError, IndexError):
+            continue   # the process ended between listing and reading
+    return out
+
+
+def cpu_usage(window: float = 0.5, proc: Path = Path("/proc"), sleep=time.sleep) -> dict:
+    """pid -> (comm, % of one core over the window, start token).
 
     Two readings of /proc, because the figure `ps` prints is a lifetime
     average: a process that has just started spinning barely registers there.
+    A pid whose start token changed in between is a different process: left out.
     """
-    def snapshot() -> dict:
-        out = {}
-        for entry in proc.iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                text = (entry / "stat").read_text()
-                fields = text[text.rindex(")") + 2:].split()
-                out[entry.name] = (text[text.index("(") + 1:text.rindex(")")],
-                                   int(fields[11]) + int(fields[12]))   # utime + stime
-            except (OSError, ValueError, IndexError):
-                continue   # the process ended between listing and reading
-        return out
+    before = _cpu_snapshot(proc)
+    sleep(window)
+    after = _cpu_snapshot(proc)
+    hz = os.sysconf("SC_CLK_TCK")
+    return {pid: (a[0], 100.0 * (a[1] - before[pid][1]) / hz / window, a[2])
+            for pid, a in after.items() if pid in before and before[pid][2] == a[2]}
+
+
+def top_cpu_process(window: float = 0.5, proc: Path = Path("/proc"), sleep=time.sleep) -> str:
+    """Name whatever used the most CPU over a short window, for an alert body."""
     try:
-        before = snapshot()
-        sleep(window)
-        after = snapshot()
-        ticks, name = max(((after[pid][1] - before[pid][1], after[pid][0])
-                           for pid in after if pid in before), default=(0, ""))
-        if ticks <= 0:
+        pct, name = max(((u[1], u[0]) for u in cpu_usage(window, proc, sleep).values()),
+                        default=(0.0, ""))
+        if pct <= 0:
             return ""
-        pct = 100.0 * ticks / os.sysconf("SC_CLK_TCK") / window
         return f"Busiest process: {name}, {pct:.0f} % of a core."
     except (OSError, ValueError):
         return ""
@@ -2966,6 +2982,460 @@ class IdleSuspend:
         return max(0.0, self.window - (now - self._since))
 
 
+# --------------------------------------------------------------------------- emergency controls
+#
+# Stopping a process and powering the machine off, asked for over the API or
+# done by the guard. Both are off unless config.toml turns them on, and every
+# act leaves a journal line and a push. What may be stopped is decided in one
+# place, stop_refusal(), which the list, the API and the guard all go through.
+#
+# Only the pid is signalled, never its process group. A job started from a
+# script without job control shares its group with that script, and one
+# started by a systemd --user unit can share it with unrelated work, so the
+# group can hold processes nobody listed or chose. The children that matter
+# follow their parent anyway: DataLoader workers exit when the main process
+# goes, and torchrun's agent tears its workers down when one fails.
+
+GRACE_S = 10.0          # after SIGTERM, SIGKILL if the same process is still there
+STOP_WAIT_S = 2.0       # how long a stop request waits to report the process gone
+POWEROFF_DELAY_S = IdleSuspend.SEND_GRACE_S   # the reply and the push leave first
+READY_TTL_S = 60.0
+PROC = Path("/proc")
+DEMO_START = 1_000_000  # the start token every demo process reports
+
+
+def proc_alive(pid: int, start: int, proc: Path = PROC) -> bool:
+    """The process named by (pid, start) exists and has not exited (a zombie has)."""
+    text = _read_proc(proc / str(pid) / "stat")
+    try:
+        rest = text[text.rindex(")") + 2:].split()
+        return int(rest[19]) == start and rest[0] != "Z"
+    except (AttributeError, ValueError, IndexError):
+        return False
+
+
+def _status(pid, proc: Path = PROC) -> dict:
+    out = {}
+    for line in (_read_proc(proc / str(pid) / "status") or "").splitlines():
+        key, _, value = line.partition(":")
+        out[key] = value.split()
+    return out
+
+
+def daemon_lineage(proc: Path = PROC) -> set[int]:
+    """This process and every ancestor up to pid 1, the systemd --user manager included."""
+    out, pid = {1}, os.getpid()
+    while pid > 1 and pid not in out:
+        out.add(pid)
+        try:
+            pid = int(_status(pid, proc)["PPid"][0])
+        except (KeyError, IndexError, ValueError):
+            break
+    return out
+
+
+def stop_refusal(pid: int, start, proc: Path = PROC, lineage=None) -> tuple[int, str] | None:
+    """(status, reason) when this process must not be stopped, else None.
+    Whether stopping is turned on at all is the caller's check."""
+    if not (proc / "self" / "stat").exists():
+        return 409, "stopping processes needs Linux /proc"
+    if os.geteuid() == 0:
+        return 403, ("Pikneo runs as root, where it could stop anything; it stops processes "
+                     "only when it runs as an ordinary user")
+    if isinstance(start, bool) or not isinstance(start, int) or not proc_alive(pid, start, proc):
+        return 409, "that process has ended or its number was reused"
+    if pid in (lineage if lineage is not None else daemon_lineage(proc)):
+        return 403, "that is Pikneo itself or a process it runs under"
+    # Real, effective and saved: a setuid program the user started is not theirs to stop.
+    uids = _status(pid, proc).get("Uid", [])
+    if len(uids) < 3 or any(u != str(os.geteuid()) for u in uids[:3]):
+        return 403, "it belongs to another user"
+    return None
+
+
+def can_power_off(run=subprocess.run) -> str:
+    """logind's CanPowerOff for this process: "yes", "challenge", "no" or "unknown".
+    A read-only question; nothing here ever asks logind to power off."""
+    try:
+        out = run(["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
+                   "org.freedesktop.login1.Manager", "CanPowerOff"],
+                  capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    match = re.fullmatch(r's "([a-z-]+)"', (out or "").strip())
+    value = match.group(1) if match else ""
+    return value if value in ("yes", "challenge", "no") else "no" if value == "na" else "unknown"
+
+
+def host_name(monitor) -> str:
+    """The name /api/now reports as meta.host, and the one power off must be confirmed with."""
+    return monitor.system["host"] or socket.gethostname()
+
+
+class Control:
+    """Stops processes and powers the machine off, for the API and the guard.
+
+    Lives as long as the Monitor (a pending power off outlives a settings
+    change) and reads cfg["control"] at each use, so Settings applies at once.
+    """
+
+    def __init__(self, monitor: "Monitor", runner=run_command, proc: Path = PROC,
+                 ask=can_power_off):
+        self.monitor, self.runner, self.proc, self.ask = monitor, runner, proc, ask
+        self.lock = threading.Lock()
+        self.pending = False
+        self._ready: tuple[float, str] | None = None
+
+    @property
+    def stop_enabled(self) -> bool:
+        return bool(self.monitor.cfg["control"].get("stop_processes"))
+
+    @property
+    def command(self) -> str:
+        return str(self.monitor.cfg["control"].get("poweroff_command") or "").strip()
+
+    def _push(self, title: str, body: str, priority: str = "high", tags: str = "warning") -> None:
+        self.monitor.guard.notifier.push("control", title, body, priority, tags)
+
+    def poweroff_ready(self) -> str:
+        """Would the configured command be allowed? Asked of logind at most once
+        a minute, and only for a command that goes through it."""
+        try:
+            argv = shlex.split(self.command)
+        except ValueError:
+            argv = []
+        if (self.monitor.demo or not argv or Path(argv[0]).name not in ("systemctl", "loginctl")
+                or "poweroff" not in argv[1:]):
+            return "unknown"
+        now = steady_clock()
+        cached = self._ready
+        if cached is None or not 0 <= now - cached[0] < READY_TTL_S:
+            cached = self._ready = (now, self.ask())
+        return cached[1]
+
+    def block(self) -> dict:
+        """What the UI may offer: /api/now `control`, and the same in /api/processes."""
+        return {"stop": self.stop_enabled, "poweroff": bool(self.command),
+                "poweroff_ready": self.poweroff_ready()}
+
+    def _why_not(self, pid: int, start, lineage) -> str | None:
+        if not self.stop_enabled:
+            return "stopping processes is turned off (control.stop_processes)"
+        refusal = stop_refusal(pid, start, self.proc, lineage)
+        return refusal[1] if refusal else None
+
+    def processes(self, window: float = 0.5) -> list[dict]:
+        """Every GPU compute process, then the 5 busiest others over `window`."""
+        gpu = (self.monitor.latest.get("gpu") or {}).get("procs") or []
+        rows: dict[int, dict] = {}
+        if self.monitor.demo:      # nothing real is looked at, let alone signalled
+            gpu = [*gpu, {"pid": "4300", "name": "python", "mem_mib": None, "user": "ana",
+                          "cmd": "python preprocess.py --shards 64"
+                          if self.monitor.cfg["activity"].get("record_commands", True) else None,
+                          "cpu": 85.0}]
+            for p in gpu:
+                rows[int(p["pid"])] = {"pid": int(p["pid"]), "start": DEMO_START,
+                                       "user": p.get("user"), "name": p.get("name"),
+                                       "cmd": p.get("cmd"), "on_gpu": p.get("mem_mib") is not None,
+                                       "gpu_mem_mib": p.get("mem_mib"), "cpu_pct": p.get("cpu", 97.0),
+                                       "stoppable": self.stop_enabled,
+                                       "why_not": None if self.stop_enabled else
+                                       "stopping processes is turned off (control.stop_processes)"}
+            return list(rows.values())
+        try:
+            usage = cpu_usage(window, self.proc) if (self.proc / "self" / "stat").exists() else {}
+        except OSError:
+            usage = {}
+        for p in gpu:
+            try:
+                pid = int(p["pid"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            u = usage.get(pid)
+            rows[pid] = {"pid": pid, "start": proc_start(pid, self.proc), "user": p.get("user"),
+                         "name": p.get("name"), "cmd": p.get("cmd"), "on_gpu": True,
+                         "gpu_mem_mib": p.get("mem_mib"), "cpu_pct": u[1] if u else None}
+        record = bool(self.monitor.cfg["activity"].get("record_commands", True))
+        for pct, pid in sorted(((u[1], pid) for pid, u in usage.items() if pid not in rows),
+                               reverse=True)[:5]:
+            info = resolve_process(pid, self.proc)
+            rows[pid] = {"pid": pid, "start": usage[pid][2], "user": info["user"],
+                         "name": usage[pid][0], "cmd": info["cmd"] if record else None,
+                         "on_gpu": False, "gpu_mem_mib": None, "cpu_pct": pct}
+        lineage = daemon_lineage(self.proc)
+        for r in rows.values():
+            r["why_not"] = self._why_not(r["pid"], r["start"], lineage)
+            r["stoppable"] = r["why_not"] is None
+        return list(rows.values())
+
+    @staticmethod
+    def _signal(fd, pid: int, sig) -> None:
+        if fd is not None:
+            signal.pidfd_send_signal(fd, sig)
+        else:
+            os.kill(pid, sig)
+
+    def stop(self, pid: int, start, force: bool, who: str, where: str | None = None,
+             name: str | None = None) -> tuple[int, dict]:
+        """SIGTERM (SIGKILL with force) to one process after every check.
+        Returns (status, body) for the API; the guard uses the same."""
+        if not self.stop_enabled:
+            return 409, {"error": "stopping processes is turned off (control.stop_processes)"}
+        sig = "KILL" if force else "TERM"
+        if self.monitor.demo:
+            if any(p["pid"] == pid and p["start"] == start for p in self.processes(0)):
+                return 200, {"pid": pid, "signal": sig, "gone": True, "demo": True}
+            return 409, {"error": "that process has ended or its number was reused"}
+        fd = None
+        try:
+            # A pidfd holds this very process: once the checks pass, a pid reused
+            # in the meantime (or before the delayed SIGKILL) cannot be hit.
+            fd = os.pidfd_open(pid)
+        except (AttributeError, OSError):
+            pass       # older kernel or not Linux: os.kill after the same checks
+        keep = False
+        try:
+            refusal = stop_refusal(pid, start, self.proc)
+            if refusal:
+                return refusal[0], {"error": refusal[1]}
+            name = name or (_read_proc(self.proc / str(pid) / "comm") or "").strip() or "process"
+            try:
+                sent = time.monotonic()
+                self._signal(fd, pid, signal.SIGKILL if force else signal.SIGTERM)
+            except ProcessLookupError:
+                return 409, {"error": "that process has ended or its number was reused"}
+            except PermissionError:
+                return 403, {"error": "the system did not allow it"}
+            print(f"pikneo: stopped {name} (pid {pid}, SIG{sig}) at the request of {who}"
+                  + (f" from {where}" if where else ""), file=sys.stderr, flush=True)
+            self._push(f"stopped {name}", f"Stopped {name} (pid {pid}) at the request of {who}.")
+            deadline = time.monotonic() + STOP_WAIT_S
+            while proc_alive(pid, start, self.proc) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            gone = not proc_alive(pid, start, self.proc)
+            if not gone and not force:
+                keep = True
+                threading.Thread(target=self._kill_later, args=(fd, pid, start, name, sent),
+                                 daemon=True).start()
+            return 200, {"pid": pid, "signal": sig, "gone": gone}
+        finally:
+            if fd is not None and not keep:
+                os.close(fd)
+
+    def _kill_later(self, fd, pid: int, start: int, name: str, sent: float) -> None:
+        try:
+            time.sleep(max(0.0, GRACE_S - (time.monotonic() - sent)))
+            if proc_alive(pid, start, self.proc):
+                self._signal(fd, pid, signal.SIGKILL)
+                print(f"pikneo: {name} (pid {pid}) was still running {GRACE_S:g} s after "
+                      "SIGTERM; sent SIGKILL", file=sys.stderr, flush=True)
+        except OSError:
+            pass       # it went on its own
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def power_off(self, who: str, where: str | None = None) -> tuple[int, dict]:
+        """Run poweroff_command after POWEROFF_DELAY_S, once however often asked."""
+        if not self.command:
+            return 409, {"error": "power off is not configured (control.poweroff_command)"}
+        answer = {"powering_off": True, "in_s": POWEROFF_DELAY_S}
+        if self.monitor.demo:
+            return 202, {**answer, "demo": True}
+        with self.lock:
+            if self.pending:
+                return 202, answer
+            self.pending = True
+        host = host_name(self.monitor)
+        print(f"pikneo: {host} powering off at the request of {who}"
+              + (f" from {where}" if where else ""), file=sys.stderr, flush=True)
+        self._push(f"{host} powering off", f"{host} powering off at the request of {who}.",
+                   "urgent", "rotating_light")
+        threading.Thread(target=self._run_power_off, args=(self.command, POWEROFF_DELAY_S),
+                         daemon=True).start()
+        return 202, answer
+
+    def _run_power_off(self, command: str, delay: float) -> None:
+        time.sleep(delay)
+        try:
+            self.runner(command)
+        except Exception as exc:
+            print(f"pikneo: power off failed: {exc!r}", file=sys.stderr, flush=True)
+            self._push("power off failed", f"power off failed: {exc}", "urgent", "warning")
+        finally:
+            self.pending = False    # the command returned: a new request may run it again
+
+
+class Guard:
+    """Acts on its own when the machine runs too hot or draws far too much.
+
+    A limit holds on known readings only: an unreadable sensor is not hot, so
+    a dead one disables its limit. Each step needs the condition to have held
+    continuously for after_min since the previous one: a warning (urgent push),
+    then for "stop" and "poweroff" stopping the likeliest culprit, then for
+    "poweroff" powering off. Back below the limit by a margin (5 °C, or 10 %
+    of the power limit) for after_min ends the episode. A gap between samples
+    over GAP_S restarts the clock without undoing a step already taken.
+    """
+    ACTIONS = ("notify", "stop", "poweroff")
+    STATES = ("ok", "warned", "stopped", "powering_off")
+    LIMITS = {"gpu_temp_c": ("GPU", "°C"), "cpu_temp_c": ("CPU", "°C"),
+              "power_w": ("the wall draw", "W")}
+    GAP_S = 60.0
+    REMIND_S = 3600.0
+    CLOCKS = ("_mark", "_cool_since", "_prev", "_since", "_warned_at")
+    STATE = ("step", "reason") + CLOCKS
+
+    def __init__(self, cfg: dict, notifier: "Notifier"):
+        g, c = cfg["guard"], cfg["control"]
+        try:
+            self.limits = {k: float(g[k]) for k in self.LIMITS}
+            self.after_s = float(g["after_min"]) * 60.0
+        except (TypeError, ValueError):
+            raise ValueError("guard limits and guard.after_min must be numbers") from None
+        if not all(math.isfinite(v) and v >= 0 for v in self.limits.values()):
+            raise ValueError("guard limits must be 0 (off) or more")
+        if not (math.isfinite(self.after_s) and self.after_s >= 30.0):
+            raise ValueError("guard.after_min must be at least 0.5")
+        self.action = str(g["action"]).strip().lower()
+        if self.action not in self.ACTIONS:
+            raise ValueError("guard.action must be one of 'notify', 'stop', 'poweroff'")
+        if not isinstance(c["stop_processes"], bool):
+            raise ValueError("control.stop_processes must be true or false")
+        command = str(c["poweroff_command"] or "").strip()
+        try:
+            shlex.split(command)
+        except ValueError as exc:
+            raise ValueError(f"control.poweroff_command: {exc}") from None
+        if self.action == "stop" and not c["stop_processes"]:
+            raise ValueError('guard.action = "stop" needs control.stop_processes = true')
+        if self.action == "poweroff" and not command:
+            raise ValueError('guard.action = "poweroff" needs control.poweroff_command set '
+                             "in config.toml")
+        self.notifier = notifier
+        self.enabled = any(v > 0 for v in self.limits.values())
+        self.last = self.ACTIONS.index(self.action) + 1     # the final step
+        self.step, self.reason = 0, ""
+        self._mark = self._cool_since = self._prev = self._since = self._warned_at = None
+
+    def same_settings(self, other: "Guard") -> bool:
+        return (self.limits, self.action, self.after_s) == (other.limits, other.action, other.after_s)
+
+    def _cool_line(self, key: str) -> float:
+        limit = self.limits[key]
+        return limit * 0.9 if key == "power_w" else limit - 5.0
+
+    def _describe(self, hot: dict, held: float) -> str:
+        span = f"{held:.0f} s" if held < 120 else f"{held / 60:.0f} min"
+        return "; ".join(f"{self.LIMITS[k][0]} at {v:.0f} {self.LIMITS[k][1]} for {span} "
+                         f"(limit {self.limits[k]:g} {self.LIMITS[k][1]})" for k, v in hot.items())
+
+    def _culprit(self, hot: dict, control: Control) -> dict | None:
+        """GPU temperature or power: the stoppable GPU process holding the most
+        memory. CPU temperature, or power with nothing stoppable on the GPU:
+        the busiest stoppable process. Ties go to the newest process."""
+        procs = [p for p in control.processes() if p["stoppable"]]
+        order = []
+        if "gpu_temp_c" in hot or "power_w" in hot:
+            order += sorted((p for p in procs if p["on_gpu"]), reverse=True,
+                            key=lambda p: (p["gpu_mem_mib"] or 0.0, p["start"] or 0))
+        if "cpu_temp_c" in hot or "power_w" in hot:
+            order += sorted((p for p in procs if p["cpu_pct"] is not None), reverse=True,
+                            key=lambda p: (p["cpu_pct"], p["start"] or 0))
+        return order[0] if order else None
+
+    def _push(self, body: str, priority: str = "urgent") -> None:
+        self.notifier.push("guard", f"{self.notifier.host} guard", body, priority, "rotating_light")
+
+    def observe(self, now: float, readings: dict, control: Control) -> None:
+        """readings: gpu_temp_c, cpu_temp_c, power_w, each None when unknown."""
+        if not self.enabled:
+            return
+        prev, self._prev = self._prev, now
+        if prev is not None and now - prev > self.GAP_S:
+            self._mark = self._cool_since = None
+        known = {}
+        for k, v in readings.items():
+            if self.limits.get(k, 0) > 0 and v is not None and math.isfinite(float(v)):
+                known[k] = float(v)
+        hot = {k: v for k, v in known.items() if v > self.limits[k]}
+        if not hot:
+            self._mark = None          # the hold is broken, by a cool reading or an unknown one
+            if self.step == 0:
+                self.reason = ""
+            if self.step == 0 or not known:
+                return
+            if not all(v <= self._cool_line(k) for k, v in known.items()):
+                self._cool_since = None
+            elif self._cool_since is None:
+                self._cool_since = now
+            elif now - self._cool_since >= self.after_s:
+                self._push(f"Guard: back to normal after {(now - self._since) / 60:.0f} min.", "default")
+                self.step, self.reason = 0, ""
+                self._cool_since = self._since = self._warned_at = None
+            return
+        self._cool_since = None
+        if self._mark is None:
+            self._mark = now
+        held = now - (self._since if self.step else self._mark)
+        self.reason = self._describe(hot, held)
+        if self.step < self.last and now - self._mark >= self.after_s:
+            if self.step == 0:
+                self._since = self._mark
+            self._mark = self._warned_at = now
+            self.step += 1
+            getattr(self, f"_step{self.step}")(hot, control)
+        elif self.step and self.step == self.last < 3 and now - self._warned_at >= self.REMIND_S:
+            self._warned_at = now
+            self._push(f"Guard: still {self.reason}.")
+
+    def _next(self, hot: dict, control: Control, when: float) -> str:
+        if self.action == "notify":
+            return ""
+        target = self._culprit(hot, control)
+        mins = f"{when / 60:g} min"
+        if target is not None:
+            return f" Next: stop {target['name']} (pid {target['pid']}) in {mins}."
+        return (" Nothing can be stopped." + (f" Next: power off in {self.after_s * 2 / 60:g} min."
+                                              if self.action == "poweroff" else ""))
+
+    def _step1(self, hot: dict, control: Control) -> None:
+        self._push(f"Guard: {self.reason}.{self._next(hot, control, self.after_s)}")
+
+    def _step2(self, hot: dict, control: Control) -> None:
+        target = self._culprit(hot, control)
+        then = f" Next: power off in {self.after_s / 60:g} min." if self.action == "poweroff" else ""
+        if target is None:
+            self._push(f"Guard: {self.reason}, and nothing can be stopped.{then}")
+        elif control.monitor.demo:
+            self._push(f"Guard: {self.reason}. demo: would stop {target['name']} "
+                       f"(pid {target['pid']}).{then}")
+        else:
+            code, body = control.stop(target["pid"], target["start"], False,
+                                      f"the guard ({self.reason})", name=target["name"])
+            if code != 200:
+                self._push(f"Guard: could not stop {target['name']} (pid {target['pid']}): "
+                           f"{body['error']}.{then}")
+            elif then:
+                self._push(f"Guard: {self.reason}.{then}")
+
+    def _step3(self, hot: dict, control: Control) -> None:
+        if control.monitor.demo:
+            self._push(f"Guard: {self.reason}. demo: would power off.")
+            return
+        code, body = control.power_off(f"the guard ({self.reason})")
+        if code != 202:
+            self._push(f"Guard: could not power off: {body['error']}.")
+
+    def state(self, now: float) -> dict:
+        counting = self.enabled and self._mark is not None and self.step < self.last
+        return {"limits": {k: (v if v > 0 else None) for k, v in self.limits.items()},
+                "action": self.action, "state": self.STATES[self.step],
+                "since": self._since if self.step else None,
+                "next_step_in_s": max(0.0, self.after_s - (now - self._mark)) if counting else None,
+                "reason": self.reason or None}
+
+
 # --------------------------------------------------------------------------- settings
 #
 # The dashboard can change a whitelist of keys. Its changes go to settings.json,
@@ -2975,6 +3445,7 @@ class IdleSuspend:
 # Deliberately file-only, because changing them from a browser is a bigger
 # privilege than "change a price":
 #   suspend.command           it is executed
+#   control.poweroff_command  likewise
 #   tariff.dynamic_url, dynamic_json_path, dynamic_headers,
 #   carbon.url, json_path, headers
 #                             the daemon fetches that URL with those headers, so
@@ -3017,6 +3488,10 @@ EDITABLE = {
                "digest": ("off", "weekly", "monthly"), "digest_weekday": IntRange(0, 6),
                "digest_hour": IntRange(0, 23)},
     "suspend": {"after_idle_min": float, "max_cpu_pct": float, "skip_if_logged_in": bool},
+    # control.poweroff_command is not here: it is executed, like suspend.command.
+    "control": {"stop_processes": bool},
+    "guard": {"gpu_temp_c": float, "cpu_temp_c": float, "power_w": float,
+              "after_min": Range(0.5, 1440.0), "action": Guard.ACTIONS},
     "ui": {"setup_done": bool},
 }
 # An ntfy topic URL is the whole credential for that topic; a webhook URL often is too.
@@ -3160,6 +3635,7 @@ def build_policies(cfg: dict, store) -> dict:
                               lambda when: totals(store, cfg, when)["month"]["cost"]),
         "suspend": IdleSuspend(cfg, notifier),
         "digest": Digest(cfg, store, notifier),
+        "guard": Guard(cfg, notifier),
     }
 
 
@@ -4471,6 +4947,7 @@ class Monitor:
         self.apply_settings(cfg, build_policies(cfg, store))
         self.runs = RunTracker(cfg, store)
         self.tracked = TrackedRuns(self.cfg, store)
+        self.control = Control(self)
         self.mac = default_mac()          # once: the route does not change per request
         self.net = NetReader()
         self.demo = bool(system) if demo is None else demo
@@ -4528,6 +5005,12 @@ class Monitor:
                 for name in ("_over_since", "_under_since", "_alerted", "_reminded"):
                     if hasattr(old, name):
                         setattr(new, name, getattr(old, name))
+        old, new = getattr(self, "guard", None), policies["guard"]
+        if old is not None and old.same_settings(new):
+            # An unrelated edit must not restart the guard's clock; a change to the
+            # guard itself starts it afresh, like the suspend countdown.
+            for name in Guard.STATE:
+                setattr(new, name, getattr(old, name))
         for section in EDITABLE:
             self.cfg[section] = cfg[section]
         for name, value in policies.items():
@@ -4588,7 +5071,7 @@ class Monitor:
         self.runs.shift(step)
         self.tracked.shift(step)
         for obj in (self.alert, *self.thresholds.values(), self.budget, self.suspend,
-                    self.tariff, self.carbon):
+                    self.tariff, self.carbon, self.guard):
             shift_clock(obj, step)
         self.started += step
         self._last_prune += step
@@ -4724,6 +5207,12 @@ class Monitor:
                                 "gpu_temp": gpu.get("temp"), "cpu_temp": row["cpu_temp"],
                                 "cpu_pct": util, "gpu_util": row["gpu_util"]})
             del self.recent[:-180]
+        try:
+            # Last, so the GPU processes it may pick from are this sample's.
+            self.guard.observe(now, {"gpu_temp_c": gpu.get("temp"), "cpu_temp_c": row["cpu_temp"],
+                                     "power_w": total_w if gpu_known else None}, self.control)
+        except Exception as exc:     # a guard bug must not stop the sampling
+            print(f"pikneo: guard failed: {exc!r}", file=sys.stderr, flush=True)
         return detail
 
     @staticmethod
@@ -5259,6 +5748,17 @@ def health(monitor: Monitor, period_totals: dict, cfg: dict,
                                   "(±20 W). See the README to enable RAPL."})
     if isinstance(monitor.cpu, MacCpu):
         issues += monitor.cpu.health_issues()
+    guard, control = getattr(monitor, "guard", None), getattr(monitor, "control", None)
+    if guard is not None and control is not None:
+        if guard.enabled and guard.action == "poweroff" and control.poweroff_ready() != "yes":
+            issues.append({"level": "info", "code": "guard_poweroff_unready",
+                           "message": "The guard would power off, but power off is not "
+                                      f"known to be allowed now (logind: "
+                                      f"{control.poweroff_ready()}); it may fail."})
+        if control.stop_enabled and os.geteuid() == 0:
+            issues.append({"level": "info", "code": "stop_as_root",
+                           "message": "control.stop_processes is on, but Pikneo runs as root, "
+                                      "so it refuses to stop anything."})
     return {
         "ok": sampling_ok and not any(i["level"] == "error" for i in issues),
         "last_sample_age_s": age,
@@ -5344,6 +5844,8 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
         "run": current_run(monitor, carbon),
         "suspend": {"enabled": monitor.suspend.enabled,
                     "in_s": monitor.suspend.remaining(time.time())},
+        "control": monitor.control.block(),
+        "guard": monitor.guard.state(time.time()),
         "totals": period_totals,
         "health": health(monitor, period_totals, cfg),
         "session": {"wh": monitor.session_wh, "cost": monitor.session_cost,
@@ -5362,7 +5864,7 @@ def now_payload(monitor: Monitor, store: Store, cfg: dict) -> dict:
                  "psu_efficiency": float(cfg["power"]["psu_efficiency"]),
                  "calibrated": cfg["power"].get("calibrated") or "",
                  "interval": float(cfg["sampling"]["interval"]),
-                 "host": monitor.system["host"] or socket.gethostname(),
+                 "host": host_name(monitor),
                  "uptime_s": monitor.system["uptime"](), "demo": monitor.demo,
                  "mac": monitor.mac,
                  "standing_charge_per_day": monitor.tariff.standing,
@@ -5726,6 +6228,10 @@ ROUTES = [
            "The credential this request presented, so the dashboard can show a pairing link for the Mac app. Never any other token."),
     _route("GET", "/api/digest", "read", "The digest for the last completed week or month, as it would be pushed.",
            [_p("period", "string", "week or month. Default: the configured digest period, else week.")]),
+    _route("GET", "/api/processes", "read",
+           "What could be stopped: every GPU compute process and the 5 busiest others over "
+           "half a second, each saying whether it may be stopped and why not, with the "
+           "control block of /api/now."),
     _route("GET", "/healthz", "read", "Is the sampler running and every meter readable. The same verdict as /api/now health."),
     _route("GET", "/metrics", "read", "Current readings in the Prometheus text format."),
     _route("GET", "/manifest.webmanifest", "public", "The web app manifest, so a phone can add the dashboard to its home screen."),
@@ -5754,6 +6260,17 @@ ROUTES = [
     _route("POST", "/api/track/<id>/stop", "admin",
            "Close a tracked run and return it. Stopping a closed run returns it unchanged.",
            [_p("body", "json", '{} or {"status": "done" | "failed"}.', True)], write=True),
+    _route("POST", "/api/processes/<pid>/stop", "admin",
+           "Stop one process of the daemon's own user: SIGTERM, then SIGKILL after 10 s if the "
+           "same process is still there. 409 when stopping is off (control.stop_processes) or "
+           "the process has ended; 403 when it may not be stopped.",
+           [_p("body", "json", '{"start": <the start token from GET /api/processes>, '
+               '"force": false}. force sends SIGKILL at once.', True)], write=True),
+    _route("POST", "/api/power/off", "admin",
+           "Power the machine off with control.poweroff_command, a few seconds after the "
+           "answer (202). 409 when it is not set. Nothing on the machine turns it back on.",
+           [_p("body", "json", '{"confirm": "<meta.host>"}: the machine\'s name exactly as '
+               "/api/now reports it.", True)], write=True),
     _route("POST", "/api/contract/text", "admin", "Extract and redact the text of a contract PDF. Nothing is stored.",
            [_p("body", "application/pdf", "The PDF, up to 10 MB.", True)], write=True),
     _route("POST", "/api/contract/analyse", "admin", "Ask the configured language model to read prices out of contract text.",
@@ -5857,7 +6374,8 @@ fields they do not know. A breaking change bumps the API number.
   `pikneo_token` cookie the dashboard sets). A missing or wrong key gets
   `401`; a keyless loopback request under a foreign `Host` gets `403`.
 - Scopes: `read` sees everything except the secret URLs in `/api/settings` and
-  cannot change anything. `admin` can also change settings. Routes marked
+  cannot change anything. `admin` can also change settings, and stop processes
+  or power off when `[control]` turns that on. Routes marked
   `public` need no key at all: they hold nothing private.
 - A route marked **write** also needs `Content-Type` set to the route's type
   (JSON unless stated), the header `X-Pikneo-Write: 1` and a `Content-Length`,
@@ -6246,6 +6764,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "period must be week or month"}, 400)
                 else:
                     self._json(digest_payload(self.store, self.cfg, kind, time.time()))
+            elif path == "/api/processes":
+                control = self.monitor.control
+                self._json({"processes": control.processes(), "window_s": 0.5,
+                            "control": control.block()})
             elif path == "/api/calibration":
                 self._json(calibration_payload(self.monitor, self.cfg, time.time()))
             elif path == "/api/settings":
@@ -6316,7 +6838,12 @@ class Handler(BaseHTTPRequestHandler):
                     "/api/contract/text": ("application/pdf", CONTRACT_PDF_MAX),
                     "/api/contract/analyse": ("application/json", CONTRACT_BODY_MAX),
                     "/api/digest/test": ("application/json", 1024),
-                    "/api/alerts/test": ("application/json", 1024)}
+                    "/api/alerts/test": ("application/json", 1024),
+                    "/api/processes/<pid>/stop": ("application/json", 1024),
+                    "/api/power/off": ("application/json", 1024)}
+    # Switched on in config.toml for themselves, so server.settings_writable,
+    # which is about changing configuration, does not lock them.
+    CONTROL_ROUTES = ("/api/processes/<pid>/stop", "/api/power/off")
 
     def do_POST(self) -> None:
         """POST /api/settings saves changes; DELETE /api/settings?key=s.k drops one.
@@ -6334,6 +6861,9 @@ class Handler(BaseHTTPRequestHandler):
             track_id = re.fullmatch(r"/api/track/(\d{1,12})(/stop)?", path)
             if track_id:
                 path = "/api/track/<id>" + (track_id.group(2) or "")
+            proc_id = re.fullmatch(r"/api/processes/(\d{1,9})/stop", path)
+            if proc_id:
+                path = "/api/processes/<pid>/stop"
             if path not in self.WRITE_ROUTES:
                 return self._json({"error": "not found"}, 404)
             if path != "/api/settings" and self.command != "POST":
@@ -6342,7 +6872,7 @@ class Handler(BaseHTTPRequestHandler):
             # Tracked runs are measurements, not settings: a box whose settings
             # are locked still records what its jobs declare.
             if (not self.cfg["server"].get("settings_writable", True)
-                    and path not in self.TRACK_ROUTES):
+                    and path not in self.TRACK_ROUTES + self.CONTROL_ROUTES):
                 return self._json({"error": "changing settings from the web is turned off "
                                             "(server.settings_writable)"}, 403)
             ctype, limit = self.WRITE_ROUTES[path]
@@ -6356,6 +6886,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "changing settings needs an admin key"}, 403)
             if path in self.TRACK_ROUTES:
                 return self._track(path, int(track_id.group(1)) if track_id else None, client)
+            if path in self.CONTROL_ROUTES:
+                return self._control(path, int(proc_id.group(1)) if proc_id else None, client)
             if path == "/api/runs/<id>":
                 changes = parse_run_edit(self.rfile.read(int(self.headers["Content-Length"])))
                 row = edit_run(self.store, int(run_id.group(1)), changes)
@@ -6463,6 +6995,28 @@ class Handler(BaseHTTPRequestHandler):
             if changes:
                 edit_run(self.store, run_id, changes)
         return self._json({**track_run(self.monitor, run_id, self._cmds()), "symbol": symbol})
+
+    def _control(self, path: str, pid: int | None, client: str) -> None:
+        """Stop a process or power off, after do_POST's guards (admin scope included)."""
+        data = _json_body(self.rfile.read(int(self.headers["Content-Length"])))
+        if not isinstance(data, dict):
+            raise ValueError("the body must be a JSON object")
+        # A key sent from loopback is not needed there, but still names who asked.
+        key = self.matched_key or match_key(self.presented, self.keys)
+        who = key["name"] if key else "this machine"
+        control = self.monitor.control
+        if path == "/api/power/off":
+            if set(data) - {"confirm"}:
+                raise ValueError('expected {"confirm": "<the machine\'s name>"}')
+            if control.command and data.get("confirm") != host_name(self.monitor):
+                return self._json({"error": "type the machine's name to confirm"}, 400)
+            code, body = control.power_off(who, client)
+        else:
+            force = data.get("force", False)
+            if "start" not in data or set(data) - {"start", "force"} or not isinstance(force, bool):
+                raise ValueError('expected {"start": <token>, "force": false}')
+            code, body = control.stop(pid, data.get("start"), force, who, client)
+        return self._json(body, code)
 
     def _contract(self, path: str, client: str) -> None:
         """The two contract steps, after do_POST's guards. Content-Length was
@@ -6867,7 +7421,11 @@ idle_w = 150.0
 idle_auto = true
 [activity]
 run_gap_s = 60.0
+[control]
+stop_processes = true
+poweroff_command = "systemctl poweroff"
 """   # run_gap_s below the 90 s idle phase, so each live "training" is its own run.
+# Control is on so a client has buttons to show; the demo never signals or runs anything.
 # A time-of-use tariff, so "When to run" has something to show; the night band
 # on weekends too, so any outlook from any moment has a price that varies.
 DEMO_WATTS = {False: (32.5, 25.0), True: (75.0, 320.0)}   # (CPU, GPU) idle / training

@@ -217,6 +217,30 @@ month_budget = 0           # this month's cost so far, in the tariff currency; o
 # max_cpu_pct = 20
 # skip_if_logged_in = true
 
+# Emergency controls, for an admin key or this machine. All off by default.
+# Only processes of the user Pikneo runs as can be stopped, never Pikneo itself
+# or what it runs under, and nothing at all when it runs as root.
+# [control]
+# stop_processes = false      # allow stopping processes from the API and the dashboard
+# poweroff_command = ""       # empty = power off unavailable; e.g. "systemctl poweroff".
+#                             # File only: the dashboard cannot change it. Nothing on
+#                             # this machine powers it back on (see the README).
+
+# The guard acts on its own when a limit holds for after_min while nobody is
+# watching. Each limit 0 = off. A sensor that cannot be read never counts as
+# over its limit, so a dead sensor turns its limit off. Steps, each after_min
+# after the one before, while a limit still holds: an urgent push; then for
+# "stop", stop the likeliest process (the one holding the most GPU memory, or
+# the busiest for CPU heat); then for "poweroff", power off. Below the limit by
+# 5 °C (10 % for power) for after_min ends it. "stop" needs stop_processes;
+# "poweroff" needs poweroff_command. Without a [meter], power_w is the estimate.
+# [guard]
+# gpu_temp_c = 0
+# cpu_temp_c = 0
+# power_w = 0                  # watts at the wall
+# after_min = 3                # minutes, 0.5 or more
+# action = "notify"            # "notify" | "stop" | "poweroff"
+
 # Publish readings to an MQTT broker, with Home Assistant discovery. Off while host is empty.
 # Edit this file to change it: the Settings dialog cannot. Plain MQTT 3.1.1, QoS 0.
 # [mqtt]

@@ -24,7 +24,8 @@ fields they do not know. A breaking change bumps the API number.
   `pikneo_token` cookie the dashboard sets). A missing or wrong key gets
   `401`; a keyless loopback request under a foreign `Host` gets `403`.
 - Scopes: `read` sees everything except the secret URLs in `/api/settings` and
-  cannot change anything. `admin` can also change settings. Routes marked
+  cannot change anything. `admin` can also change settings, and stop processes
+  or power off when `[control]` turns that on. Routes marked
   `public` need no key at all: they hold nothing private.
 - A route marked **write** also needs `Content-Type` set to the route's type
   (JSON unless stated), the header `X-Pikneo-Write: 1` and a `Content-Length`,
@@ -56,6 +57,7 @@ fields they do not know. A breaking change bumps the API number.
 | GET | [`/api/settings`](#get-apisettings) | read | The settings the dashboard can change. Secret URLs are blanked unless the key is admin. |
 | GET | [`/api/pairing`](#get-apipairing) | admin | The credential this request presented, so the dashboard can show a pairing link for the Mac app. Never any other token. |
 | GET | [`/api/digest`](#get-apidigest) | read | The digest for the last completed week or month, as it would be pushed. |
+| GET | [`/api/processes`](#get-apiprocesses) | read | What could be stopped: every GPU compute process and the 5 busiest others over half a second, each saying whether it may be stopped and why not, with the control block of /api/now. |
 | GET | [`/healthz`](#get-healthz) | read | Is the sampler running and every meter readable. The same verdict as /api/now health. |
 | GET | [`/metrics`](#get-metrics) | read | Current readings in the Prometheus text format. |
 | GET | [`/manifest.webmanifest`](#get-manifestwebmanifest) | public | The web app manifest, so a phone can add the dashboard to its home screen. |
@@ -70,6 +72,8 @@ fields they do not know. A breaking change bumps the API number.
 | POST | [`/api/track`](#post-apitrack) | admin | Open a tracked run: a job declaring itself. Energy is booked to it until it stops; it must send a heartbeat every heartbeat_s or it is closed as lost. |
 | POST | [`/api/track/<id>`](#post-apitrackid) | admin | Label, tag or link a tracked run; also its heartbeat. {} is a heartbeat alone. |
 | POST | [`/api/track/<id>/stop`](#post-apitrackidstop) | admin | Close a tracked run and return it. Stopping a closed run returns it unchanged. |
+| POST | [`/api/processes/<pid>/stop`](#post-apiprocessespidstop) | admin | Stop one process of the daemon's own user: SIGTERM, then SIGKILL after 10 s if the same process is still there. 409 when stopping is off (control.stop_processes) or the process has ended; 403 when it may not be stopped. |
+| POST | [`/api/power/off`](#post-apipoweroff) | admin | Power the machine off with control.poweroff_command, a few seconds after the answer (202). 409 when it is not set. Nothing on the machine turns it back on. |
 | POST | [`/api/contract/text`](#post-apicontracttext) | admin | Extract and redact the text of a contract PDF. Nothing is stored. |
 | POST | [`/api/contract/analyse`](#post-apicontractanalyse) | admin | Ask the configured language model to read prices out of contract text. |
 | POST | [`/api/alerts/test`](#post-apialertstest) | admin | Push a plain test notification to every configured channel, at most once a minute. 409 when none is set. |
@@ -181,6 +185,23 @@ Example (the demo, arrays cut to one element):
   "suspend": {
     "enabled": false,
     "in_s": null
+  },
+  "control": {
+    "stop": true,
+    "poweroff": true,
+    "poweroff_ready": "unknown"
+  },
+  "guard": {
+    "limits": {
+      "gpu_temp_c": null,
+      "cpu_temp_c": null,
+      "power_w": null
+    },
+    "action": "notify",
+    "state": "ok",
+    "since": null,
+    "next_step_in_s": null,
+    "reason": null
   },
   "totals": {
     "today": {
@@ -542,6 +563,12 @@ Example (the demo, arrays cut to one element):
 }
 ```
 
+## `GET /api/processes`
+
+What could be stopped: every GPU compute process and the 5 busiest others over half a second, each saying whether it may be stopped and why not, with the control block of /api/now.
+
+Scope: **read**.
+
 ## `GET /healthz`
 
 Is the sampler running and every meter readable. The same verdict as /api/now health.
@@ -676,6 +703,26 @@ Scope: **admin**. Write route: needs the write headers.
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `body` | json | yes | {} or {"status": "done" | "failed"}. |
+
+## `POST /api/processes/<pid>/stop`
+
+Stop one process of the daemon's own user: SIGTERM, then SIGKILL after 10 s if the same process is still there. 409 when stopping is off (control.stop_processes) or the process has ended; 403 when it may not be stopped.
+
+Scope: **admin**. Write route: needs the write headers.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `body` | json | yes | {"start": <the start token from GET /api/processes>, "force": false}. force sends SIGKILL at once. |
+
+## `POST /api/power/off`
+
+Power the machine off with control.poweroff_command, a few seconds after the answer (202). 409 when it is not set. Nothing on the machine turns it back on.
+
+Scope: **admin**. Write route: needs the write headers.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `body` | json | yes | {"confirm": "<meta.host>"}: the machine's name exactly as /api/now reports it. |
 
 ## `POST /api/contract/text`
 

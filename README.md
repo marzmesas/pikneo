@@ -645,6 +645,61 @@ while the server is unreachable). That needs Wake-on-LAN enabled in firmware and
 in the OS (`ethtool <iface> | grep Wake-on` should show `g`), and works only
 from the same local network. A real wake has not been tested.
 
+## Emergency controls
+
+For a machine left unattended: stop a process that draws too much, power the
+machine off, and a guard that does either on its own. **All three are off by
+default**; each is turned on in `config.toml`:
+
+```toml
+[control]
+stop_processes = true                 # also editable in Settings
+poweroff_command = "systemctl poweroff"   # file only: it is executed
+
+[guard]                               # editable in Settings; each limit 0 = off
+gpu_temp_c = 88
+cpu_temp_c = 0
+power_w = 0                           # watts at the wall
+after_min = 3                         # each step needs the limit to hold this long
+action = "stop"                       # "notify" | "stop" | "poweroff"
+```
+
+Each needs an admin key (or a request from the machine itself), and every act
+writes a line to the journal naming who asked, and pushes a notification.
+
+**Stopping a process.** `GET /api/processes` lists every GPU compute process
+and the five busiest others, each with a `start` token and whether it may be
+stopped. `POST /api/processes/<pid>/stop` with `{"start": <token>}` sends
+SIGTERM, then SIGKILL 10 s later if the same process is still there
+(`"force": true` sends SIGKILL at once). The token is the process's start
+time, so a number reused by a new process is refused. Only processes of the
+user Pikneo runs as can be stopped, never Pikneo itself or anything it runs
+under (its parents up to the systemd user manager), and nothing when Pikneo
+runs as root. Only that process is signalled, not its process group.
+
+**Powering off.** `POST /api/power/off` with `{"confirm": "<name>"}`, where the
+name is the one `/api/now` shows as `meta.host`, runs `poweroff_command` a few
+seconds after answering. **It is one way.** Nothing on the machine turns it
+back on: that takes something on its local network sending Wake-on-LAN, or a
+smart plug switched off and on with the firmware set to restore power after a
+power loss. Set that up and try it before relying on it. `/api/processes` and
+`/api/now` report `control.poweroff_ready`, logind's answer to whether the
+daemon may power off without a password: `yes` only while its user has an
+active session, often `challenge` otherwise, in which case the command fails
+and the failure is pushed.
+
+**The guard.** Once a limit has held for `after_min`: an urgent push saying
+what happens next; after another `after_min`, for `stop`, the process most
+likely to blame is stopped (the one holding the most GPU memory for GPU heat or
+power, the busiest for CPU heat); after another, for `poweroff`, the machine
+powers off. If nothing can be stopped it says so and goes on to the next step.
+`notify` repeats its warning at most hourly. Below the limit by 5 °C (10 % for
+power) for `after_min` ends it, with a push. Only readings it can make count:
+an unreadable sensor is never "over", so **a dead sensor turns its limit
+off**. Without a `[meter]`, `power_w` is compared with the estimated wall draw.
+A gap of over 60 s between samples restarts the clock. `/api/now` shows
+`guard` (`state`, `since`, `next_step_in_s`, `reason`) and `control`.
+
 ## Several machines
 
 Every machine keeps running its own Pikneo. One of them can additionally

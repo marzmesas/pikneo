@@ -148,6 +148,27 @@ still change shape between minor versions.
   once the GPU is idle, the CPU is quiet, no run is open and nobody is logged
   in. A real suspend and wake have not been tested.
 
+### Emergency controls
+
+- **Stop a process remotely (opt-in).** `control.stop_processes` enables
+  `GET /api/processes` (GPU processes and the five busiest, with a start token
+  each) and `POST /api/processes/<pid>/stop`: SIGTERM, then SIGKILL after 10 s.
+  Only the service user's own processes, never the daemon or its parents, and
+  nothing when it runs as root; a reused process number is refused.
+- **Power off remotely (opt-in).** `control.poweroff_command` (config file
+  only) enables `POST /api/power/off`, confirmed with the host name. Nothing
+  powers the machine back on.
+- **Guard.** `[guard]` limits on GPU and CPU temperature and wall power, held
+  for `after_min`, step through an urgent push, stopping the likeliest process
+  and powering off, as far as `action` allows. Unknown readings never count.
+  `/api/now` gains `control` and `guard`; health notes a guard that could not
+  power off, and stopping turned on under root.
+- **Smart plug in the Mac app (opt-in).** Settings gains a Smart plug section
+  (Shelly Gen2 and Gen1, Tasmota, Home Assistant). When the server is
+  unreachable the banner offers Power on (off, 10 s, on; refused above a
+  draw threshold, 20 W by default) and Force restart (confirmed), and retries
+  a failed "on" so the plug is not left off. Credentials are in the Keychain.
+
 ### Setup
 
 - **Installer.** `install.sh` sets up the config, an access token, the systemd

@@ -46,7 +46,11 @@ webhook URLs (each is a credential for its channel), and changes nothing. An
 `admin` key can also change the settings the dashboard offers, label runs, use
 the contract reader, send test notifications, and see its own credential in
 `GET /api/pairing`. `server.token` is an admin key. A keyless loopback request
-counts as admin.
+counts as admin. When the emergency controls are turned on in `config.toml`
+(all off by default), an admin key can also stop processes of the user Pikneo
+runs as (`control.stop_processes`) and power the machine off
+(`control.poweroff_command`), and can change the guard's limits and action; a
+`read` key sees the process list with command lines.
 
 **What is public.** Five static files need no key: `/manifest.webmanifest`,
 `/icon.svg`, `/icon-192.png`, `/icon-512.png` and `/apple-touch-icon.png`.
@@ -62,7 +66,7 @@ masked); figures from peers. With admin: settings, including alert URLs.
 calibration constants, and the idle-suspend thresholds. Every value is type-
 and range-checked, and the whole resulting configuration is validated before
 it is saved to `settings.json`. Nothing that Pikneo executes or connects to
-can be changed from the web: `suspend.command`, `tariff.dynamic_url` and its
+can be changed from the web: `suspend.command`, `control.poweroff_command`, `tariff.dynamic_url` and its
 headers, `carbon.url` and its headers, `[meter]`, `[peers]`, `[mqtt]`, `[llm]`, `[server]` and `[sampling]`
 are file-only. `server.settings_writable = false` turns web changes off.
 
@@ -81,6 +85,9 @@ Each of these happens only when you configure it in `config.toml`:
 |---|---|---|
 | `suspend.command` (for example `systemctl suspend`) | `[suspend] after_idle_min` set and the machine idle long enough | the service user, split with `shlex`, no shell |
 | `pdftotext` on an uploaded PDF | an admin uses the contract reader | the service user, from a 0600 temp file, 30 s timeout, first 100 pages |
+| `control.poweroff_command` | an admin asks (confirming the host name) or the guard's `poweroff` step | the service user, split with `shlex`, no shell |
+| SIGTERM / SIGKILL to one process | an admin asks or the guard's `stop` step, with `control.stop_processes` | only the service user's own processes, never Pikneo or its parents; refused when running as root |
+| `busctl call … CanPowerOff` | `poweroff_command` goes through systemctl or loginctl; at most once a minute | the service user; a read-only question |
 | `who`, `nvidia-smi` | `who` before an idle suspend (`suspend.skip_if_logged_in`); `nvidia-smi` for sampling when NVML is not loadable | the service user |
 | Contract text to a language model | `[llm]` set and an admin presses Analyse | `llm.base_url`, with `llm.api_key` |
 | Alert, digest and test pushes | `alerts.ntfy_url` / `alerts.webhook_url` set | those URLs (POST) |

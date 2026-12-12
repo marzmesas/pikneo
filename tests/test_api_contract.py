@@ -121,7 +121,7 @@ class RouteTableTests(Served):
 
     def test_every_listed_route_is_served(self):
         for r in ROUTES:
-            path = r["path"].replace("<id>", "1")
+            path = r["path"].replace("<id>", "1").replace("<pid>", "1")
             with self.subTest(route=f"{r['method']} {r['path']}"):
                 if r["method"] == "GET":
                     status, _, _ = request(self.base + path)
@@ -176,7 +176,7 @@ class VersionHeaderTests(Served):
         now = json.loads(request(self.base + "/api/now")[2])
         self.assertEqual(now["meta"]["api"], 1)
         self.assertEqual(set(now), {"ts", "power", "cpu", "gpu", "mem", "disk", "net", "busy",
-                                    "alert", "alerts", "run", "suspend", "totals", "health",
+                                    "alert", "alerts", "run", "suspend", "control", "guard", "totals", "health",
                                     "session", "spark", "meta"})
         for url in ("/healthz", "/api/runs"):
             self.assertNotIn("api", json.loads(request(self.base + url)[2]))
