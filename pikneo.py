@@ -8203,7 +8203,7 @@ def platform_readers(cfg: dict) -> dict:
 # maybe a lock held mid-request. Everything below checks the pid first and is
 # inert in a child, which therefore never reports, stops or waits.
 
-_TRACK_OPEN: set = set()        # sessions open in this process, for the exit hook
+_TRACK_OPEN: dict = {}         # sessions open in this process, oldest first, as keys
 _TRACK_HOOKED: list = []        # non-empty once the exit hook is registered
 _TRACK_RETRY_S = 30.0           # how often an unreachable daemon is tried again
 _TRACK_LIVE = (("power_w", "now", "power_w"), ("gpu_w", "now", "gpu_w"),   # metrics() names,
@@ -8248,6 +8248,11 @@ class _TrackSession:
         self.ended: float | None = None
         self.closed = self.final = self.abandoned = self.warned = False
         self.tries = 0
+        # For autolog: the tracker that opened it ("wandb", "mlflow"; None when
+        # track() or a callback did or took it over), whether that code logs
+        # the figures itself, whether the label was chosen, the finalizer.
+        self.auto = self.fin = None
+        self.feeds = self.named = False
 
     def call(self, method: str, path: str, body: dict | None = None,
              timeout: float | None = None, heartbeat: bool = False):
@@ -8330,7 +8335,7 @@ class _TrackSession:
             self.closed, self.ended = True, time.monotonic()
             run_id, pending, self.pending = self.id, self.pending, {}
         self.wake.set()
-        _TRACK_OPEN.discard(self)
+        _TRACK_OPEN.pop(self, None)
         if run_id is not None:
             if pending:     # an update made just before the stop, such as a late link
                 try:
@@ -8373,6 +8378,12 @@ def _track_exit() -> None:
                 pass
 
 
+def _track_last(want):
+    """The newest run open in this process that `want(session)` accepts."""
+    return next((s for s in reversed(list(_TRACK_OPEN))
+                 if s.pid == os.getpid() and not s.closed and want(s)), None)
+
+
 def _wandb_run():
     """The W&B run to report to, or None. Never imports wandb: a library the
     training code has not imported is not in use. A disabled run (a NoopRun)
@@ -8395,7 +8406,10 @@ def _tracker_link() -> str | None:
     if run is not None and not run.offline:     # .url on an offline run prints a warning
         if run.url:
             return str(run.url)
-    active = _mlflow_run()
+    return _mlflow_link(_mlflow_run())
+
+
+def _mlflow_link(active) -> str | None:
     if active is not None:
         p = urlparse(str(sys.modules["mlflow"].get_tracking_uri()))
         if p.scheme in ("http", "https") and p.hostname:   # a file: store has no page
@@ -8450,6 +8464,9 @@ class TrackedRun:
                       "timeout": timeout, "min_interval": min_interval, "report": report}
         self._linked = bool(link)       # a link given, or one picked up: never looked for again
         self._mlflow_id = None          # the MLflow run seen, for the summary at stop
+        self._pinned = False            # autolog's: that MLflow run, whatever is active later
+        self._wandb = None              # autolog's: this W&B run, not whichever is global
+        self._auto = None               # autolog's: its tracker; never takes over another run
         argv = getattr(sys, "argv", None) or [""]
         script = os.path.basename(str(argv[0])) if argv[0] not in ("", "-c", "-m") else ""
         text = "".join(c for c in str(label or script or "python") if c.isprintable()).strip()
@@ -8465,6 +8482,9 @@ class TrackedRun:
             return self
         try:
             a = self._args
+            host = None if self._auto else _track_last(lambda s: s.auto)
+            if host is not None:            # autolog's run for the tracker run around this
+                return self._adopt(host)
             url = str(a["url"] or os.environ.get("PIKNEO_URL") or "").rstrip("/")
             if not url:
                 try:
@@ -8491,17 +8511,37 @@ class TrackedRun:
                 s.closed = True
                 s.fail(None, "the daemon URL must be http:// or https://")
                 return self
+            s.auto, s.named = self._auto, self._explicit or bool(self._auto)   # before others see it
             self._look()                    # a link found now goes in with the open
-            _TRACK_OPEN.add(s)
+            _TRACK_OPEN[s] = None
             if not _TRACK_HOOKED:
                 _TRACK_HOOKED.append(atexit.register(_track_exit))
-            fin = weakref.finalize(self, s.abandon)
+            fin = s.fin = weakref.finalize(self, s.abandon)
             fin.atexit = False              # exit is _track_exit's job
             s.open()
             threading.Thread(target=s.loop, name="pikneo-track", daemon=True).start()
         except Exception as exc:            # never the caller's problem
             if self._s is not None:
                 self._s.fail(exc)
+        return self
+
+    def _adopt(self, s: _TrackSession) -> "TrackedRun":
+        """Take over the run autolog opened for a tracker run, rather than open
+        a second one for the same work: its label if this one was named, its
+        end, and its tags and link added to."""
+        if s.fin is not None:
+            s.fin.detach()
+        self._s, s.auto = s, None
+        s.fin = weakref.finalize(self, s.abandon)
+        s.fin.atexit = False
+        a = self._args
+        if self._explicit:
+            s.label, s.named = self.label, True
+        else:
+            self.label = s.label
+        tags = [a["tags"]] if isinstance(a["tags"], str) else list(a["tags"] or [])
+        self.update(label=self.label if self._explicit else None, link=a["link"],
+                    tags=((s.body.get("tags") or []) + tags)[:8] if tags else None)
         return self
 
     def stop(self, status: str = "done") -> "TrackedRun":
@@ -8536,7 +8576,7 @@ class TrackedRun:
             return
         try:
             active = _mlflow_run()
-            if active is not None:
+            if active is not None and not self._pinned:
                 self._mlflow_id = active.info.run_id
             if not self._linked:
                 link = _tracker_link()
@@ -8557,7 +8597,7 @@ class TrackedRun:
         if not self._args["report"] or not self.measured or not data:
             return
         try:
-            run = _wandb_run()
+            run = self._wandb if self._wandb is not None else _wandb_run()
             if run is not None:
                 run.summary.update(data)
         except Exception as exc:
@@ -8732,6 +8772,13 @@ def track(label: str | None = None, *, tags=None, link: str | None = None,
 # begins, because training died where the framework has no hook for it, is
 # closed as failed, and one open at exit by the exit hook.
 
+def _fed(run: TrackedRun) -> TrackedRun:
+    """A callback's run: the callback logs the figures, so autolog must not."""
+    if run._s is not None:
+        run._s.feeds = True
+    return run
+
+
 def _hf_tensorboard_dir(args) -> str | None:
     """Where the Trainer's TensorBoardCallback writes in this process: the
     TENSORBOARD_LOGGING_DIR it reads, else the newest output_dir/runs/<time>_<host>
@@ -8771,7 +8818,7 @@ def hf_callback(label: str | None = None, **track_kwargs):
             out = getattr(args, "output_dir", None)
             name = (label or getattr(args, "run_name", None)
                     or (os.path.basename(os.path.normpath(str(out))) if out else None))
-            run = self.run = track(name, **track_kwargs).start()
+            run = self.run = _fed(track(name, **track_kwargs).start())
             if "tensorboard" in self._targets(args) and run.measured:
                 try:
                     # The Trainer's own choice of class, so nothing new is needed.
@@ -8863,7 +8910,7 @@ def lightning_callback(label: str | None = None, **track_kwargs):
         def on_fit_start(self, trainer, pl_module):
             self._end(trainer, "failed")
             if trainer.is_global_zero:
-                self.run = track(label, **track_kwargs).start()
+                self.run = _fed(track(label, **track_kwargs).start())
 
         def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
             run = self.run
@@ -8912,7 +8959,7 @@ def keras_callback(label: str | None = None, **track_kwargs):
 
         def on_train_begin(self, logs=None):
             self._end("failed")
-            self.run = track(label, **track_kwargs).start().refresh()
+            self.run = _fed(track(label, **track_kwargs).start()).refresh()
 
         def on_epoch_end(self, epoch, logs=None):
             if self.run is not None and logs is not None:
@@ -8927,6 +8974,347 @@ def keras_callback(label: str | None = None, **track_kwargs):
                 run.stop(status)
 
     return PikneoCallback()
+
+
+# Automatic: autolog(). It wraps a few of the trackers' own functions, so that
+# every W&B or MLflow run is a tracked run, and the live figures ride along in
+# the training code's own log calls: same thread, same step, never a call of
+# their own (a log from elsewhere would move W&B's step counter). Neither
+# tracker is imported to do it: a tracker imported later is wrapped by an
+# import hook as soon as its module has run. What each wrapper relies on:
+#
+# - wandb: `wandb.init`; `Run.log`, which `wandb.log` is bound to at each init
+#   (wandb.sdk.lib.module.set_global), so wrapping the class covers both and a
+#   call is seen once; `Run._finish`, where `finish()`, `wandb.finish()`,
+#   `__exit__` (exit_code 1 on an exception) and reinit all end up. NoopRun
+#   (mode disabled) overrides log and _finish, so it never reaches these.
+# - mlflow: `start_run` and `end_run` in mlflow.tracking.fluent as well as in
+#   mlflow, because ActiveRun.__exit__ and the exit hook call the module's own
+#   end_run; `log_metric(s)` only as the training code reaches them. The active
+#   run is per thread, which is the thread a wrapper runs in. A nested run is
+#   part of its top-level run: one run of the machine's energy, not two.
+#
+# One Pikneo run per tracker run, never two: a tracker run that begins while a
+# track() or callback run is open (or autolog's run of the other tracker)
+# joins it; a track() or callback started inside autolog's run takes that run
+# over (_adopt). A callback's run is `feeds`: the callback logs the figures,
+# so autolog adds none.
+
+_AUTO: dict = {"on": False, "kw": {}}
+_AUTO_RUNS: dict = {}       # tracker run (id of the W&B Run, or ("mlflow", run id)) -> _Auto
+_AUTO_UNDO: list = []       # (owner, name, original, wrapper): what disable puts back
+_AUTO_WANT: set = set()     # trackers to wrap once they are imported
+
+
+class _Auto:
+    """Autolog's view of one tracker run: the Pikneo run, and the reading and
+    step last put into the tracker's rows, so each reading goes in once."""
+
+    def __init__(self, kind: str, tr: TrackedRun, ref):
+        self.kind, self.tr, self.ref, self.last, self.step = kind, tr, ref, None, None
+
+    def take(self, step=None, have=()) -> dict:
+        tr, s = self.tr, self.tr._s
+        if s is None or s.feeds or s.closed or not tr._args["report"]:
+            return {}
+        m = tr.metrics()
+        if not m or s.metrics is self.last or (step is not None and step == self.step):
+            return {}
+        self.last, self.step = s.metrics, step
+        return {k: v for k, v in m.items() if k not in have}
+
+
+def _auto_oops(tr, exc: BaseException, where: str = "autolog") -> None:
+    try:
+        if tr is not None and tr._s is not None:
+            tr._oops(where, exc)
+        elif not _AUTO.get("warned"):
+            _AUTO["warned"] = True
+            warnings.warn(f"pikneo: autolog: {where} ({type(exc).__name__}: {exc}); training "
+                          "carries on", RuntimeWarning, stacklevel=3)
+    except Exception:
+        pass        # even under -W error: never the training's problem
+
+
+def _auto_begin(kind: str, key, ref, label: str, tags, link: str | None):
+    """A tracker run has begun: its own Pikneo run, or the one it joins."""
+    if key in _AUTO_RUNS:       # wandb.init returning the run already going
+        return None
+    kw = dict(_AUTO["kw"])
+    host = _track_last(lambda s: s.auto != kind)
+    if host is not None:
+        tr = TrackedRun(host.label, report=kw.get("report", True))
+        tr._s, tr._linked = host, True
+        if not host.named:
+            host.label, host.named = str(label), True
+            tr.update(label=str(label))
+    else:
+        mine = kw.pop("tags", None)
+        tags = [*([mine] if isinstance(mine, str) else mine or []), *(tags or [])]
+        tags = [t for t in tags if isinstance(t, str) and TAG_OK.fullmatch(t)][:8]
+        tr = TrackedRun(label, tags=tags or None, link=link, **kw)
+        tr._wandb, tr._auto = (ref if kind == "wandb" else None), kind
+        if kind == "mlflow":
+            tr._mlflow_id, tr._pinned = key[1], True
+        tr.start()
+        if tr.id is not None:   # a whole reading for the first row; the next in min_interval
+            tr.refresh()._s.asked = time.monotonic()
+    st = _AUTO_RUNS[key] = _Auto(kind, tr, ref)
+    return st if tr.id is not None and tr._args["report"] else None
+
+
+def _auto_end(key, failed: bool) -> None:
+    st = _AUTO_RUNS.pop(key, None)
+    if st is not None and st.tr._s is not None and st.tr._s.auto == st.kind:
+        st.tr.stop("failed" if failed else "done")
+
+
+def _auto_host(tr: TrackedRun) -> str:
+    """The daemon's machine: its name for a local daemon, else the URL's."""
+    h = urlparse(tr._s.url).hostname or ""
+    return socket.gethostname() if h == "localhost" or is_loopback(h) else h
+
+
+def _auto_patch(owners, name: str, make) -> None:
+    """Wrap owners[0].<name>, and the same function wherever else it is bound."""
+    cur = getattr(owners[0], name)
+    if getattr(cur, "_pikneo", None) is not None:
+        return                  # already wrapped: autolog() twice is once
+    wrapper = functools.wraps(cur)(make(cur))
+    wrapper._pikneo = cur
+    for owner in owners:
+        if getattr(owner, name, None) is cur:
+            setattr(owner, name, wrapper)
+            _AUTO_UNDO.append((owner, name, cur, wrapper))
+
+
+def _auto_wandb(wandb) -> None:
+    Run = wandb.Run
+    if not all(callable(getattr(o, n, None)) for o, n in ((wandb, "init"), (Run, "log"),
+                                                          (Run, "_finish"))):
+        raise RuntimeError("this wandb version has no init, Run.log or Run._finish")
+
+    def init(orig):
+        def wrapper(*args, **kwargs):
+            run = orig(*args, **kwargs)
+            if _AUTO["on"] and run is not None and not getattr(run, "disabled", False):
+                try:
+                    st = _auto_begin("wandb", id(run), run, run.name or run.id, run.tags,
+                                     None if run.offline else run.url)
+                    if st is not None:
+                        run.config.update({"pikneo/run_id": st.tr.id,
+                                           "pikneo/host": _auto_host(st.tr)},
+                                          allow_val_change=True)
+                except Exception as exc:
+                    _auto_oops(_AUTO_RUNS.get(id(run)) and _AUTO_RUNS[id(run)].tr, exc, "W&B")
+            return run
+        return wrapper
+
+    def log(orig):
+        def wrapper(self, data, *args, **kwargs):
+            st = _AUTO_RUNS.get(id(self))
+            if st is not None and isinstance(data, dict):
+                try:
+                    extra = st.take(have=data)
+                    if extra:
+                        data = {**data, **extra}
+                except Exception as exc:
+                    _auto_oops(st.tr, exc, "W&B")
+            return orig(self, data, *args, **kwargs)
+        return wrapper
+
+    def finish(orig):
+        def wrapper(self, *args, **kwargs):
+            if id(self) in _AUTO_RUNS and not getattr(self, "_is_finished", False):
+                try:        # before W&B closes: the summary still has a run to go to
+                    _auto_end(id(self), bool(kwargs.get("exit_code", args[0] if args else None)))
+                except Exception as exc:
+                    _auto_oops(None, exc, "W&B")
+            return orig(self, *args, **kwargs)
+        return wrapper
+
+    _auto_patch([wandb], "init", init)
+    _auto_patch([Run], "log", log)
+    _auto_patch([Run], "_finish", finish)
+
+
+def _auto_mlflow(mlflow) -> None:
+    import inspect
+    fluent = sys.modules.get("mlflow.tracking.fluent")
+    if fluent is None or not all(callable(getattr(mlflow, n, None)) for n in (
+            "start_run", "end_run", "log_metric", "log_metrics", "active_run", "MlflowClient")):
+        raise RuntimeError("this mlflow version has no fluent start_run, end_run or log_metric(s)")
+
+    def target(b: dict):
+        rid = b.get("run_id")
+        if not rid:
+            active = mlflow.active_run()
+            rid = active.info.run_id if active is not None else None
+        return _AUTO_RUNS.get(("mlflow", rid))
+
+    def start_run(orig):
+        def wrapper(*args, **kwargs):
+            try:
+                child = mlflow.active_run() is not None
+            except Exception:
+                child = True
+            run = orig(*args, **kwargs)
+            if _AUTO["on"] and not child:
+                key = ("mlflow", run.info.run_id)
+                try:
+                    st = _auto_begin("mlflow", key, key[1], run.info.run_name or key[1],
+                                     None, _mlflow_link(run))
+                    if st is not None:
+                        client = mlflow.MlflowClient()
+                        client.set_tag(key[1], "pikneo.run_id", str(st.tr.id))
+                        client.set_tag(key[1], "pikneo.host", _auto_host(st.tr))
+                except Exception as exc:
+                    _auto_oops(_AUTO_RUNS.get(key) and _AUTO_RUNS[key].tr, exc, "MLflow")
+            return run
+        return wrapper
+
+    def end_run(orig):
+        def wrapper(*args, **kwargs):
+            if _AUTO_RUNS:
+                try:
+                    active = mlflow.active_run()
+                    status = str(kwargs.get("status", args[0] if args else "FINISHED"))
+                    if active is not None:
+                        _auto_end(("mlflow", active.info.run_id), status in ("FAILED", "KILLED"))
+                except Exception as exc:
+                    _auto_oops(None, exc, "MLflow")
+            return orig(*args, **kwargs)
+        return wrapper
+
+    def log_metrics(orig):
+        sig = inspect.signature(orig)
+
+        def wrapper(*args, **kwargs):
+            if _AUTO_RUNS:
+                try:
+                    b = sig.bind(*args, **kwargs)
+                    st, metrics = target(b.arguments), b.arguments.get("metrics")
+                    if st is not None and isinstance(metrics, dict):
+                        extra = st.take(b.arguments.get("step"), metrics)
+                        if extra:
+                            b.arguments["metrics"] = {**metrics, **extra}
+                            args, kwargs = b.args, b.kwargs
+                except TypeError:
+                    pass        # the caller's own mistake: MLflow says so below
+                except Exception as exc:
+                    _auto_oops(None, exc, "MLflow")
+            return orig(*args, **kwargs)
+        return wrapper
+
+    def log_metric(orig):
+        sig = inspect.signature(orig)
+
+        def wrapper(*args, **kwargs):
+            result = orig(*args, **kwargs)
+            if _AUTO_RUNS:      # a key at a time: the figures once per step, after it
+                try:
+                    b = sig.bind(*args, **kwargs).arguments
+                    st = target(b)
+                    extra = st.take(b.get("step"), {b.get("key")}) if st is not None else None
+                    if extra:
+                        more = {k: b[k] for k in ("timestamp", "synchronous") if b.get(k) is not None}
+                        plain = getattr(mlflow.log_metrics, "_pikneo", mlflow.log_metrics)
+                        plain(extra, step=b.get("step"), run_id=st.ref, **more)
+                except Exception as exc:
+                    _auto_oops(None, exc, "MLflow")
+            return result
+        return wrapper
+
+    owners = [fluent, mlflow]
+    _auto_patch(owners, "start_run", start_run)
+    _auto_patch(owners, "end_run", end_run)
+    _auto_patch([mlflow], "log_metrics", log_metrics)
+    _auto_patch([mlflow], "log_metric", log_metric)
+
+
+def _auto_hook(name: str, module) -> None:
+    try:
+        (_auto_wandb if name == "wandb" else _auto_mlflow)(module)
+    except Exception as exc:
+        _auto_oops(None, exc, f"cannot hook {name}")
+
+
+def _auto_loader(loader, name: str):
+    """The same loader, of a subclass that wraps the tracker once its module has
+    run: isinstance checks and every other method behave as before."""
+    def exec_module(self, module):
+        type(self).__mro__[1].exec_module(self, module)
+        if _AUTO["on"]:
+            _auto_hook(name, module)
+    cls = type(loader)
+    new = object.__new__(type(cls.__name__, (cls,), {"exec_module": exec_module, "_pikneo": name}))
+    new.__dict__.update(loader.__dict__)
+    return new
+
+
+class _AutoFinder:
+    """On sys.meta_path while autolog is on: finds a tracker as the other
+    finders do, and returns their spec with a loader that wraps the tracker
+    once its module has run. It stays after the first import, because
+    importlib.reload finds the spec again and runs the module again, which
+    puts its original functions back; for any other name it returns at once."""
+
+    @classmethod
+    def find_spec(cls, name, path=None, target=None):
+        if name not in _AUTO_WANT:
+            return None
+        for finder in sys.meta_path:
+            find = getattr(finder, "find_spec", None)
+            spec = find(name, path, target) if find is not None and finder is not cls else None
+            if spec is not None:
+                try:
+                    if spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                        spec.loader = _auto_loader(spec.loader, name)
+                except Exception as exc:     # the import goes ahead, unwrapped
+                    _auto_oops(None, exc, f"cannot hook {name}")
+                return spec
+        return None
+
+
+def autolog(*, wandb: bool = True, mlflow: bool = True, disable: bool = False,
+            **track_kwargs) -> None:
+    """Make every W&B and MLflow run a tracked run, with no other change to the
+    training code: its name, tags and page, its outcome, and the live figures
+    in its rows at the training's own steps. Call it once, before or after
+    importing the tracker; runs begun before the call are left alone.
+    `track_kwargs` (url, token, timeout, tags, report, min_interval) go to each
+    run. `disable=True` puts the trackers' functions back as they were. Never
+    raises (but for an unknown argument); see docs/tracking.md."""
+    unknown = set(track_kwargs) - {"url", "token", "timeout", "tags", "report", "min_interval"}
+    if unknown:
+        raise TypeError(f"autolog() got an unexpected keyword argument {sorted(unknown)[0]!r}")
+    try:
+        if disable:
+            _AUTO["on"] = False
+            _AUTO_WANT.clear()
+            for key in list(_AUTO_RUNS):
+                _auto_end(key, False)
+            while _AUTO_UNDO:
+                owner, name, orig, wrapper = _AUTO_UNDO.pop()
+                if getattr(owner, name, None) is wrapper:
+                    setattr(owner, name, orig)
+            wb = sys.modules.get("wandb")       # wandb.log, bound to the wrapper at init
+            if getattr(getattr(wb, "log", None), "__func__", None) is not None and \
+                    getattr(wb.log.__func__, "_pikneo", None) is not None:
+                wb.log = getattr(wb.log.__self__, "log")
+            if _AutoFinder in sys.meta_path:
+                sys.meta_path.remove(_AutoFinder)
+            return
+        _AUTO.update(on=True, kw=dict(track_kwargs))
+        for name, want in (("wandb", wandb), ("mlflow", mlflow)):
+            if want:
+                _AUTO_WANT.add(name)
+                if sys.modules.get(name) is not None:
+                    _auto_hook(name, sys.modules[name])
+        if _AUTO_WANT and _AutoFinder not in sys.meta_path:
+            sys.meta_path.insert(0, _AutoFinder)
+    except Exception as exc:
+        _auto_oops(None, exc)
 
 
 # --------------------------------------------------------------------------- main

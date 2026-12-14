@@ -105,6 +105,22 @@ still change shape between minor versions.
   metrics plus a `pikneo.run_id` tag). It never logs to a tracker from its
   background thread, which in W&B would make the training's own stepped logs be
   dropped. `report=False` turns this off.
+- **`pikneo.autolog()`**: one line, before or after importing the tracker, and
+  every W&B or MLflow run is a tracked run, with the tracker run's name, W&B
+  tags, link and outcome (`failed` on a non-zero `exit_code`, an exception in
+  the `with` block, or MLflow `FAILED`/`KILLED`). The live figures are added
+  to the training's own log calls, at its own steps, when a new reading has
+  arrived: once per row with W&B's `commit=False`, once per step with MLflow's
+  `log_metric`, never replacing a key the training passed. The Pikneo run id
+  and host go into the W&B config or MLflow tags; the summary goes in as with
+  `track()`. It wraps `wandb.init`, `Run.log`, `Run._finish`,
+  `mlflow.start_run`/`end_run`/`log_metric`/`log_metrics` (a tracker imported
+  later through an import hook, which also survives `importlib.reload`), and
+  `autolog(disable=True)` puts them back exactly. One Pikneo run per tracker
+  run: a tracker run inside a `track()` or callback run joins it, a `track()`
+  or callback inside a tracker run takes over autolog's run, and with a
+  callback only the callback logs the figures. Nested MLflow runs, W&B disabled
+  mode and forked children add nothing.
 - **`run.log_to(writer, step)`** logs the live figures to a TensorBoard-style
   writer, or to a function `fn(metrics, step)`.
 - **Framework callbacks**: `pikneo.lightning_callback()` (live figures through

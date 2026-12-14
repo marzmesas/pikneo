@@ -9,6 +9,7 @@ Weights & Biases, MLflow, TensorBoard, or whatever the training already logs to.
 - [Tracked and detected runs](#tracked-and-detected-runs)
 - [Installing the module where the training runs](#installing-the-module-where-the-training-runs)
 - [The plain API](#the-plain-api)
+- [Automatic: `pikneo.autolog()`](#automatic-pikneoautolog)
 - [Weights & Biases](#weights--biases)
 - [MLflow](#mlflow)
 - [TensorBoard](#tensorboard)
@@ -107,7 +108,94 @@ carries on, the figures are simply missing, and Python shows one
 `RuntimeWarning`. `run.measured` says whether the daemon answered at all,
 `run.error` holds the last failure and `run.note` any caveat on the figures.
 
+## Automatic: `pikneo.autolog()`
+
+For code that already logs to Weights & Biases or MLflow, this is the
+recommended way: one line, and nothing else in the training changes.
+
+```python
+import pikneo
+pikneo.autolog()
+
+import wandb
+wandb.init(project="resnet")
+for step in range(n):
+    wandb.log({"loss": loss}, step=step)
+wandb.finish()
+```
+
+The same holds for MLflow: `mlflow.start_run()` (or `with mlflow.start_run():`),
+`mlflow.log_metric(...)` / `mlflow.log_metrics(...)`, `mlflow.end_run()`.
+`autolog()` may be called before or after the tracker is imported; it never
+imports a tracker itself.
+
+What it does, for every tracker run begun after the call:
+
+- **One tracked run per tracker run**, with the tracker run's name as the label,
+  its W&B tags (those that are valid Pikneo tags) plus any `tags=` given to
+  `autolog()`, and its page as the link (none for offline W&B runs or a local
+  MLflow store). MLflow's key/value tags are not copied: Pikneo tags are bare
+  words. A nested MLflow run is part of its top-level run and gets no run of
+  its own.
+- **Its outcome becomes the status.** W&B: `finish()` or the `with` block ending
+  normally is `done`; an exception in the `with` block or `finish(exit_code=n)`
+  with `n` other than 0 is `failed`. MLflow: `end_run("FAILED")` or
+  `end_run("KILLED")`, or an exception in the `with` block, is `failed`.
+- **The live figures in the training's own rows.** When the training logs, the
+  latest `run.metrics()` figures (including `pikneo/elapsed_s`, which can be
+  picked as the x-axis in W&B's charts) are added to that same call, in the
+  same thread, at the training's own step. Only when a new reading has arrived
+  since they were last added, so at most about every 10 s, and once per row:
+  a row built from several `commit=False` calls gets them once, and with
+  MLflow's `log_metric` called once per key and step they go in once per step,
+  with that step and timestamp. A key the training passed itself is never
+  replaced. W&B's step metric is left alone.
+- **Where to find the run.** At the start, `pikneo/run_id` and `pikneo/host`
+  are added to the W&B run's config, or as the tags `pikneo.run_id` and
+  `pikneo.host` to the MLflow run.
+- **The summary at the end**, as with `pikneo.track()`: `pikneo/final/*` in the
+  W&B summary or as MLflow metrics.
+
+**With `pikneo.track()` or a framework callback.** There is never more than one
+Pikneo run for the same work. A tracker run that begins while a
+`pikneo.track()` run or a callback's run is open joins that run (it takes the
+tracker run's name if `track()` was given none). A `pikneo.track()` or callback
+run started inside a tracker run takes over the run `autolog()` opened for it:
+its label if it has one, its tags added, and its end. When a framework callback
+(`hf_callback`, `lightning_callback`, `keras_callback`) owns the run, the
+callback logs the live figures and `autolog()` adds none, so they are never in a
+row twice.
+
+**How it works, and how to turn it off.** It wraps a few of the tracker's own
+functions: `wandb.init`, `wandb.Run.log` (which `wandb.log` is bound to once a
+run begins) and `wandb.Run._finish` (where every way of ending a W&B run ends
+up); `mlflow.start_run`, `mlflow.end_run`, `mlflow.log_metric` and
+`mlflow.log_metrics`. A tracker imported after the call is wrapped as soon as
+its import completes, through an import hook that stays installed so that
+`importlib.reload` is wrapped again. Each wrapper calls the original with the
+same arguments (plus the figures, in a log call) and returns its result or
+raises its exception unchanged; anything that goes wrong in the wrapper itself
+is kept in `run.error` and warned about once. `pikneo.autolog(disable=True)`
+puts the original functions back, exactly, and closes the runs it opened.
+
+`autolog(url=..., token=..., timeout=..., tags=..., report=..., min_interval=...)`
+passes these to every run. `report=False` keeps the runs but writes nothing
+into the tracker: no figures, config, tags or summary.
+
+What it does not do:
+
+- Runs already going when `autolog()` is called are left alone.
+- MLflow runs created through `MlflowClient` directly (as Lightning's
+  `MLFlowLogger` does) are not seen; use `lightning_callback()` there.
+- With `WANDB_MODE=disabled` nothing happens at all. If the daemon cannot be
+  reached, the tracker data is exactly what it would be without Pikneo, and one
+  warning says so.
+- In a forked child (a DataLoader worker) the wrappers do nothing.
+
 ## Weights & Biases
+
+With W&B, [`pikneo.autolog()`](#automatic-pikneoautolog) is the simplest way.
+The explicit alternative:
 
 ```python
 import torch
@@ -146,6 +234,9 @@ without a step advances W&B's step counter, after which the training code's own
 `pikneo.track(..., report=False)` turns both off.
 
 ## MLflow
+
+With MLflow, [`pikneo.autolog()`](#automatic-pikneoautolog) is the simplest
+way. The explicit alternative:
 
 ```python
 import mlflow
@@ -433,5 +524,6 @@ closed as `lost` at its last heartbeat.
   small job running next to a big one is booked half of the machine.
 - **No figures for a machine that is not running the daemon.**
 - **No logging to a tracker on its own while training.** Live values reach a
-  tracker through your own log calls or a framework callback; Pikneo writes
-  only the final summary itself.
+  tracker through your own log calls (added to them by `autolog()`, or merged
+  in by hand) or a framework callback; Pikneo writes only the final summary,
+  and with `autolog()` its run id and host, itself.

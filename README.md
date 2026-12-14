@@ -494,6 +494,21 @@ remote; over `--host` the requests go to the server's loopback.
 
 ### From your training code
 
+With Weights & Biases or MLflow, one added line is enough:
+
+```python
+import pikneo
+pikneo.autolog()      # every W&B / MLflow run becomes a tracked run
+
+import wandb
+wandb.init(project="resnet")
+for step in range(n):
+    wandb.log({"loss": loss}, step=step)     # pikneo/* figures added to these rows
+wandb.finish()
+```
+
+Without a tracker, or to choose the run's bounds yourself:
+
 ```python
 import pikneo
 
@@ -513,7 +528,8 @@ missing, and you get one warning. In a training environment of its own,
 
 | With | One line | What it records |
 |---|---|---|
-| W&B, MLflow | `pikneo.track()` while their run is active | link to the run's page; final figures in its summary / metrics |
+| W&B, MLflow | `pikneo.autolog()` | a tracked run per tracker run, with its name, tags, link and outcome; live figures in its rows at its steps; run id in its config / tags; final figures in its summary / metrics |
+| W&B, MLflow, by hand | `pikneo.track()` while their run is active | link to the run's page; final figures in its summary / metrics |
 | TensorBoard | `run.log_to(writer, step)` | the live figures, as scalars |
 | PyTorch Lightning | `callbacks=[pikneo.lightning_callback()]` | live figures in every logger, at Lightning's step; summary at the end |
 | Hugging Face Trainer | `callbacks=[pikneo.hf_callback()]` | live figures and summary to the `tensorboard`, `wandb` and `mlflow` targets at `global_step` |
