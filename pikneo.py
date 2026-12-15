@@ -8409,9 +8409,9 @@ def _tracker_link() -> str | None:
     return _mlflow_link(_mlflow_run())
 
 
-def _mlflow_link(active) -> str | None:
+def _mlflow_link(active, uri=None) -> str | None:
     if active is not None:
-        p = urlparse(str(sys.modules["mlflow"].get_tracking_uri()))
+        p = urlparse(str(uri or sys.modules["mlflow"].get_tracking_uri()))
         if p.scheme in ("http", "https") and p.hostname:   # a file: store has no page
             host = p.netloc.rpartition("@")[2]               # never the credentials
             return (f"{p.scheme}://{host}{p.path.rstrip('/')}/#/experiments/"
@@ -8465,6 +8465,7 @@ class TrackedRun:
         self._linked = bool(link)       # a link given, or one picked up: never looked for again
         self._mlflow_id = None          # the MLflow run seen, for the summary at stop
         self._pinned = False            # autolog's: that MLflow run, whatever is active later
+        self._mlflow_client = None      # autolog's: the client that made it (its own store)
         self._wandb = None              # autolog's: this W&B run, not whichever is global
         self._auto = None               # autolog's: its tracker; never takes over another run
         argv = getattr(sys, "argv", None) or [""]
@@ -8605,9 +8606,17 @@ class TrackedRun:
         mlflow = sys.modules.get("mlflow")
         if mlflow is not None and self._mlflow_id:
             try:
-                mlflow.log_metrics({k: float(v) for k, v in data.items()
-                                    if not k.endswith("run_id")}, run_id=self._mlflow_id)
-                mlflow.MlflowClient().set_tag(self._mlflow_id, "pikneo.run_id", str(self.id))
+                final = {k: float(v) for k, v in data.items() if not k.endswith("run_id")}
+                client = self._mlflow_client    # autolog's: the store that run is in
+                if client is None:
+                    mlflow.log_metrics(final, run_id=self._mlflow_id)
+                    client = mlflow.MlflowClient()
+                else:
+                    from mlflow.entities import Metric
+                    ts = int(time.time() * 1000)
+                    client.log_batch(self._mlflow_id,
+                                     metrics=[Metric(k, v, ts, 0) for k, v in final.items()])
+                client.set_tag(self._mlflow_id, "pikneo.run_id", str(self.id))
             except Exception as exc:
                 self._oops("MLflow", exc)
 
@@ -8988,11 +8997,12 @@ def keras_callback(label: str | None = None, **track_kwargs):
 #   call is seen once; `Run._finish`, where `finish()`, `wandb.finish()`,
 #   `__exit__` (exit_code 1 on an exception) and reinit all end up. NoopRun
 #   (mode disabled) overrides log and _finish, so it never reaches these.
-# - mlflow: `start_run` and `end_run` in mlflow.tracking.fluent as well as in
-#   mlflow, because ActiveRun.__exit__ and the exit hook call the module's own
-#   end_run; `log_metric(s)` only as the training code reaches them. The active
-#   run is per thread, which is the thread a wrapper runs in. A nested run is
-#   part of its top-level run: one run of the machine's energy, not two.
+# - mlflow: MlflowClient's `create_run`, `set_terminated`, `log_batch` and
+#   `log_metric`, the layer under mlflow.start_run, end_run (ActiveRun.__exit__,
+#   the exit hook) and log_metric(s), and the one framework loggers such as
+#   Lightning's MLFlowLogger call directly. Each call names its run, so no
+#   thread's active run is guessed at. A run created with a parent tag (nested)
+#   is part of its top-level run: one run of the machine's energy, not two.
 #
 # One Pikneo run per tracker run, never two: a tracker run that begins while a
 # track() or callback run is open (or autolog's run of the other tracker)
@@ -9140,96 +9150,103 @@ def _auto_wandb(wandb) -> None:
 
 def _auto_mlflow(mlflow) -> None:
     import inspect
-    fluent = sys.modules.get("mlflow.tracking.fluent")
-    if fluent is None or not all(callable(getattr(mlflow, n, None)) for n in (
-            "start_run", "end_run", "log_metric", "log_metrics", "active_run", "MlflowClient")):
-        raise RuntimeError("this mlflow version has no fluent start_run, end_run or log_metric(s)")
+    Client = getattr(mlflow, "MlflowClient", None)
+    if not isinstance(Client, type) or not all(callable(getattr(Client, n, None)) for n in (
+            "create_run", "set_terminated", "log_batch", "log_metric", "set_tag")):
+        raise RuntimeError("this mlflow version has no MlflowClient.create_run, "
+                           "set_terminated, log_batch or log_metric")
 
-    def target(b: dict):
-        rid = b.get("run_id")
-        if not rid:
-            active = mlflow.active_run()
-            rid = active.info.run_id if active is not None else None
-        return _AUTO_RUNS.get(("mlflow", rid))
+    def create_run(orig):
+        sig = inspect.signature(orig)
 
-    def start_run(orig):
-        def wrapper(*args, **kwargs):
-            try:
-                child = mlflow.active_run() is not None
-            except Exception:
-                child = True
-            run = orig(*args, **kwargs)
-            if _AUTO["on"] and not child:
-                key = ("mlflow", run.info.run_id)
+        def wrapper(self, *args, **kwargs):
+            run = orig(self, *args, **kwargs)
+            if _AUTO["on"]:
+                key = None
                 try:
-                    st = _auto_begin("mlflow", key, key[1], run.info.run_name or key[1],
-                                     None, _mlflow_link(run))
-                    if st is not None:
-                        client = mlflow.MlflowClient()
-                        client.set_tag(key[1], "pikneo.run_id", str(st.tr.id))
-                        client.set_tag(key[1], "pikneo.host", _auto_host(st.tr))
+                    tags = sig.bind(self, *args, **kwargs).arguments.get("tags") or {}
+                    if "mlflow.parentRunId" not in tags:    # a nested run is its parent's
+                        key = ("mlflow", run.info.run_id)
+                        uri = getattr(self, "tracking_uri", None)
+                        st = _auto_begin("mlflow", key, key[1], run.info.run_name or key[1],
+                                         None, _mlflow_link(run, uri))
+                        if st is not None:
+                            st.tr._mlflow_client = self
+                            self.set_tag(key[1], "pikneo.run_id", str(st.tr.id))
+                            self.set_tag(key[1], "pikneo.host", _auto_host(st.tr))
                 except Exception as exc:
                     _auto_oops(_AUTO_RUNS.get(key) and _AUTO_RUNS[key].tr, exc, "MLflow")
             return run
         return wrapper
 
-    def end_run(orig):
-        def wrapper(*args, **kwargs):
-            if _AUTO_RUNS:
-                try:
-                    active = mlflow.active_run()
-                    status = str(kwargs.get("status", args[0] if args else "FINISHED"))
-                    if active is not None:
-                        _auto_end(("mlflow", active.info.run_id), status in ("FAILED", "KILLED"))
-                except Exception as exc:
-                    _auto_oops(None, exc, "MLflow")
-            return orig(*args, **kwargs)
-        return wrapper
-
-    def log_metrics(orig):
+    def set_terminated(orig):
         sig = inspect.signature(orig)
 
-        def wrapper(*args, **kwargs):
+        def wrapper(self, *args, **kwargs):
             if _AUTO_RUNS:
-                try:
-                    b = sig.bind(*args, **kwargs)
-                    st, metrics = target(b.arguments), b.arguments.get("metrics")
-                    if st is not None and isinstance(metrics, dict):
-                        extra = st.take(b.arguments.get("step"), metrics)
-                        if extra:
-                            b.arguments["metrics"] = {**metrics, **extra}
-                            args, kwargs = b.args, b.kwargs
+                try:            # before MLflow closes: the summary still has a run to go to
+                    b = sig.bind(self, *args, **kwargs).arguments
+                    _auto_end(("mlflow", b.get("run_id")),
+                              str(b.get("status")) in ("FAILED", "KILLED"))
                 except TypeError:
                     pass        # the caller's own mistake: MLflow says so below
                 except Exception as exc:
                     _auto_oops(None, exc, "MLflow")
-            return orig(*args, **kwargs)
+            return orig(self, *args, **kwargs)
+        return wrapper
+
+    def log_batch(orig):
+        sig = inspect.signature(orig)
+
+        def wrapper(self, *args, **kwargs):
+            if _AUTO_RUNS:
+                try:
+                    b = sig.bind(self, *args, **kwargs)
+                    st = _AUTO_RUNS.get(("mlflow", b.arguments.get("run_id")))
+                    if st is not None and b.arguments.get("metrics"):
+                        metrics = list(b.arguments["metrics"])
+                        first = metrics[0]
+                        extra = st.take(first.step, {m.key for m in metrics})
+                        if extra:
+                            from mlflow.entities import Metric
+                            b.arguments["metrics"] = metrics + [
+                                Metric(k, float(v), first.timestamp, first.step)
+                                for k, v in extra.items()]
+                            args, kwargs = b.args[1:], b.kwargs
+                except TypeError:
+                    pass
+                except Exception as exc:
+                    _auto_oops(None, exc, "MLflow")
+            return orig(self, *args, **kwargs)
         return wrapper
 
     def log_metric(orig):
         sig = inspect.signature(orig)
 
-        def wrapper(*args, **kwargs):
-            result = orig(*args, **kwargs)
+        def wrapper(self, *args, **kwargs):
+            result = orig(self, *args, **kwargs)
             if _AUTO_RUNS:      # a key at a time: the figures once per step, after it
                 try:
-                    b = sig.bind(*args, **kwargs).arguments
-                    st = target(b)
+                    b = sig.bind(self, *args, **kwargs).arguments
+                    st = _AUTO_RUNS.get(("mlflow", b.get("run_id")))
                     extra = st.take(b.get("step"), {b.get("key")}) if st is not None else None
                     if extra:
-                        more = {k: b[k] for k in ("timestamp", "synchronous") if b.get(k) is not None}
-                        plain = getattr(mlflow.log_metrics, "_pikneo", mlflow.log_metrics)
-                        plain(extra, step=b.get("step"), run_id=st.ref, **more)
+                        from mlflow.entities import Metric
+                        ts, step = b.get("timestamp") or int(time.time() * 1000), b.get("step") or 0
+                        more = {"synchronous": b["synchronous"]} if b.get("synchronous") is not None else {}
+                        self.log_batch(st.ref, metrics=[Metric(k, float(v), ts, step)
+                                                        for k, v in extra.items()], **more)
                 except Exception as exc:
                     _auto_oops(None, exc, "MLflow")
             return result
         return wrapper
 
-    owners = [fluent, mlflow]
-    _auto_patch(owners, "start_run", start_run)
-    _auto_patch(owners, "end_run", end_run)
-    _auto_patch([mlflow], "log_metrics", log_metrics)
-    _auto_patch([mlflow], "log_metric", log_metric)
+    # MLflow's own start_run, end_run, log_metric(s) and ActiveRun.__exit__ go
+    # through these too, as does any framework's logger holding a client.
+    _auto_patch([Client], "create_run", create_run)
+    _auto_patch([Client], "set_terminated", set_terminated)
+    _auto_patch([Client], "log_batch", log_batch)
+    _auto_patch([Client], "log_metric", log_metric)
 
 
 def _auto_hook(name: str, module) -> None:

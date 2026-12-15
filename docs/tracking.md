@@ -169,8 +169,11 @@ row twice.
 **How it works, and how to turn it off.** It wraps a few of the tracker's own
 functions: `wandb.init`, `wandb.Run.log` (which `wandb.log` is bound to once a
 run begins) and `wandb.Run._finish` (where every way of ending a W&B run ends
-up); `mlflow.start_run`, `mlflow.end_run`, `mlflow.log_metric` and
-`mlflow.log_metrics`. A tracker imported after the call is wrapped as soon as
+up); and for MLflow, `MlflowClient.create_run`, `set_terminated`, `log_batch`
+and `log_metric`, which `mlflow.start_run`, `end_run`, `log_metric(s)` go
+through, as do framework loggers that hold a client of their own, such as
+Lightning's `MLFlowLogger` (its run, figures and summary stay in the logger's
+own tracking store). A tracker imported after the call is wrapped as soon as
 its import completes, through an import hook that stays installed so that
 `importlib.reload` is wrapped again. Each wrapper calls the original with the
 same arguments (plus the figures, in a log call) and returns its result or
@@ -185,8 +188,8 @@ into the tracker: no figures, config, tags or summary.
 What it does not do:
 
 - Runs already going when `autolog()` is called are left alone.
-- MLflow runs created through `MlflowClient` directly (as Lightning's
-  `MLFlowLogger` does) are not seen; use `lightning_callback()` there.
+- An MLflow run resumed with `mlflow.start_run(run_id=...)` is not created
+  again, so it is not tracked; wrap that work in `pikneo.track()`.
 - With `WANDB_MODE=disabled` nothing happens at all. If the daemon cannot be
   reached, the tracker data is exactly what it would be without Pikneo, and one
   warning says so.

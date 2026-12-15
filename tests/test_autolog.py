@@ -131,17 +131,42 @@ def _runs():
 def active_run():
     return _runs()[-1] if _runs() else None
 
+class Metric:
+    def __init__(self, key, value, timestamp, step, model_id=None, dataset_name=None,
+                 dataset_digest=None, run_id=None):
+        self.key, self.value, self.timestamp, self.step = key, value, timestamp, step
+
+class MlflowClient:
+    """As in mlflow: the fluent functions below go through it."""
+    def __init__(self, tracking_uri=None):
+        self.tracking_uri = tracking_uri or get_tracking_uri()
+    def create_run(self, experiment_id, start_time=None, tags=None, run_name=None):
+        _count[0] += 1
+        return ActiveRun("r%d" % _count[0], run_name or "run-%d" % _count[0])
+    def set_terminated(self, run_id, status=None, end_time=None):
+        ENDED.append((run_id, status or "FINISHED"))
+    def log_batch(self, run_id, metrics=(), params=(), tags=(), synchronous=None):
+        for m in metrics:
+            METRICS.append((run_id, m.key, m.value, m.step, m.timestamp))
+    def log_metric(self, run_id, key, value, timestamp=None, step=None, synchronous=None,
+                   dataset_name=None, dataset_digest=None, model_id=None):
+        METRICS.append((run_id, key, value, step, timestamp))
+    def set_tag(self, run_id, key, value):
+        TAGS.append((run_id, key, value))
+
 def start_run(run_id=None, experiment_id=None, run_name=None, nested=False, tags=None):
     if _runs() and not nested:
         raise Exception("Run is already active")
-    _count[0] += 1
-    run = ActiveRun(run_id or "r%d" % _count[0], run_name or "run-%d" % _count[0])
+    tags = dict(tags or {})
+    if nested and _runs():
+        tags["mlflow.parentRunId"] = _runs()[-1].info.run_id
+    run = MlflowClient().create_run("0", tags=tags, run_name=run_name)
     _runs().append(run)
     return run
 
 def end_run(status="FINISHED"):
     if _runs():
-        ENDED.append((_runs().pop().info.run_id, status))
+        MlflowClient().set_terminated(_runs().pop().info.run_id, status)
 
 def _target(run_id):
     if run_id:
@@ -151,16 +176,12 @@ def _target(run_id):
     return _runs()[-1].info.run_id
 
 def log_metric(key, value, step=None, synchronous=None, timestamp=None, run_id=None):
-    METRICS.append((_target(run_id), key, value, step, timestamp))
+    MlflowClient().log_metric(_target(run_id), key, value, timestamp, step, synchronous)
 
 def log_metrics(metrics, step=None, synchronous=None, run_id=None, timestamp=None):
-    rid = _target(run_id)
-    for key, value in metrics.items():
-        METRICS.append((rid, key, value, step, timestamp))
-
-class MlflowClient:
-    def set_tag(self, run_id, key, value):
-        TAGS.append((run_id, key, value))
+    ts = timestamp
+    MlflowClient().log_batch(_target(run_id), [Metric(k, v, ts, step or 0)
+                                               for k, v in metrics.items()], synchronous=synchronous)
 
 def get_tracking_uri():
     return "file:/tmp/mlruns"
@@ -184,7 +205,8 @@ class AutologCase(ServerCase):
         base = Path(tmp.name)
         for path, text in (("wandb/__init__.py", FAKE_WANDB), ("mlflow/__init__.py", FAKE_MLFLOW),
                            ("mlflow/tracking/__init__.py", ""),
-                           ("mlflow/tracking/fluent.py", FAKE_FLUENT)):
+                           ("mlflow/tracking/fluent.py", FAKE_FLUENT),
+                           ("mlflow/entities/__init__.py", "from mlflow.tracking.fluent import Metric\n")):
             (base / path).parent.mkdir(parents=True, exist_ok=True)
             (base / path).write_text(textwrap.dedent(text))
         sys.path.insert(0, str(base))
@@ -371,12 +393,35 @@ class MlflowTests(AutologCase):
         self.assertIn((rid, "pikneo/power_w", -1.0, 7, None), got)    # the caller's value kept
         self.assertTrue(all(m[4] == 1234 for m in got if m[1] == "pikneo/energy_kwh" and m[3] == 1))
         self.assertEqual([m[1] for m in self.metrics(child.info.run_id)], ["c"])
-        self.assertIn("pikneo/final/energy_kwh", {m[1] for m in got if m[3] is None})
+        self.assertIn("pikneo/final/energy_kwh", {m[1] for m in got if m[3] == 0})
         (row,) = self.runs("ml-a")
         self.assertEqual(row["status"], "done")
         self.assertIn((rid, "pikneo.run_id", str(row["id"])), fluent.TAGS)
         self.assertIn("pikneo.host", {k for r, k, _ in fluent.TAGS if r == rid})
         self.assertEqual(self.runs("child"), [])
+
+    def test_a_logger_holding_its_own_client_like_lightnings(self):
+        """Lightning's MLFlowLogger: create_run, log_batch and set_terminated on
+        a client with its own tracking URI, never mlflow.start_run."""
+        self.autolog()
+        import mlflow
+        from mlflow.entities import Metric
+        from mlflow.tracking import fluent
+        client = mlflow.MlflowClient("http://user:pw@mlflow.example:5000")
+        run = client.create_run("0", tags={"mlflow.runName": "pl-ml"}, run_name="pl-ml")
+        rid = run.info.run_id
+        client.log_batch(rid, metrics=[Metric("loss", 1.0, 5, 3)])
+        client.log_batch(rid, params=["p"])                 # no metrics: left as it is
+        client.set_terminated(rid, "FAILED")
+        got = self.metrics(rid)
+        self.assertIn((rid, "loss", 1.0, 3, 5), got)
+        self.assertIn((rid, "pikneo/energy_kwh", 3, 5), [(r, k, s, t) for r, k, _, s, t in got])
+        self.assertIn("pikneo/final/energy_kwh", {m[1] for m in got})
+        (row,) = self.runs("pl-ml")
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["link"], f"http://mlflow.example:5000/#/experiments/0/runs/{rid}")
+        self.assertIn((rid, "pikneo.run_id", str(row["id"])), fluent.TAGS)
+        self.assertEqual(fluent.ENDED[-1], (rid, "FAILED"))
 
     def test_failed_killed_and_the_context_manager(self):
         import mlflow
@@ -524,17 +569,20 @@ class HookTests(AutologCase):
         import mlflow
         from mlflow.tracking import fluent
         import wandb
-        before = (wandb.init, wandb.Run.log, wandb.Run._finish, mlflow.start_run, fluent.start_run,
-                  mlflow.end_run, fluent.end_run, mlflow.log_metric, mlflow.log_metrics)
+        C = mlflow.MlflowClient
+        names = ("create_run", "set_terminated", "log_batch", "log_metric")
+        before = (wandb.init, wandb.Run.log, wandb.Run._finish, *(C.__dict__[n] for n in names),
+                  mlflow.start_run, fluent.end_run)
         self.autolog()
         self.autolog()
-        self.assertEqual(len(pikneo._AUTO_UNDO), 9)
-        self.assertIs(mlflow.start_run, fluent.start_run)
-        self.assertIs(mlflow.start_run._pikneo, before[3])
+        self.assertEqual(len(pikneo._AUTO_UNDO), 7)
+        self.assertIs(fluent.MlflowClient, C)
+        self.assertIs(C.create_run._pikneo, before[3])
+        self.assertIs(mlflow.start_run, before[7])          # the fluent layer is left alone
         run = wandb.init(name="w-disable")
         self.autolog(disable=True)
-        after = (wandb.init, wandb.Run.log, wandb.Run._finish, mlflow.start_run, fluent.start_run,
-                 mlflow.end_run, fluent.end_run, mlflow.log_metric, mlflow.log_metrics)
+        after = (wandb.init, wandb.Run.log, wandb.Run._finish, *(C.__dict__[n] for n in names),
+                 mlflow.start_run, fluent.end_run)
         self.assertTrue(all(a is b for a, b in zip(before, after)))
         self.assertIs(wandb.log.__func__, before[1])
         self.assertNotIn(pikneo._AutoFinder, sys.meta_path)
@@ -547,7 +595,7 @@ class HookTests(AutologCase):
         self.autolog()
         import mlflow.tracking.fluent  # noqa: F401  (a submodule first)
         import mlflow
-        self.assertTrue(hasattr(mlflow.start_run, "_pikneo"))
+        self.assertTrue(hasattr(mlflow.MlflowClient.create_run, "_pikneo"))
         import wandb
         self.assertTrue(hasattr(wandb.init, "_pikneo"))
         importlib.reload(wandb)

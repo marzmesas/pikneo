@@ -113,8 +113,10 @@ still change shape between minor versions.
   arrived: once per row with W&B's `commit=False`, once per step with MLflow's
   `log_metric`, never replacing a key the training passed. The Pikneo run id
   and host go into the W&B config or MLflow tags; the summary goes in as with
-  `track()`. It wraps `wandb.init`, `Run.log`, `Run._finish`,
-  `mlflow.start_run`/`end_run`/`log_metric`/`log_metrics` (a tracker imported
+  `track()`. It wraps `wandb.init`, `Run.log`, `Run._finish`, and MLflow's
+  `MlflowClient.create_run`/`set_terminated`/`log_batch`/`log_metric`, under
+  both `mlflow.start_run` and loggers holding their own client such as
+  Lightning's `MLFlowLogger` (a tracker imported
   later through an import hook, which also survives `importlib.reload`), and
   `autolog(disable=True)` puts them back exactly. One Pikneo run per tracker
   run: a tracker run inside a `track()` or callback run joins it, a `track()`
