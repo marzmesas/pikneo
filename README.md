@@ -738,6 +738,26 @@ as unreachable with its last figures and how long ago they were read. Costs and
 the cost total are only summed when every reachable machine uses the same
 currency symbol; otherwise they show as unknown rather than a wrong sum.
 
+A peer's own dashboard can also be read through this machine:
+`GET /api/peers/<name>/<endpoint>` fetches one of the peer's read-only routes
+(`now`, `history`, `runs`, `runs/summary`, `prices`, `prices/plan`, `settings`,
+`processes`) with the peer's token, so a browser holds only this machine's key.
+It is read-only: nothing else on the peer can be reached, secret settings come
+back blank, and the peer's key needs only read scope. A peer that does not
+answer, or answers with anything but JSON, gives a 502 naming it as unreachable.
+
+With two or more machines listed, the dashboard's title becomes a menu: All
+machines, this machine, then each peer. The choice is kept in the address
+(`#machine=nas`, `#machine=all`), so reload and the back button keep it, and an
+unknown name shows this machine. Choosing a peer shows that peer's whole
+dashboard, read through this machine and read-only: settings, run editing,
+stopping processes, power off, the pairing link and CSV downloads are hidden,
+and a note links to the peer's own page when its `url` is known. All machines
+shows the combined power, cost per hour, today and month, the per-machine table
+and a stacked chart of power per machine for the chosen range. A machine whose
+history cannot be read is left out of the chart and named, never drawn as zero,
+and costs are not added across currencies.
+
 ## Remote access
 
 The installer already sets a token and listens on every interface, so the URL

@@ -39,6 +39,7 @@
     --gpu: #10a973;
     --cpu: #1479c4;
     --rest: #5e776c;
+    --m0: #1479c4; --m1: #10a973; --m2: #c47a00; --m3: #8a4fc4; --m4: #c8500c; --m5: #5e776c;   /* one per machine */
     --money: #a36200;
     --money-big: #c47a00;   /* large figures only: 3:1 is enough at that size */
     --money-wash: #fff3cf;
@@ -70,6 +71,7 @@
       --rule: #213129; --rule-strong: #30463c;
       --ink: #e7f2ed; --ink-2: #aac0b6; --ink-3: #849a90; --track: #1c2c26;
       --power: #4eeaac; --gpu: #4eeaac; --cpu: #56b9ff; --rest: #86a497;
+      --m0: #56b9ff; --m1: #4eeaac; --m2: #ffbb1c; --m3: #b48cff; --m4: #ff7d45; --m5: #86a497;
       --money: #ffbb1c; --money-big: #ffbb1c; --money-wash: #241d08; --money-rule: #7a6212;
       --warn: #ff7d45; --crit: #ff5c5c; --on-chip: #0b1310; --needle: #e7f2ed; --shadow: none;
     }
@@ -80,6 +82,7 @@
     --rule: #213129; --rule-strong: #30463c;
     --ink: #e7f2ed; --ink-2: #aac0b6; --ink-3: #849a90; --track: #1c2c26;
     --power: #4eeaac; --gpu: #4eeaac; --cpu: #56b9ff; --rest: #86a497;
+      --m0: #56b9ff; --m1: #4eeaac; --m2: #ffbb1c; --m3: #b48cff; --m4: #ff7d45; --m5: #86a497;
     --money: #ffbb1c; --money-big: #ffbb1c; --money-wash: #241d08; --money-rule: #7a6212;
     --warn: #ff7d45; --crit: #ff5c5c; --on-chip: #0b1310; --needle: #e7f2ed; --shadow: none;
   }
@@ -138,6 +141,15 @@
   body[data-state="unreach"] .mascot { opacity: .45; }
   .wordmark { font: 700 18px/1 var(--mono); letter-spacing: -.02em; margin: 0; }
   .host { font: var(--fs-sm)/1.3 var(--mono); color: var(--ink-3); }
+  /* With two or more machines the title is a native menu that looks like the title. */
+  #mach { font: 600 var(--fs-sm)/1.3 var(--mono); color: var(--ink); background: var(--panel);
+          border: 1px solid var(--rule-strong); border-radius: var(--r-sm); padding: 4px 6px; max-width: 100%; }
+  #uptime, #mach { display: none; }
+  body.has-switch #uptime, body.has-switch #mach { display: inline-block; }
+  body.has-switch #host { display: none; }
+  #solo-a, #solo-b { display: contents; }
+  .viewnote a { margin-left: 8px; }
+  .keyline { display: inline-flex; align-items: center; gap: 6px; }
   .chip {
     --c: var(--accent);
     display: inline-block; font: 700 11px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase;
@@ -301,6 +313,12 @@
               paint-order: stroke; stroke: var(--panel); stroke-width: 3px; stroke-linejoin: round; }
   .band-gpu { fill: var(--gpu); } .band-cpu { fill: var(--cpu); } .band-rest { fill: var(--rest); }
   .edge-gpu { stroke: var(--gpu); } .edge-cpu { stroke: var(--cpu); } .edge-rest { stroke: var(--rest); }
+  .band-m0 { fill: var(--m0); } .edge-m0 { stroke: var(--m0); }
+  .band-m1 { fill: var(--m1); } .edge-m1 { stroke: var(--m1); }
+  .band-m2 { fill: var(--m2); } .edge-m2 { stroke: var(--m2); }
+  .band-m3 { fill: var(--m3); } .edge-m3 { stroke: var(--m3); }
+  .band-m4 { fill: var(--m4); } .edge-m4 { stroke: var(--m4); }
+  .band-m5 { fill: var(--m5); } .edge-m5 { stroke: var(--m5); }
   .edge { fill: none; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
   .bar { fill: var(--power); }
   .crosshair { stroke: var(--ink-3); stroke-width: 1; }
@@ -559,7 +577,8 @@
     .hero { padding: 14px 14px 14px; }
     .srow, .split-scale { grid-template-columns: 38px minmax(0, 1fr) 62px; gap: 10px; }
     .say { font-size: 16px; }
-    .host { flex-basis: 100%; order: 3; }
+    .host, #mach { flex-basis: 100%; order: 3; }
+    #mach { flex-basis: auto; }
     .icell { padding: 9px 12px; }
     .amt { font-size: 23px; }
     .idle-call strong { font-size: 28px; }
@@ -582,6 +601,8 @@
   <span class="chip" id="state-chip" role="status" aria-label="State: connecting">Connecting</span>
   <span class="chip sm s-alert" id="demo-badge" title="Synthetic data from pikneo --demo" hidden>DEMO DATA</span>
   <span class="host" id="host">-</span>
+  <select id="mach" aria-label="Machine to show"></select>
+  <span class="host" id="uptime"></span>
   <span class="pill" id="guard-on" hidden>Guard on</span>
   <span class="spacer"></span>
   <span class="pill" id="cpu-src" title="How CPU power is obtained"></span>
@@ -590,6 +611,8 @@
   <button id="settings-btn" aria-haspopup="dialog">Settings</button>
   <button id="theme-btn" title="Switch light / dark">Theme</button>
 </header>
+
+<div id="view-note" class="banner info viewnote" role="status" hidden></div>
 
 <!-- Settings. Every input with data-key maps to one setting the server
      whitelists; values come from GET api/settings, changes go back by POST. -->
@@ -889,6 +912,7 @@ model = "model-id"</pre>
 <!-- anything that makes the numbers below less than the whole truth -->
 <div id="banners" role="status" aria-live="polite"></div>
 
+<div id="solo-a">
 <!-- First run: admins only, until finished or dismissed (ui.setup_done). -->
 <section class="panel setup" id="setup" aria-labelledby="setup-title" hidden>
   <div class="panel-head">
@@ -988,6 +1012,23 @@ model = "model-id"</pre>
   <div class="strip live"><div class="strip-in" id="meters"></div></div>
   <div class="table-scroll" id="gpu-devs"></div>
 </section>
+</div>
+
+<!-- all machines combined: only in the All machines view -->
+<section class="panel hidden" id="all-card" aria-labelledby="t8">
+  <div class="chart-head"><h2 class="title" id="t8">All machines, combined</h2>
+    <span class="note" id="all-reach"></span></div>
+  <div class="strip"><div class="strip-in" id="all-tiles"></div></div>
+  <div class="chart-head" style="margin-top:14px"><h2 class="title">Power by machine</h2>
+    <span class="note">watts at the wall, stacked</span></div>
+  <div class="legend" id="all-leg"></div>
+  <div class="plot-wrap">
+    <svg class="plot" id="plot-all" viewBox="0 0 1000 300" tabindex="0" role="img"
+         aria-label="Stacked power draw over time, one band per machine"></svg>
+    <div class="tooltip" id="tt-all"></div>
+  </div>
+  <p class="note" id="all-note"></p>
+</section>
 
 <!-- all machines (only when peers are configured) -->
 <section class="panel hidden" id="peers-card" aria-labelledby="t6">
@@ -1006,6 +1047,8 @@ model = "model-id"</pre>
   <span class="spacer"></span>
   <span class="note" id="hist-note"></span>
 </div>
+
+<div id="solo-b">
 
 <section class="panel" aria-labelledby="t1">
   <div class="chart-head">
@@ -1079,7 +1122,7 @@ model = "model-id"</pre>
         <button data-by="container" aria-pressed="false">By container</button>
         <button data-by="name" aria-pressed="false">By process</button>
       </div>
-      <a class="lbl" href="api/runs?format=csv">CSV</a>
+      <a class="lbl" id="runs-csv" href="api/runs?format=csv">CSV</a>
     </div>
     <div class="runs-tools" id="runs-tools">
       <input type="search" id="runs-q" placeholder="filter runs" maxlength="60" aria-label="Filter runs by text">
@@ -1108,6 +1151,7 @@ model = "model-id"</pre>
 <footer>
   <span id="model-note"></span>
 </footer>
+</div>
 
 </div>
 <script>
@@ -1187,6 +1231,25 @@ let SERIES = null;      // history payload
 let NOW = null;         // /api/now payload
 let RUNS = [];          // /api/runs payload, for the bands on the power chart
 let IDLE_W = 0;         // idle alert threshold from api/settings, 0 when unknown or off
+
+/* ---------------------------------------------------------------- which machine
+   VIEW is "self" (this machine), "peer" (PEER, read through this machine's relay
+   api/peers/<name>/...) or "all". It lives in the URL hash: #machine=nas, #machine=all.
+   Every read goes through rd(), which drops the answer if the selection changed
+   while it was in flight (GEN counts selections). */
+let VIEW = "self", PEER = "", GEN = 0, HOLD = false, BOOTED = false;
+let PEERS = null;       // last /api/peers payload
+const STALE = new Error("superseded");
+const viaPeer = () => VIEW === "peer";
+const apiUrl = (path) => (viaPeer() ? "api/peers/" + encodeURIComponent(PEER) + "/" : "api/") + path;
+async function rd(path) {
+  const g = GEN;
+  const r = await fetch(apiUrl(path), { cache: "no-store" });
+  if (g !== GEN) throw STALE;
+  const json = r.json.bind(r);
+  r.json = async () => { const d = await json(); if (g !== GEN) throw STALE; return d; };
+  return r;
+}
 
 /* ---------------------------------------------------------------- the dial
    0 W at -120 degrees, full scale at +120. The full scale is a round number
@@ -1354,8 +1417,9 @@ function renderDay(series) {
 }
 
 async function tickDay() {
+  if (VIEW === "all") return;
   try {
-    const r = await fetch("api/history?range=24h", { cache: "no-store" });
+    const r = await rd("history?range=24h");
     if (r.ok) renderDay((await r.json()).series);
   } catch (e) { /* keep the previous strip; tickNow owns the banner */ }
 }
@@ -1597,6 +1661,8 @@ function renderLive(d) {
   $("demo-badge").hidden = !meta.demo;
   $("setup-demo").hidden = !meta.demo;
   $("host").textContent = (meta.host || "-") + " · up " + fmt.dur(meta.uptime_s);
+  $("uptime").textContent = "up " + fmt.dur(meta.uptime_s);
+  if (HOLD) { HOLD = false; syncChrome(); }
   $("cpu-src").textContent = P.source === "rapl" ? "CPU measured (RAPL)"
     : P.source === "ioreport" ? "SoC measured (IOReport)" : "CPU estimated from load";
   $("tariff-pill").textContent = NO_TARIFF || meta.rate == null
@@ -1691,7 +1757,7 @@ function drawRunBands(svg, S, W, H, plotW, plotH) {
   });
 }
 
-function drawStack(svg, S) {
+function drawStack(svg, S, layers) {
   svg.textContent = "";
   const H = 300, W = sizeOf(svg, H);
   const n = S.t.length;
@@ -1711,7 +1777,7 @@ function drawStack(svg, S) {
   drawRunBands(svg, S, W, H, plotW, plotH);
 
   // stacked bands, bottom-up: GPU, CPU, rest. 2px surface gap between fills.
-  const stack = [
+  const stack = layers || [
     { key: "gpu", cls: "gpu", name: "GPU" },
     { key: "cpu", cls: "cpu", name: "CPU" },
     { key: "other", cls: "rest", name: "Rest" },
@@ -2052,9 +2118,10 @@ function planDefaults(typical) {
 }
 
 async function tickPlan() {
+  if (VIEW === "all") return;
   const h = planHours(), w = planWatts(), span = planSpan(planValid(h, w) ? h : 0);
   try {
-    const r = await fetch("api/prices?hours=" + span, { cache: "no-store" });
+    const r = await rd("prices?hours=" + span);
     if (r.status === 404) { PRICES = null; $("plan-card").classList.add("hidden"); return; }
     if (!r.ok) return;                       // hold the previous render
     PRICES = await r.json();
@@ -2063,7 +2130,7 @@ async function tickPlan() {
     PLAN = null;
     const H = planHours(), W = planWatts();
     if (PRICES.varies && planValid(H, W)) {
-      const q = await fetch(`api/prices/plan?hours=${H}&watts=${W}&within=${planSpan(H)}`, { cache: "no-store" });
+      const q = await rd(`prices/plan?hours=${H}&watts=${W}&within=${planSpan(H)}`);
       if (q.ok) PLAN = await q.json();
     }
   } catch (e) { return; }                    // tickNow owns the banner
@@ -2246,19 +2313,25 @@ function describeFailure(status) {
 }
 
 async function tickNow() {
+  if (VIEW === "all") return;
   try {
-    const r = await fetch("api/now", { cache: "no-store" });
+    const r = await rd("now");
     // A 4xx/5xx still resolves the promise: without this check an error page
     // was parsed as data, or silently swallowed, and stale numbers stayed put
     // looking live.
-    if (!r.ok) throw Object.assign(new Error("http"), { status: r.status });
+    if (!r.ok) throw Object.assign(new Error("http"), { status: r.status, detail: (await r.json().catch(() => ({}))).error });
     renderLive(await r.json());
     transportIssue = null;
     lastOk = Date.now();
   } catch (e) {
+    if (e === STALE) return;
     if (OFF_SENT) { applyState(true); return; }   // the server going away is the point
     if (!e.status && !(e instanceof TypeError)) console.error(e);
-    transportIssue = describeFailure(e.status);
+    // 502 from the relay: this machine is fine, the peer is not.
+    transportIssue = viaPeer() && e.status === 502
+      ? { level: "error", title: PEER + " unreachable", message: (e.detail || "no answer")
+          + (HOLD ? "" : ". The figures below are the last good reading.") }
+      : describeFailure(e.status);
     // Keep the last render, but say why it is not moving.
     renderBanners([transportIssue, ...bannerItems(NOW)]);
   }
@@ -2266,10 +2339,11 @@ async function tickNow() {
 }
 
 async function tickHistory() {
+  if (VIEW === "all") return;
   const cards = document.querySelectorAll(".plot");
   cards.forEach((c) => c.classList.add("loading"));
   try {
-    const r = await fetch("api/history?range=" + RANGE, { cache: "no-store" });
+    const r = await rd("history?range=" + RANGE);
     if (!r.ok) throw Object.assign(new Error("http"), { status: r.status });
     renderHistory((await r.json()).series);
   } catch (e) { /* hold previous render; tickNow owns the banner */ }
@@ -2296,8 +2370,9 @@ const RUN_STATUS = {
 const runById = (id) => RUN_VIEW.find((r) => r.id === id) || RUNS.find((r) => r.id === id);
 
 async function tickRuns() {
+  if (VIEW === "all") return;
   try {
-    const r = await fetch("api/runs?limit=50", { cache: "no-store" });
+    const r = await rd("runs?limit=50");
     if (!r.ok) throw new Error("http");
     RUNS = (await r.json()).runs || [];
     if (SERIES) renderHistory(SERIES);    // the bands on the power chart
@@ -2312,7 +2387,7 @@ async function loadRunView() {
     if (RF.q) p.set("q", RF.q);
     if (RF.tag) p.set("tag", RF.tag);
     if (RF.src) p.set("source", RF.src);
-    const r = await fetch("api/runs?" + p, { cache: "no-store" });
+    const r = await rd("runs?" + p);
     if (r.ok) RUN_VIEW = (await r.json()).runs || [];
   }
   renderRuns();
@@ -2552,7 +2627,7 @@ async function renderRunSummary() {
   const by = RF.by;
   box.classList.remove("hidden");
   try {
-    const r = await fetch(`api/runs/summary?days=30&by=${by}`, { cache: "no-store" });
+    const r = await rd(`runs/summary?days=30&by=${by}`);
     if (RF.by !== by) return;           // the switch moved on while this was in flight
     box.textContent = "";
     if (!r.ok) { hel("div", "empty", box, "This server cannot group runs yet."); return; }
@@ -2582,10 +2657,174 @@ async function tickPeers() {
     if (!r.ok) throw new Error("http");
     renderPeers(await r.json());
   } catch (e) { /* hold previous render; tickNow owns the banner */ }
+  if (!BOOTED) boot();
+}
+
+const machHash = (name) => "#machine=" + encodeURIComponent(name);
+
+/* The title menu: All machines, this machine, then the peers. Rebuilt only when
+   the list changes, so an open menu is not closed by the 15 s refresh. */
+function renderSwitcher(machines) {
+  const sel = $("mach"), multi = machines.length >= 2;
+  document.body.classList.toggle("has-switch", multi);
+  if (!multi) { sel.textContent = ""; sel.dataset.key = ""; return; }
+  const me = machines.find((m) => m.self) || machines[0];
+  const opts = [["all", "All machines"], ["self", me.name], ...machines.filter((m) => m !== me).map((m) => ["peer:" + m.name, m.name])];
+  const key = JSON.stringify(opts);
+  if (sel.dataset.key !== key) {
+    sel.dataset.key = key;
+    sel.textContent = "";
+    opts.forEach(([v, t]) => { const o = hel("option", null, sel, t); o.value = v; });
+  }
+  sel.value = VIEW === "peer" ? "peer:" + PEER : VIEW;
+}
+$("mach").addEventListener("change", (ev) => {
+  const v = ev.target.value, me = ((PEERS && PEERS.machines) || []).find((m) => m.self);
+  location.hash = machHash(v === "all" ? "all" : v === "self" ? (me ? me.name : "") : v.slice(5));
+});
+
+/* hash -> [view, peer name]; an unknown name, or fewer than two machines, is this machine. */
+function wantView() {
+  const ms = (PEERS && PEERS.machines) || [];
+  const m = new URLSearchParams(location.hash.slice(1)).get("machine");
+  if (ms.length < 2 || m == null) return ["self", ""];
+  if (m === "all") return ["all", ""];
+  const p = ms.find((x) => x.name === m && !x.self);
+  return p ? ["peer", p.name] : ["self", ""];
+}
+function applyHash() {
+  const [v, n] = wantView();
+  if (v !== VIEW || n !== PEER) {
+    VIEW = v; PEER = n;
+    resetView();
+    if (BOOTED) kick();
+  }
+  syncChrome();
+}
+addEventListener("hashchange", applyHash);
+
+/* One machine's data must never show under another's name: drop everything
+   per-machine and let the next reads fill it in. */
+function resetView() {
+  GEN++; HOLD = true;
+  NOW = SERIES = PRICES = PLAN = SETTINGS = CONTROL = GUARD = null;
+  RUNS = []; RUN_VIEW = []; PROCS = []; PCONF = null; PTERM.clear(); clearTimeout(PTIMER);
+  CAN_EDIT = false; IDLE_W = 0; transportIssue = null; lastOk = Date.now();
+  Object.assign(RF, { q: "", tag: "", src: "", sel: [], editing: null, open: new Set() });
+  $("runs-q").value = "";
+  ["plot1", "plot2", "plot3", "plot-all"].forEach((id) => { $(id).textContent = ""; });
+  ["meters", "gpu-devs", "tiles", "banners", "procs", "pr-list", "runs", "runs-sum", "run-compare", "runs-tags",
+   "tbl1", "tbl2", "tbl3", "daystrip", "day-axis", "all-tiles", "all-leg"]
+    .forEach((id) => { $(id).textContent = ""; });
+  ["day-sum", "hero-sub", "procs-msg", "procs-note", "all-note", "all-reach", "cpu-src", "tariff-pill"]
+    .forEach((id) => { $(id).textContent = ""; });
+  $("plan-card").classList.add("hidden");
+  $("guard-banner").hidden = true; $("guard-on").hidden = true; $("demo-badge").hidden = true;
+  $("setup").hidden = true; $("connect-btn").hidden = true;
+  showProcs(false);
+  applyState(true);
+}
+
+/* Everything that depends on the selection but is not data: which sections show,
+   which controls exist, the note about reading through this machine. */
+function syncChrome() {
+  const peers = (PEERS && PEERS.machines) || [];
+  renderSwitcher(peers);
+  const all = VIEW === "all", peer = viaPeer();
+  $("solo-a").classList.toggle("hidden", all || HOLD);
+  $("solo-b").classList.toggle("hidden", all || HOLD);
+  $("all-card").classList.toggle("hidden", !all);
+  $("state-chip").hidden = all;
+  $("settings-btn").hidden = VIEW !== "self";
+  if (VIEW !== "self") $("connect-btn").hidden = true;
+  ["hist-csv", "runs-csv"].forEach((id) => $(id).classList.toggle("hidden", VIEW !== "self"));
+  const note = $("view-note");
+  note.hidden = !peer;
+  note.textContent = "";
+  if (peer) {
+    const me = peers.find((m) => m.self), m = peers.find((x) => x.name === PEER) || {};
+    note.append(`Viewing ${PEER} through ${me ? me.name : "this machine"} — read-only.`);
+    const href = safeUrl(m.url);
+    if (href) {
+      const a = hel("a", null, note, `Open ${PEER}'s own page`);
+      a.href = href; a.rel = "noopener noreferrer"; a.target = "_blank";
+    }
+  }
+  if (all) { $("host").textContent = "All machines"; $("uptime").textContent = ""; }
+  if (all && PEERS) renderAllTotals(PEERS);
+}
+
+/* A fresh selection: read everything for it now rather than at the next tick. */
+function kick() {
+  if (VIEW === "all") { tickAll(); return; }
+  tickNow(); tickHistory(); tickRuns(); tickDay(); tickPlan(); peekSettings();
+}
+
+/* ---- All machines: headline numbers from /api/peers, a stack per machine */
+function renderAllTotals(data) {
+  const t = data.total || {}, ms = data.machines || [];
+  $("all-reach").textContent = `${t.machines_ok} of ${t.machines} reachable`;
+  const sym = (ms.find((m) => m.ok) || {}).symbol || SYM;
+  const mixed = !!t.mixed_currency;
+  const money = (v) => v == null || mixed ? "-" : sym + fmt.money(v);
+  const sub = mixed ? "mixed currencies" : "";
+  const box = $("all-tiles");
+  box.textContent = "";
+  instrument(box, "Power now", t.total_w == null ? "-" : fmt.w(t.total_w), "W", "");
+  instrument(box, "Cost per hour", money(t.cost_per_h), "/h", sub);
+  instrument(box, "Today", money(t.today_cost), "", sub);
+  instrument(box, "This month", money(t.month_cost), "", t.month_kwh == null ? sub : fmt.kwh(t.month_kwh) + " kWh" + (sub ? " · " + sub : ""));
+}
+
+async function tickAll() {
+  if (VIEW !== "all") return;
+  const g = GEN, range = RANGE, ms = (PEERS && PEERS.machines) || [];
+  const got = await Promise.all(ms.map(async (m) => {
+    try {
+      const r = await fetch((m.self ? "api/" : "api/peers/" + encodeURIComponent(m.name) + "/") + "history?range=" + range, { cache: "no-store" });
+      if (!r.ok) return null;
+      const s = (await r.json()).series;
+      return s && s.t && s.total ? s : null;
+    } catch (e) { return null; }
+  }));
+  if (g !== GEN || range !== RANGE) return;       // the selection or range moved on
+  const step = range === "24h" ? 300 : 3600;
+  const bucket = (t) => Math.round(t / step) * step;
+  const have = ms.map((m, i) => ({ m, i, s: got[i] })).filter((x) => x.s);
+  const ts = [...new Set(have.flatMap((x) => x.s.t.map(bucket)))].sort((a, b) => a - b);
+  const S = { t: ts, total: ts.map(() => 0) };
+  const layers = [], rows = [];
+  have.forEach((x, k) => {
+    const at = new Map(x.s.t.map((t, j) => [bucket(t), x.s.total[j]]));
+    const key = "m" + (k % 6) + "_" + k;
+    S[key] = ts.map((t) => at.has(t) ? at.get(t) : null);   // a gap is a gap, shown as "-" on hover
+    S.total = S.total.map((v, j) => v + (S[key][j] || 0));
+    layers.push({ key, cls: "m" + (k % 6), name: x.m.name });
+  });
+  layers.forEach((l) => rows.push({ name: l.name, color: "--" + l.cls, values: S[l.key], fmt: (v) => fmt.w(v) + " W" }));
+  const g1 = drawStack($("plot-all"), S, layers);
+  if (g1) {
+    let acc = new Array(ts.length).fill(0);
+    rows.forEach((r) => { acc = acc.map((v, j) => v + (r.values[j] || 0)); r.stackTop = acc; });
+    rows.push({ name: "total", color: null, values: S.total, fmt: (v) => fmt.w(v) + " W", total: true });
+    attachCrosshair($("plot-all"), g1, S, $("tt-all"), rows);
+  }
+  const leg = $("all-leg");
+  leg.textContent = "";
+  layers.forEach((l) => {
+    const sp = hel("span", null, leg);
+    hel("span", "key", sp).style.background = `var(--${l.cls})`;
+    sp.append(l.name);
+  });
+  const missing = ms.filter((m, i) => !got[i]).map((m) => m.name);
+  $("all-note").textContent = missing.length ? "No history for " + missing.join(", ") + ": left out of the chart." : "";
+  $("hist-note").textContent = range === "24h" ? "5-minute averages" : "hourly totals";
 }
 
 function renderPeers(data) {
   const machines = data.machines || [];
+  PEERS = data;
+  applyHash();
   const card = $("peers-card");
   card.classList.toggle("hidden", machines.length < 2);
   const box = $("peers");
@@ -2594,11 +2833,9 @@ function renderPeers(data) {
   const sym = (m) => m.symbol || SYM;
   const money = (v, m) => v == null ? "-" : sym(m) + fmt.money(v);
   const rows = machines.map((m) => {
-    let name = m.name;
-    if (m.url) {
-      name = document.createElement("a");
-      name.href = m.url; name.textContent = m.name;
-    }
+    // The name switches the whole dashboard to that machine (the hash does the work).
+    const name = document.createElement("a");
+    name.href = machHash(m.name); name.textContent = m.name;
     const st = document.createDocumentFragment();
     if (!m.ok) {
       hel("span", "chip sm s-unreach", st, "unreachable");
@@ -2635,12 +2872,13 @@ function noteIdleThreshold(p) {
 }
 async function peekSettings() {
   try {
-    const r = await fetch("api/settings", { cache: "no-store" });
+    const r = await rd("settings");
     if (r.ok) {
       const p = await r.json();
       noteIdleThreshold(p);
       renderSetup(p);
-      if (p.editable !== CAN_EDIT) { CAN_EDIT = !!p.editable; renderRuns(); }
+      const ed = !viaPeer() && !!p.editable;      // a peer is never edited from here
+      if (ed !== CAN_EDIT) { CAN_EDIT = ed; renderRuns(); }
     }
   } catch (e) { /* the dial just goes without the marker */ }
 }
@@ -2778,6 +3016,7 @@ tabs.forEach((t, i) => {
 });
 
 async function openSettings(tabId) {
+  if (VIEW !== "self") return;
   $("set-err").textContent = "";
   try {
     const r = await fetch("api/settings", { cache: "no-store" });
@@ -2932,7 +3171,7 @@ async function loadProcs() {
   clearTimeout(PTIMER);
   $("procs-note").textContent = "Measuring…";
   try {
-    const r = await fetch("api/processes", { cache: "no-store" });
+    const r = await rd("processes");
     const p = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(p.error || `The server returned HTTP ${r.status}.`);
     PROCS = p.processes || [];
@@ -2942,6 +3181,7 @@ async function loadProcs() {
     renderProcList();
   } catch (e) {
     $("procs-note").textContent = "";
+    if (e === STALE) return;
     procsMsg(e.message || "Cannot reach Pikneo.", true);
   }
 }
@@ -2971,13 +3211,13 @@ function renderProcList() {
       hel("span", "pr-ask", act, PCONF.force ? `Force kill ${who}? It ends at once and cannot save anything.` : `Stop ${who}?`);
       btn(PCONF.force ? "Force kill" : "Stop", "danger solid", () => doStop(p, PCONF.force));
       btn("Cancel", null, () => { PCONF = null; renderProcList(); });
-    } else if (p.stoppable) {
+    } else if (p.stoppable && !viaPeer()) {
       btn("Stop", "danger", () => { PCONF = { pid: p.pid, start: p.start, force: false }; renderProcList(); });
       if (PTERM.get(p.pid) === p.start)
         btn("Force kill", "danger", () => { PCONF = { pid: p.pid, start: p.start, force: true }; renderProcList(); });
     } else {
-      const w = hel("span", "pr-why", act, p.why_not || "Cannot be stopped from here");
-      w.title = p.why_not || "";
+      const w = hel("span", "pr-why", act, viaPeer() ? "Read-only view" : p.why_not || "Cannot be stopped from here");
+      w.title = viaPeer() ? "" : p.why_not || "";
     }
   });
 }
@@ -3069,7 +3309,8 @@ const SETUP_STEPS = [
 ];
 function renderSetup(p) {
   const s = p && p.setup;
-  $("connect-btn").hidden = !(p && (p.setup || p.contract));
+  $("connect-btn").hidden = viaPeer() || !(p && (p.setup || p.contract));
+  if (viaPeer()) { $("setup").hidden = true; return; }
   const show = !!(s && !s.done && p.editable);
   $("setup").hidden = !show;
   if (!show) return;
@@ -3192,6 +3433,7 @@ function conRow(parent, label, value, id) {
   });
 }
 async function openConnect() {
+  if (VIEW !== "self") return;
   if (conDlg.open) return;
   let token = null, paired = false;
   try {
@@ -3413,6 +3655,7 @@ document.querySelectorAll(".filters button[data-range]").forEach((b) => {
   b.addEventListener("click", () => {
     RANGE = b.dataset.range;
     document.getElementById("hist-csv").href = "api/history?range=" + RANGE + "&format=csv";
+    if (VIEW === "all") tickAll();
     document.querySelectorAll(".filters button[data-range]").forEach((o) =>
       o.setAttribute("aria-pressed", String(o === b)));
     tickHistory();
@@ -3449,23 +3692,32 @@ addEventListener("resize", () => {
   resizeTimer = setTimeout(() => {
     if (SERIES) renderHistory(SERIES);
     if (PRICES && PRICES.varies) drawPrices();
+    if (VIEW === "all") tickAll();
   }, 180);
 });
 
 dialFace();
-tickNow();
-tickHistory();
-tickRuns();
-setTimeout(tickDay, 800);   // after the first reading, so the bars share the dial's scale
+/* Reads start once /api/peers has said which machines exist, so a #machine= hash
+   is checked before anything is fetched for it. */
+function boot() {
+  BOOTED = true;
+  if (VIEW === "all") { tickAll(); return; }
+  tickNow();
+  tickHistory();
+  tickRuns();
+  setTimeout(tickDay, 800);   // after the first reading, so the bars share the dial's scale
+  peekSettings();
+  setTimeout(tickPlan, 600);  // after the first reading, so a missing typical job can fall back to its peak
+}
 tickPeers();
-peekSettings();
-setTimeout(tickPlan, 600);  // after the first reading, so a missing typical job can fall back to its peak
-setInterval(tickPlan, 300000);
+const live = (f) => () => { if (BOOTED) f(); };
+setInterval(live(tickPlan), 300000);
 setInterval(tickPeers, 15000);
-setInterval(tickNow, 2000);
-setInterval(tickHistory, 60000);
-setInterval(tickRuns, 60000);
-setInterval(tickDay, 300000);
+setInterval(live(tickNow), 2000);
+setInterval(live(tickHistory), 60000);
+setInterval(live(tickRuns), 60000);
+setInterval(live(tickDay), 300000);
+setInterval(live(tickAll), 60000);
 </script>
 </body>
 </html>
