@@ -58,7 +58,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 __version__ = "0.2.0"
 
@@ -6035,15 +6035,64 @@ def _public_url(url: str) -> str:
     return parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
 
 
-def fetch_peer_now(url: str, token: str, timeout: float) -> dict:
+def peer_get(url: str, token: str, timeout: float, path: str):
+    """Open GET url+path on a peer. Raises HTTPError for a 3xx-5xx, like urlopen."""
     # The token travels in a header only, never in the URL.
     headers = {"Accept": "application/json"}
     if token:
         # Both names, so an updated peer and one from before the rename both accept it.
         headers["X-Pikneo-Token"] = headers[OLD_TOKEN_HEADER] = token
-    request = urllib.request.Request(url + "/api/now", headers=headers)
-    with _open(request, timeout) as response:
+    return _open(urllib.request.Request(url + path, headers=headers), timeout)
+
+
+def fetch_peer_now(url: str, token: str, timeout: float) -> dict:
+    with peer_get(url, token, timeout, "/api/now") as response:
         return json.loads(read_capped(response))
+
+
+# GET /api/peers/<name>/<endpoint>: what the dashboard reads, nothing else. The
+# endpoint is compared as a whole string, so no "..", "%2F" or extra segment
+# can name anything outside this list on the peer.
+PEER_RELAY = ("now", "history", "runs", "runs/summary", "prices", "prices/plan", "settings",
+              "processes")
+PEER_QUERY_MAX = 512
+PEER_RELAY_MAX = 8 * RESPONSE_MAX   # a 1000-run list with commands outgrows the /api/now cap
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def relay_peer(peer: dict, endpoint: str, query: str, timeout: float) -> tuple[int, dict]:
+    """The peer's (status, JSON) for one allowlisted read. ValueError or OSError
+    when there is no answer worth passing on: the caller says 502."""
+    # This machine's own ?token= must not travel on to the peer, in any spelling.
+    pairs = [(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k != "token"]
+    path = f"/api/{endpoint}" + (f"?{urlencode(pairs)}" if pairs else "")
+    try:
+        response = peer_get(peer["url"], peer["token"], timeout, path)
+    except urllib.error.HTTPError as exc:
+        if exc.fp is None:
+            raise
+        response = exc      # a 4xx still carries the peer's own JSON answer
+    with response:
+        status = response.getcode()
+        # 401/403 would read as "your key is wrong" to the browser, but it is
+        # this machine's key for the peer that is; a redirect is never followed.
+        if not 200 <= status < 300 and not (400 <= status < 500 and status not in (401, 403)):
+            raise urllib.error.HTTPError(peer["url"], status, "", None, None)
+        if (response.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+            raise ValueError("not JSON")     # e.g. ?format=csv: downloads are not relayed
+        payload = json.loads(read_capped(response, PEER_RELAY_MAX), parse_constant=_no_constant)
+    if endpoint == "settings" and isinstance(payload, dict):
+        # The relay is read-only whatever key the peer was given: no secrets, no editing.
+        values = payload.get("values") if isinstance(payload.get("values"), dict) else {}
+        for name in SECRET_SETTINGS:
+            section, key = name.split(".")
+            if isinstance(values.get(section), dict) and key in values[section]:
+                values[section][key] = ""
+        payload.update(editable=False, redacted=list(SECRET_SETTINGS), contract=None, setup=None)
+    return status, payload
 
 
 def _figure(value) -> float | None:
@@ -6221,6 +6270,14 @@ ROUTES = [
            "One run so far, live, with the machine's draw now. With an admin key and "
            "X-Pikneo-Write: 1 it is also the run's heartbeat."),
     _route("GET", "/api/peers", "read", "This machine and the peers it polls, with a combined total."),
+    _route("GET", "/api/peers/<name>/<endpoint>", "read",
+           "One peer's read-only API, fetched by this machine with the peer's key, so a "
+           "browser needs only this machine's key. `<endpoint>` is one of " +
+           ", ".join(PEER_RELAY) + "; anything else, or a name not in `[peers] hosts`, is 404. "
+           "The peer's status and JSON pass through (its 401 and 403 do not); no answer, "
+           "a 5xx, a redirect or anything but JSON (`format=csv`) is 502. Secret settings are "
+           f"always blanked. The query string goes on to the peer, less any token, up to "
+           f"{PEER_QUERY_MAX} characters (414 beyond)."),
     _route("GET", "/api/calibration", "read", "30-second averages used to fit the baseline and PSU efficiency."),
     _route("GET", "/api/settings", "read",
            "The settings the dashboard can change. Secret URLs are blanked unless the key is admin."),
@@ -6662,6 +6719,9 @@ class Handler(BaseHTTPRequestHandler):
         track_id = re.fullmatch(r"/api/track/(\d{1,12})", path)
         if track_id:
             path = "/api/track/<id>"
+        relay = re.fullmatch(r"/api/peers/([^/]+)/(.+)", path)
+        if relay:
+            path = "/api/peers/<name>/<endpoint>"
         try:
             if path in PUBLIC_ROUTES:     # before the token check: see PUBLIC_ROUTES
                 body, ctype = public_asset(path)
@@ -6754,6 +6814,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/peers":
                 self._json(peers_payload(now_payload(self.monitor, self.store, self.cfg),
                                          self.peers, time.time()))
+            elif path == "/api/peers/<name>/<endpoint>":
+                self._relay(relay.group(1), relay.group(2), route.query)
             elif path == "/metrics":
                 self._send(200, prometheus_text(now_payload(self.monitor, self.store, self.cfg)).encode(),
                            "text/plain; version=0.0.4; charset=utf-8")
@@ -6791,6 +6853,24 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+
+    def _relay(self, name: str, endpoint: str, query: str) -> None:
+        """GET /api/peers/<name>/<endpoint>: one peer's read, through this machine,
+        so the browser holds only this machine's key. Nothing from the browser's
+        request but the query reaches the peer."""
+        peer = next((p for p in (self.peers.peers if self.peers else []) if p["name"] == name), None)
+        if peer is None:
+            return self._json({"error": "no such peer"}, 404)
+        if endpoint not in PEER_RELAY:
+            return self._json({"error": "not found"}, 404)
+        if len(query) > PEER_QUERY_MAX:
+            return self._json({"error": f"query longer than {PEER_QUERY_MAX} characters"}, 414)
+        try:
+            status, payload = relay_peer(peer, endpoint, query, self.peers.timeout)
+        except Exception as exc:
+            # _why is short and token-free; str(exc) may carry the peer's URL.
+            return self._json({"error": f"peer {name} unreachable ({PeerPoller._why(exc)})"}, 502)
+        self._json(payload, status)
 
     def _pairing(self) -> None:
         """GET /api/pairing: hand the caller back the credential it already holds.

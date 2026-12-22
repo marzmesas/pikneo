@@ -122,9 +122,14 @@ class RouteTableTests(Served):
     def test_every_listed_route_is_served(self):
         for r in ROUTES:
             path = r["path"].replace("<id>", "1").replace("<pid>", "1")
+            path = path.replace("<name>/<endpoint>", "nas/now")
             with self.subTest(route=f"{r['method']} {r['path']}"):
                 if r["method"] == "GET":
-                    status, _, _ = request(self.base + path)
+                    status, _, body = request(self.base + path)
+                    if "<name>" in r["path"]:
+                        # The demo has no peers: the route answers, about the peer.
+                        self.assertEqual(json.loads(body), {"error": "no such peer"})
+                        continue
                 else:
                     # No write headers: refused (403), which is not "no such route" (404).
                     status, _, _ = request(self.base + path, r["method"], body=b"{}")

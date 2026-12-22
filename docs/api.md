@@ -53,6 +53,7 @@ fields they do not know. A breaking change bumps the API number.
 | GET | [`/api/prices/plan`](#get-apipricesplan) | read | The cheapest start for a continuous job of given hours and watts. |
 | GET | [`/api/track/<id>`](#get-apitrackid) | read | One run so far, live, with the machine's draw now. With an admin key and X-Pikneo-Write: 1 it is also the run's heartbeat. |
 | GET | [`/api/peers`](#get-apipeers) | read | This machine and the peers it polls, with a combined total. |
+| GET | [`/api/peers/<name>/<endpoint>`](#get-apipeersnameendpoint) | read | One peer's read-only API, fetched by this machine with the peer's key, so a browser needs only this machine's key. `<endpoint>` is one of now, history, runs, runs/summary, prices, prices/plan, settings, processes; anything else, or a name not in `[peers] hosts`, is 404. The peer's status and JSON pass through (its 401 and 403 do not); no answer, a 5xx, a redirect or anything but JSON (`format=csv`) is 502. Secret settings are always blanked. The query string goes on to the peer, less any token, up to 512 characters (414 beyond). |
 | GET | [`/api/calibration`](#get-apicalibration) | read | 30-second averages used to fit the baseline and PSU efficiency. |
 | GET | [`/api/settings`](#get-apisettings) | read | The settings the dashboard can change. Secret URLs are blanked unless the key is admin. |
 | GET | [`/api/pairing`](#get-apipairing) | admin | The credential this request presented, so the dashboard can show a pairing link for the Mac app. Never any other token. |
@@ -492,6 +493,12 @@ Scope: **read**.
 ## `GET /api/peers`
 
 This machine and the peers it polls, with a combined total.
+
+Scope: **read**.
+
+## `GET /api/peers/<name>/<endpoint>`
+
+One peer's read-only API, fetched by this machine with the peer's key, so a browser needs only this machine's key. `<endpoint>` is one of now, history, runs, runs/summary, prices, prices/plan, settings, processes; anything else, or a name not in `[peers] hosts`, is 404. The peer's status and JSON pass through (its 401 and 403 do not); no answer, a 5xx, a redirect or anything but JSON (`format=csv`) is 502. Secret settings are always blanked. The query string goes on to the peer, less any token, up to 512 characters (414 beyond).
 
 Scope: **read**.
 
