@@ -45,6 +45,12 @@ struct PopoverView: View {
         .background(Palette.ground)
         .onAppear { poller.popoverIsOpen = true }
         .onDisappear { poller.popoverIsOpen = false }
+        // What was listed or typed belongs to the server that was selected before.
+        .onChange(of: settings.selection) { _ in
+            showingProcesses = false
+            control.reset()
+            plug.dismiss()
+        }
     }
 
     private var status: some View {
@@ -53,7 +59,10 @@ struct PopoverView: View {
                 GuardBanner(guardState: tripped, receivedAt: poller.snapshotReceivedAt)
             }
             header
-            if let snapshot = poller.snapshot {
+            if settings.showsAll {
+                AllServersView(entries: poller.fleet) { settings.selection = .server($0) }
+                    .opacity(poller.fleet.isEmpty ? 0.55 : 1)
+            } else if let snapshot = poller.snapshot {
                 alertLines(snapshot)
                 banner
                 // Dim, don't blank: hold the last render while degraded.
@@ -76,15 +85,12 @@ struct PopoverView: View {
     private var header: some View {
         HStack(spacing: 8) {
             WatcherMascot(side: 24).fixedSize()
-            if let snapshot = poller.snapshot {
-                Text(snapshot.meta.host)
-                    .font(.mono(13, .bold))
-                    .foregroundStyle(Palette.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .layoutPriority(0)
-                    .help("\(snapshot.meta.host) · up \(Format.uptime(snapshot.meta.uptimeS)) · CPU \(snapshot.power.isMeasured ? "measured" : "estimated")")
-                    .accessibilityLabel(snapshot.meta.host)
+            if settings.isMulti {
+                serverPicker
+            } else if let snapshot = poller.snapshot {
+                title(snapshot)
+            }
+            if !settings.showsAll, poller.snapshot != nil {
                 StateChip(state: state).layoutPriority(2)
             }
             Spacer(minLength: 8)
@@ -92,8 +98,8 @@ struct PopoverView: View {
                 Button("Dashboard") {
                     if let url = settings.serverURL { NSWorkspace.shared.open(url) }
                 }
-                .disabled(settings.serverURL == nil)
-                if poller.snapshot?.control?.canStop == true {
+                .disabled(settings.serverURL == nil || settings.showsAll)
+                if !settings.showsAll, poller.snapshot?.control?.canStop == true {
                     // An icon: a fourth word would squeeze the host name.
                     Button { showingProcesses = true } label: {
                         Image(systemName: "list.bullet.rectangle")
@@ -108,6 +114,49 @@ struct PopoverView: View {
             .buttonStyle(TextButtonStyle())
             .layoutPriority(2)
         }
+    }
+
+    private func title(_ snapshot: Snapshot) -> some View {
+        Text(snapshot.meta.host)
+            .font(.mono(13, .bold))
+            .foregroundStyle(Palette.ink)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .layoutPriority(0)
+            .help("\(snapshot.meta.host) · up \(Format.uptime(snapshot.meta.uptimeS)) · CPU \(snapshot.power.isMeasured ? "measured" : "estimated")")
+            .accessibilityLabel(snapshot.meta.host)
+    }
+
+    /// With several servers the title is a menu: "All servers", then each by name.
+    private var serverPicker: some View {
+        let current = settings.showsAll ? "All servers"
+            : settings.activeServer.map(settings.displayName) ?? "No server"
+        return Menu {
+            Button { settings.selection = .all } label: {
+                Label("All servers", systemImage: settings.showsAll ? "checkmark" : "square.stack.3d.up")
+            }
+            Divider()
+            ForEach(settings.servers) { entry in
+                Button { settings.selection = .server(entry.id) } label: {
+                    if !settings.showsAll, settings.activeServer?.id == entry.id {
+                        Label(settings.displayName(entry), systemImage: "checkmark")
+                    } else {
+                        Text(settings.displayName(entry))
+                    }
+                }
+            }
+        } label: {
+            Text(current)
+                .font(.mono(13, .bold))
+                .foregroundStyle(Palette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.visible)
+        .fixedSize(horizontal: false, vertical: true)
+        .layoutPriority(0)
+        .accessibilityLabel("Server: \(current)")
     }
 
     @ViewBuilder

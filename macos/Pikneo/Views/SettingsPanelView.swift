@@ -19,7 +19,18 @@ struct SettingsPanelView: View {
         self.control = control ?? ControlController(settings: settings)
         self.snapshot = snapshot
         self.onBack = onBack
-        _plugURLDraft = State(initialValue: settings.plugURLString)
+        let first = settings.activeServer
+        _editingID = State(initialValue: first?.id)
+        _plugURLDraft = State(initialValue: first?.plugURLString ?? "")
+    }
+
+    /// The server whose fields are shown: not necessarily the one the popover shows.
+    @State private var editingID: UUID?
+    private var entry: ServerEntry { editingID.flatMap(settings.server) ?? ServerEntry() }
+
+    private func bind<T>(_ keyPath: WritableKeyPath<ServerEntry, T>) -> Binding<T> {
+        Binding(get: { entry[keyPath: keyPath] },
+                set: { value in if let id = editingID { settings.update(id) { $0[keyPath: keyPath] = value } } })
     }
 
     // Edited locally and committed on submit or on the way out. Writing on
@@ -46,6 +57,8 @@ struct SettingsPanelView: View {
         VStack(alignment: .leading, spacing: 10) {
             header
             Rectangle().fill(Palette.rule).frame(height: 1)
+
+            serverList
 
             field("Server URL") {
                 TextField("http://my-server:8787", text: $urlDraft)
@@ -111,19 +124,74 @@ struct SettingsPanelView: View {
             plugSection
             powerOffSection
         }
-        .onAppear {
-            urlDraft = settings.serverURLString
-            tokenDraft = settings.token ?? ""
-            // The Keychain is read only for someone who uses a plug.
-            if settings.plugEnabled { plugSecretDraft = settings.plugSecret ?? "" }
-        }
+        .onAppear { loadDrafts() }
         // A pairing link changes settings behind the drafts; pick that up so
         // leaving the panel does not write the old values back.
         .onReceive(NotificationCenter.default.publisher(for: .pikneoSettingsChanged)) { _ in
-            urlDraft = settings.serverURLString
-            tokenDraft = settings.token ?? ""
+            if editingID.map({ settings.server($0) == nil }) ?? true { editingID = settings.activeServer?.id }
+            urlDraft = entry.urlString
+            tokenDraft = editingID == nil ? "" : (settings.token(for: entry) ?? "")
         }
-        .onDisappear(perform: commit)
+        .onDisappear { commit(); settings.pruneBlank() }
+    }
+
+    private func loadDrafts() {
+        urlDraft = entry.urlString
+        tokenDraft = editingID == nil ? "" : (settings.token(for: entry) ?? "")
+        plugURLDraft = entry.plugURLString
+        // The Keychain is read only for someone who uses a plug.
+        plugSecretDraft = entry.plugEnabled ? (settings.plugSecret(for: entry) ?? "") : ""
+        testResult = nil
+        plugTest = nil
+    }
+
+    private func edit(_ id: UUID?) {
+        commit()
+        editingID = id
+        loadDrafts()
+    }
+
+    // MARK: - Servers
+
+    private var serverList: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Servers").monoLabel()
+            ForEach(settings.servers) { server in
+                HStack(spacing: 6) {
+                    Button { edit(server.id) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: server.id == editingID ? "largecircle.fill.circle" : "circle")
+                                .font(.system(size: 10))
+                            Text(settings.displayName(server))
+                                .font(.mono(11, server.id == editingID ? .bold : .regular))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Palette.ink)
+                    Button {
+                        let wasEditing = server.id == editingID
+                        settings.removeServer(server.id)
+                        if wasEditing { editingID = settings.activeServer?.id; loadDrafts() }
+                    } label: { Image(systemName: "trash").font(.system(size: 10)) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Palette.ink3)
+                        .help("Remove this server and its token")
+                        .accessibilityLabel("Remove \(settings.displayName(server))")
+                }
+            }
+            Button {
+                commit()
+                editingID = settings.addServer()
+                loadDrafts()
+            } label: {
+                Label("Add server", systemImage: "plus").font(.mono(11))
+            }
+            .buttonStyle(TextButtonStyle())
+        }
     }
 
     // MARK: - Pieces
@@ -208,30 +276,30 @@ struct SettingsPanelView: View {
 
     private var plugSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("Smart plug", isOn: $settings.plugEnabled)
+            Toggle("Smart plug", isOn: bind(\.plugEnabled))
                 .font(.mono(11))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
-                .onChange(of: settings.plugEnabled) { on in
-                    if on { plugSecretDraft = settings.plugSecret ?? "" }
+                .onChange(of: entry.plugEnabled) { on in
+                    if on { plugSecretDraft = settings.plugSecret(for: entry) ?? "" }
                 }
-            if settings.plugEnabled {
+            if entry.plugEnabled {
                 HStack {
                     Text("Type").font(.mono(11)).foregroundStyle(Palette.ink2)
                     Spacer()
-                    Picker("", selection: $settings.plugKind) {
+                    Picker("", selection: bind(\.plugKind)) {
                         ForEach(PlugKind.allCases) { Text($0.label).tag($0) }
                     }
                     .labelsHidden()
                     .font(.mono(11))
                     .frame(width: 190)
-                    .onChange(of: settings.plugKind) { _ in
-                        plugSecretDraft = settings.plugSecret ?? ""
+                    .onChange(of: entry.plugKind) { _ in
+                        plugSecretDraft = settings.plugSecret(for: entry) ?? ""
                         plugTest = nil
                     }
                 }
                 field("Address") {
-                    TextField(settings.plugKind == .homeAssistant ? "https://ha.local:8123" : "http://192.168.1.50",
+                    TextField(entry.plugKind == .homeAssistant ? "https://ha.local:8123" : "http://192.168.1.50",
                               text: $plugURLDraft)
                         .textFieldStyle(.roundedBorder)
                         .font(.mono(11))
@@ -240,16 +308,16 @@ struct SettingsPanelView: View {
                 if !plugURLDraft.isEmpty, PlugConfig.validURL(plugURLDraft) == nil {
                     note("Needs a full http:// or https:// address with a host, without a login in it.", color: Palette.crit)
                 }
-                if settings.plugKind == .homeAssistant {
+                if entry.plugKind == .homeAssistant {
                     field("Switch entity") {
-                        TextField("switch.server_plug", text: $settings.plugEntity)
+                        TextField("switch.server_plug", text: bind(\.plugEntity))
                             .textFieldStyle(.roundedBorder).font(.mono(11))
                     }
-                    if !settings.plugEntity.isEmpty, !PlugConfig.isEntityID(settings.plugEntity, domain: "switch") {
+                    if !entry.plugEntity.isEmpty, !PlugConfig.isEntityID(entry.plugEntity, domain: "switch") {
                         note("Must look like switch.name.", color: Palette.crit)
                     }
                     field("Power sensor (optional)") {
-                        TextField("sensor.server_plug_power", text: $settings.plugSensor)
+                        TextField("sensor.server_plug_power", text: bind(\.plugSensor))
                             .textFieldStyle(.roundedBorder).font(.mono(11))
                     }
                     field("Long-lived access token") {
@@ -258,18 +326,18 @@ struct SettingsPanelView: View {
                             .onSubmit(commit)
                     }
                 } else {
-                    if settings.plugKind != .tasmota {
+                    if entry.plugKind != .tasmota {
                         HStack {
                             Text("Switch id").font(.mono(11)).foregroundStyle(Palette.ink2)
                             Spacer()
-                            TextField("0", value: $settings.plugSwitchId, format: .number)
+                            TextField("0", value: bind(\.plugSwitchId), format: .number)
                                 .textFieldStyle(.roundedBorder).font(.mono(11))
                                 .frame(width: 48)
                         }
                     }
                     HStack(spacing: 6) {
                         field("Username (optional)") {
-                            TextField("", text: $settings.plugUsername)
+                            TextField("", text: bind(\.plugUsername))
                                 .textFieldStyle(.roundedBorder).font(.mono(11))
                         }
                         field("Password") {
@@ -282,7 +350,7 @@ struct SettingsPanelView: View {
                 HStack {
                     Text("Power on only below").font(.mono(11)).foregroundStyle(Palette.ink2)
                     Spacer()
-                    TextField("20", value: $settings.plugMaxDrawW, format: .number)
+                    TextField("20", value: bind(\.plugMaxDrawW), format: .number)
                         .textFieldStyle(.roundedBorder).font(.mono(11))
                         .frame(width: 48)
                     Text("W").font(.mono(11)).foregroundStyle(Palette.ink2)
@@ -292,10 +360,12 @@ struct SettingsPanelView: View {
                 HStack(spacing: 8) {
                     Button(plugTesting ? "Testing…" : "Test") { testPlug() }
                         .font(.mono(11))
-                        .disabled(plugTesting || settings.makePlugConfig(urlString: plugURLDraft, secret: nil) == nil)
+                        .disabled(plugTesting || settings.makePlugConfig(entry, urlString: plugURLDraft, secret: nil) == nil)
+                    // The plug controller acts on the server the popover shows.
                     Button("Force restart…") { Task { await plug.forceRestart() } }
                         .font(.mono(11))
-                        .disabled(!settings.plugIsConfigured || plug.phase.isBusy)
+                        .disabled(!settings.plugIsConfigured || plug.phase.isBusy
+                                  || settings.showsAll || settings.activeServer?.id != editingID)
                     switch plugTest {
                     case .success(let message):
                         Label(message, systemImage: "checkmark.circle.fill")
@@ -306,6 +376,9 @@ struct SettingsPanelView: View {
                     case nil:
                         EmptyView()
                     }
+                }
+                if settings.showsAll || settings.activeServer?.id != editingID {
+                    note("Force restart works on the server selected in the panel.", color: Palette.ink3)
                 }
                 PlugPhaseLine(plug: plug)
                 note("Test only reads the plug's draw. Force restart cuts the power and restores it.", color: Palette.ink3)
@@ -319,7 +392,7 @@ struct SettingsPanelView: View {
 
     @ViewBuilder
     private var powerOffSection: some View {
-        if let snapshot, snapshot.control?.canPowerOff == true {
+        if let snapshot, !settings.showsAll, snapshot.control?.canPowerOff == true {
             let host = snapshot.meta.host
             Rectangle().fill(Palette.rule).frame(height: 1)
             VStack(alignment: .leading, spacing: 6) {
@@ -339,7 +412,7 @@ struct SettingsPanelView: View {
 
     private func testPlug() {
         guard let config = settings.makePlugConfig(
-            urlString: plugURLDraft,
+            entry, urlString: plugURLDraft,
             secret: plugSecretDraft.isEmpty ? nil : plugSecretDraft) else { return }
         plugTesting = true
         plugTest = nil
@@ -368,11 +441,16 @@ struct SettingsPanelView: View {
     }
 
     private func commit() {
-        settings.save(urlString: urlDraft, token: tokenDraft)
-        if settings.plugEnabled {
-            settings.savePlug(urlString: plugURLDraft, secret: plugSecretDraft)
+        guard let id = editingID, settings.server(id) != nil else { return }
+        // URL first: the token is stored under the origin of the current URL.
+        settings.update(id) { $0.urlString = urlDraft }
+        if let saved = settings.server(id), (settings.token(for: saved) ?? "") != tokenDraft {
+            settings.setToken(tokenDraft, for: saved)
+        }
+        if entry.plugEnabled {
+            settings.savePlug(id: id, urlString: plugURLDraft, secret: plugSecretDraft)
         } else {
-            settings.plugURLString = plugURLDraft
+            settings.update(id) { $0.plugURLString = plugURLDraft }
         }
     }
 

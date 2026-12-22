@@ -6,6 +6,25 @@ still change shape between minor versions.
 
 ## 0.2.0 (not yet tagged)
 
+- **Mac app: several servers.** Settings keeps a list of servers, each with its
+  own token and smart plug; the existing server migrates as the first entry. With
+  more than one, the panel title picks "All servers" or one server, and the
+  poller, emergency controls, plug and dashboard link follow it. "All servers"
+  shows combined power and cost (unreachable servers counted, mixed currencies
+  not summed) and drives the menu bar item.
+- **A peer's dashboard through this machine.** `GET /api/peers/<name>/<endpoint>`
+  relays one of a peer's read-only routes (`now`, `history`, `runs`,
+  `runs/summary`, `prices`, `prices/plan`, `settings`, `processes`) using the
+  peer's token from `[peers] hosts`, so a browser needs only this machine's key.
+  Nothing from the browser's request but the query reaches the peer, a
+  redirect is not followed, CSV downloads and secret settings are not passed
+  on, and a peer that does not answer is a 502.
+- **Dashboard: machine switcher and All machines view.** With two or more
+  machines in `[peers]`, the title is a menu (All machines, this machine, each
+  peer), kept in the URL hash. A peer is shown through the relay with every
+  write control hidden and a "read-only" note; All machines adds combined
+  totals and a stacked power chart per machine (a machine without history is
+  named, not drawn as zero; money is not summed across currencies).
 - **Renamed to Pikneo.** The project was called powermon. The daemon is now
   `pikneo.py`, the terminal client is installed as `pikneo` with `pik` as a
   short alias (the `pwr` command is gone), and the service is `pikneo.service`.

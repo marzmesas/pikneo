@@ -104,14 +104,14 @@ final class PairingAppDelegate: NSObject, NSApplicationDelegate {
             alert.runModal()
         case .success(let link):
             let settings = AppSettings.shared
-            let prompt = pairingPrompt(for: link, current: settings.serverURL)
+            let prompt = pairingPrompt(for: link, current: settings.isMulti ? nil : settings.serverURL)
             alert.messageText = prompt.title
             alert.informativeText = prompt.message
             alert.addButton(withTitle: "Cancel")   // first button = default
             alert.addButton(withTitle: "Connect")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
             // The settings change notification restarts the poller at once.
-            settings.save(urlString: link.serverURL, token: link.token)
+            settings.pair(urlString: link.serverURL, token: link.token)
         }
     }
 }

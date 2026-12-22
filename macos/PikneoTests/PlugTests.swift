@@ -374,7 +374,9 @@ final class PlugControllerTests: XCTestCase {
         settings.savePlug(urlString: "https://ha.local:8123", secret: "llat-secret")
         XCTAssertEqual(store.items["plug-token:https://ha.local:8123"], "llat-secret")
 
+        // The server list is stored as JSON data; read it as text too.
         let all = defaults.dictionaryRepresentation().description
+            + String(decoding: defaults.data(forKey: "servers") ?? Data(), as: UTF8.self)
         XCTAssertFalse(all.contains("hunter2-secret"))
         XCTAssertFalse(all.contains("llat-secret"))
         XCTAssertTrue(all.contains("ha.local"), "the address itself is not a secret")

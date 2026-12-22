@@ -1,6 +1,6 @@
 import Foundation
 
-enum PlugKind: String, CaseIterable, Identifiable {
+enum PlugKind: String, Codable, CaseIterable, Identifiable {
     case shellyGen2, shellyGen1, tasmota, homeAssistant
 
     var id: String { rawValue }

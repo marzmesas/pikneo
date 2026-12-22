@@ -39,6 +39,24 @@ Instead of typing them, open the dashboard and press **Connect** in its header
 (admin access): **Open in the Pikneo app** hands both values over as a
 pairing link, described below. The app asks you to confirm.
 
+## Several servers
+
+**Settings** lists the servers: add, edit or remove them, each with its own URL,
+Keychain token (keyed by the server's address) and smart plug. The server from
+before this existed becomes the first entry on its own, token and plug included.
+With more than one server the title in the panel is a menu: **All servers** or one
+server by name (its host name once known). The choice is remembered. The
+poller, the processes list, power off, the plug and **Dashboard** follow it.
+
+**All servers** sums power now, cost per hour, today, this month and month kWh
+over the servers that answer, each polled concurrently with its own token (a dead
+server does not hold up the others), with a row per server; clicking a row selects
+it. Unreachable servers are marked and the totals say "N of M reachable". A figure
+that is unknown on a reachable server (no tariff) is shown as "—", not summed
+short, and money is not added across currencies ("mixed currencies"). The menu bar
+shows the combined figure. Alert notifications come only from the selected server.
+A pairing link adds a server when several exist.
+
 ## Pairing by link
 
 The server's dashboard can offer a link of the form

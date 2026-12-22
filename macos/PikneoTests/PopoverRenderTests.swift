@@ -192,6 +192,7 @@ final class PopoverRenderTests: XCTestCase {
         let settings = AppSettings(defaults: defaults, store: FakeStore())
         let host = "gpu-server"
         defaults.set("http://\(host):8787", forKey: "serverURL")
+        defaults.removeObject(forKey: "servers")   // migrate again from the key just set
         let withHost = AppSettings(defaults: defaults, store: FakeStore())
 
         let phases: [(String, ConnectionState, PlugController.Phase)] = [

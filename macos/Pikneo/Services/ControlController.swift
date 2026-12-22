@@ -66,6 +66,16 @@ final class ControlController: ObservableObject {
         self.confirmPowerOff = confirmPowerOff
     }
 
+    /// Another server was selected: what was listed belongs to the old one.
+    func reset() {
+        listPhase = .idle
+        processes = []
+        notice = nil
+        busy = []
+        forceable = []
+        if !powerOffPhase.isBusy { powerOffPhase = .idle }
+    }
+
     private func client() throws -> PikneoClient {
         guard let url = settings.serverURL else { throw ClientError.transport("No server URL set") }
         return PikneoClient(baseURL: url, token: settings.token, session: session)
